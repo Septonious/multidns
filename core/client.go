@@ -293,7 +293,7 @@ func(c *Client)run(s *clientSession){
   now:=time.Now()
   if w.winner!=nil{
    ok:=r.err==nil&&bytes.Equal(r.packet,w.winner)
-   if ok{c.duplicates.Add(1)}
+   if ok{c.duplicates.Add(1);r.observation.PathUseful=w.useful}
    c.finish(r,ok,false)
    return
   }

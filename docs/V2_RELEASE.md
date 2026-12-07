@@ -1,0 +1,9 @@
+# MultiDNS v2 integration candidate
+
+Protocol v2 only. The historic v1 source remains on main and the previous research branch, not in this runtime. Both endpoints must be upgraded together. Existing server key, domain, systemd service and routing/profile schema for address lists remain.
+
+Default: two independently admitted resolver requests carry exactly the same authenticated packet. First valid reply wins. A losing request retains its own physical lease until completion. A single physical failure cannot schedule a logical retransmission after its peer has succeeded. If both attempts fail, the pairing is temporarily excluded; one exact retry is allowed on a different eligible pairing, respecting all hard caps and cooldowns. With insufficient compatible healthy paths, single-path service is permitted. Empty polling packets are normally expendable. After the bounded exact retry, only unacknowledged reliable ranges are recovered, rather than retrying an entire packet indefinitely. Session-level failure closes existing streams.
+
+Wire: 22-byte authenticated envelope (6-byte header and full 16-byte AES-GCM tag), compact variable frame metadata, independent directional keys, reply binding, replay cache. Profile groups organize addresses, not fixed runtime pair assignments. Pacing limits count physical transactions and wire bytes; no multiplication of budgets by the race width. The default limits are conservative engineering defaults, not measured safe rates for arbitrary resolver operators. Configure only authorized resolver endpoints and their permitted budgets.
+
+Use the supplied server management helper; see SERVER_MANAGEMENT.md. Go race tests, vet, Android lint/unit tests, and packaged Linux/Android builds are required. Loopback tests are not evidence of cellular throughput or field latency. The transport must still be field-qualified.

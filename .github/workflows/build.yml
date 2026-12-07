@@ -1,7 +1,7 @@
 name: Prototype builds
 on:
  push:
-  branches: [main, transport-v2]
+  branches: [main, transport-v2, transport-v2-integration]
  workflow_dispatch:
 concurrency:
  group: prototype-${{ github.ref }}
@@ -16,7 +16,7 @@ jobs:
    - uses: actions/setup-go@v5
      with:
       go-version: '1.27.1'
-   - run: go test -race -count=1 ./...
+   - run: go test -race -count=1 -timeout=180s ./...
    - run: go vet ./...
  binaries:
   needs: test
@@ -32,6 +32,8 @@ jobs:
       name: multidns-linux-binaries-${{ github.sha }}
       path: |
        dist/multidns-*-linux-*
+       dist/multidns
+       dist/SERVER_MANAGEMENT.md
        dist/SHA256SUMS
       retention-days: 30
  android:

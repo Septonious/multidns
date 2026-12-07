@@ -164,7 +164,7 @@ func scanSelected(ctx context.Context,o ScanOptions,endpoint string,protector Pr
 		}
 	}
 	if selected["E2E"] && wait()==nil {
-		start:=time.Now();probeCtx,cancel:=context.WithTimeout(ctx,time.Duration(2*o.TimeoutMS)*time.Millisecond)
+		start:=time.Now();probeCtx,cancel:=context.WithTimeout(ctx,max(time.Second,time.Duration(3*o.TimeoutMS)*time.Millisecond))
 		e:=c.Probe(probeCtx);cancel()
 		result.Tunnel=e==nil;result.Responding=result.Responding||result.Tunnel
 		ms:=max(1,time.Since(start).Milliseconds())

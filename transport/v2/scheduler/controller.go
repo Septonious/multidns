@@ -41,7 +41,7 @@ type Admission struct {
 	foreground bool
 }
 type Observation struct {
-	Success,Useful,Truncated,Skipped bool
+	Success,Useful,PathUseful,Truncated,Skipped bool
 	RTT time.Duration
 	UpWire,DownWire int
 }
@@ -230,7 +230,7 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 				p.rate=max(1,p.rate*0.75);p.delayCuts++;p.lastTune=now
 				p.next=latest(p.next,now.Add(intervalFor(p.rate)))
 			}
-		}else if o.Useful&&now.Sub(p.lastTune)>=200*time.Millisecond{
+		}else if (o.Useful||o.PathUseful)&&now.Sub(p.lastTune)>=200*time.Millisecond{
 			p.rate=min(float64(c.config.PathQPS),p.rate+max(1,p.rate*0.15));p.lastTune=now
 		}
 	}else{
@@ -356,9 +356,23 @@ func(c *Controller)TryRace(now time.Time,foreground bool,exclude [2]string)([]Ad
 			}
 		}
 	}
-	// A single path is allowed only if no distinct eligible pair can be
-	// admitted. Never stall the transport because a partner is unavailable.
-	c.mu.Unlock()
+	// A pair that is merely waiting for its pacing interval or physical
+ // credit must not be reduced to a single request. Single-path operation
+ // is reserved for a genuinely unavailable partner or an explicit limit.
+ possible:=false
+ if c.config.MaxFlight>=2 {
+  for i,a:=range c.paths {
+   if now.Before(a.cooldown){continue}
+   for _,b:=range c.paths[i+1:] {
+    if now.Before(b.cooldown){continue}
+    k:=pairKey(a.config.Endpoint,b.config.Endpoint)
+    if _,bad:=c.failedPairs[k];bad||exclude[0]!=""&&k==pairKey(exclude[0],exclude[1]){continue}
+    possible=true
+   }
+  }
+ }
+ if possible {c.mu.Unlock();return nil,next,ErrBusy}
+ c.mu.Unlock()
 	a,when,e:=c.Try(now,foreground)
 	if e!=nil{return nil,earliest(next,when),e}
 	return []Admission{a},time.Time{},nil

@@ -98,8 +98,7 @@ public final class MainActivity extends Activity {
     try {
       profiles = ProfileStore.load(this);
       for (int i = 0; i < profiles.length(); i++) {
-        profiles.getJSONObject(i).remove("resolver_settings");
-        profiles.getJSONObject(i).put("adaptive", true);
+        for (String obsolete : new String[] {"mode", "window", "adaptive", "obfuscation", "loaded_rtt_limit_ms", "automatic_groups", "group_size", "group_count"}) profiles.getJSONObject(i).remove(obsolete);
       }
       if (profiles.length() > 0)
         selected = Math.min(profiles.length() - 1, getPreferences(0).getInt("selected", 0));
@@ -569,8 +568,7 @@ public final class MainActivity extends Activity {
                 stopLatencyTest();
                 try {
                   JSONObject config = new JSONObject(profile().toString());
-                  config.remove("resolver_settings");
-                  config.put("adaptive", true);
+
                   pendingProfile = config.toString();
                 } catch (JSONException e) {
                   throw new IllegalStateException(e);
@@ -716,7 +714,7 @@ public final class MainActivity extends Activity {
     try {
       return new JSONObject(
           "{\"name\":\"My"
-              + " server\",\"domain\":\"\",\"client_id\":\"phone\",\"key\":\"\",\"groups\":[],\"rules\":[],\"default_action\":\"tunnel\",\"mode\":\"stripe\",\"app_mode\":\"all\",\"apps\":[],\"window\":8,\"timeout_ms\":1500,\"adaptive\":true,\"automatic_groups\":false,\"group_size\":2,\"group_count\":5}");
+              + " server\",\"domain\":\"\",\"client_id\":\"phone\",\"key\":\"\",\"groups\":[],\"rules\":[],\"default_action\":\"tunnel\",\"app_mode\":\"all\",\"apps\":[],\"timeout_ms\":1500}");
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
@@ -739,7 +737,7 @@ public final class MainActivity extends Activity {
         key = field(identity, "Server authentication key", original.optString("key"), false);
     key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
     LinearLayout paths =
-        section(page, "Resolver groups", "Active groups share capacity. Spares provide failover.");
+        section(page, "Resolver groups", "All configured resolvers share one adaptive scheduler. Two distinct paths race each packet.");
     text(paths, "One group per line; separate members with commas.").setTextColor(Ui.MUTED);
     StringBuilder groups = new StringBuilder();
     JSONArray gs = original.optJSONArray("groups");
@@ -754,7 +752,7 @@ public final class MainActivity extends Activity {
     EditText members = field(paths, "Resolver groups", groups.toString(), true);
     LinearLayout groupTools =
         fold(
-            paths, "Organize resolvers", "Regroup, keep spares, or drag resolvers between groups.");
+            paths, "Organize resolvers", "Groups organize saved addresses; pairing is dynamic.");
     EditText size = field(groupTools, "Auto-group: resolvers per group", "2", false);
     size.setInputType(InputType.TYPE_CLASS_NUMBER);
     button(
@@ -780,68 +778,20 @@ public final class MainActivity extends Activity {
           }
         });
     LinearLayout tuning = fold(page, "Transport settings", "");
-    text(tuning, "Transport adapts automatically to each resolver.").setTextColor(Ui.ACCENT);
-    CheckBox xor = new CheckBox(this);
-    xor.setText("XOR obfuscation · zero added bytes (updated server required)");
-    xor.setChecked(original.optString("obfuscation").equals("xor"));
-    Ui.styleCheck(xor);
-    tuning.addView(xor);
-    text(
-            tuning,
-            "HTTPS already uses TLS. XOR masks payloads; it does not provide secure encryption."
-                + " Authentication remains enabled.")
-        .setTextColor(Ui.MUTED);
-    EditText loadedLimit =
-        field(
-            tuning,
-            "Loaded RTT budget (100–2000 ms)",
-            "" + original.optInt("loaded_rtt_limit_ms", 500),
-            false);
-    loadedLimit.setInputType(InputType.TYPE_CLASS_NUMBER);
-    text(tuning, "Adaptive target, not a guarantee during path failures.").setTextColor(Ui.MUTED);
-    EditText latencyBudget =
-        field(
-            tuning,
-            "Target added network delay (5–500 ms)",
-            "" + original.optInt("latency_target_ms", 30),
-            false);
+    text(tuning, "Two resolvers per packet · first authenticated response wins").setTextColor(Ui.ACCENT);
+    text(tuning, "Each attempt consumes physical pacing credit. A failed pair is replaced before one bounded recovery attempt.");
+    EditText latencyBudget = field(tuning, "Target added network delay (5–500 ms)", "" + original.optInt("latency_target_ms", 30), false);
+    EditText exchangeTimeout = field(tuning, "Maximum DNS timeout (100–30000 ms)", "" + original.optInt("timeout_ms", 1500), false);
+    EditText globalQPS = field(tuning, "Maximum total DNS requests/s", "" + original.optInt("max_qps", 500), false);
+    EditText pathQPS = field(tuning, "Maximum requests/s per resolver", "" + original.optInt("path_qps", 40), false);
     latencyBudget.setInputType(InputType.TYPE_CLASS_NUMBER);
-    EditText exchangeTimeout =
-        field(
-            tuning,
-            "Maximum DNS timeout (100–30000 ms)",
-            "" + original.optInt("timeout_ms", 1500),
-            false);
     exchangeTimeout.setInputType(InputType.TYPE_CLASS_NUMBER);
-    CheckBox automatic = new CheckBox(this);
-    automatic.setText("Automatically form groups on each connection");
-    automatic.setChecked(original.optBoolean("automatic_groups", false));
-    tuning.addView(automatic);
-    Ui.styleCheck(automatic);
-    EditText
-        groupSize =
-            field(
-                tuning,
-                "Automatic: resolvers per group",
-                String.valueOf(original.optInt("group_size", 2)),
-                false),
-        groupCount =
-            field(
-                tuning,
-                "Automatic: maximum groups",
-                String.valueOf(original.optInt("group_count", 5)),
-                false);
-    groupSize.setInputType(InputType.TYPE_CLASS_NUMBER);
-    groupCount.setInputType(InputType.TYPE_CLASS_NUMBER);
-    text(
-        tuning,
-        "Automatic mode tests all candidates concurrently before connecting. Excess healthy"
-            + " resolvers stay as spares; a final group can contain fewer members. Health and group"
-            + " membership are refreshed while connected.");
+    globalQPS.setInputType(InputType.TYPE_CLASS_NUMBER);
+    pathQPS.setInputType(InputType.TYPE_CLASS_NUMBER);
     EditText candidatePool =
         field(
             groupTools,
-            "Additional candidate / spare resolvers, one per line",
+            "Additional resolvers, one per line",
             joinArray(original.optJSONArray("resolver_pool")),
             true);
     LinearLayout board = new LinearLayout(this);
@@ -871,16 +821,6 @@ public final class MainActivity extends Activity {
           boardGroups.add(new ArrayList<>());
           renderBoard(board, members, candidatePool, boardGroups, standby);
         });
-    Spinner mode = new Spinner(this);
-    mode.setAdapter(
-        new ArrayAdapter<>(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            new String[] {"Stripe", "Affinity"}));
-    mode.setSelection(original.optString("mode").equals("affinity") ? 1 : 0);
-    text(tuning, "Scheduling mode");
-    Ui.styleSpinner(mode);
-    tuning.addView(mode);
     button(
         page,
         "Save server",
@@ -891,17 +831,11 @@ public final class MainActivity extends Activity {
             p.put("domain", domain.getText().toString().trim());
             p.put("client_id", client.getText().toString().trim());
             p.put("key", key.getText().toString());
-            p.put("mode", mode.getSelectedItemPosition() == 1 ? "affinity" : "stripe");
-            p.put("window", 8);
-            p.put("adaptive", true);
-            p.remove("resolver_settings");
-            p.put("obfuscation", xor.isChecked() ? "xor" : "none");
-            p.put("loaded_rtt_limit_ms", Integer.parseInt(loadedLimit.getText().toString()));
+            for (String obsolete : new String[] {"mode", "window", "adaptive", "obfuscation", "loaded_rtt_limit_ms", "automatic_groups", "group_size", "group_count"}) p.remove(obsolete);
             p.put("latency_target_ms", Integer.parseInt(latencyBudget.getText().toString()));
             p.put("timeout_ms", Integer.parseInt(exchangeTimeout.getText().toString()));
-            p.put("automatic_groups", automatic.isChecked());
-            p.put("group_size", Integer.parseInt(groupSize.getText().toString()));
-            p.put("group_count", Integer.parseInt(groupCount.getText().toString()));
+            p.put("max_qps", Integer.parseInt(globalQPS.getText().toString()));
+            p.put("path_qps", Integer.parseInt(pathQPS.getText().toString()));
             JSONArray pool = new JSONArray();
             for (String token : candidatePool.getText().toString().split("[\\s,]+"))
               if (!token.trim().isEmpty()) pool.put(token);
@@ -1762,9 +1696,7 @@ public final class MainActivity extends Activity {
             b.write(chunk, 0, n);
           }
           JSONObject p = new JSONObject(b.toString(StandardCharsets.UTF_8.name()));
-          p.remove("resolver_settings");
-          p.put("adaptive", true);
-          p.put("window", 8);
+
           if (!p.has("key")) {
             p.put("key", "");
             profiles.put(p);
