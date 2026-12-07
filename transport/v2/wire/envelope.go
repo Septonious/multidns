@@ -1,5 +1,5 @@
 // Package wire contains the experimental v2 authenticated packet envelope.
-// It is not connected to the legacy transport or a negotiated session yet.
+// Session negotiation supplies independent directional keys.
 package wire
 
 import (
@@ -64,6 +64,12 @@ func NewSender(c Context) (*Sender, error) {
 // Seal allocates a new packet number. An exact encoded retransmission may be
 // retained by the caller; different plaintext must never reuse that number.
 func (s *Sender) Seal(payload []byte) ([]byte, error) {
+	return s.SealBound(payload,nil)
+}
+
+// SealBound authenticates the request identity without serializing an
+// additional field into a response. Binding must be identical at the receiver.
+func (s *Sender) SealBound(payload,binding []byte) ([]byte,error) {
 	if len(payload) > MaxPlaintext { return nil, ErrPacket }
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -74,7 +80,8 @@ func (s *Sender) Seal(payload []byte) ([]byte, error) {
 	binary.BigEndian.PutUint16(b[:2], s.slot)
 	binary.BigEndian.PutUint32(b[2:], seq)
 	n := nonce(s.prefix, seq)
-	return s.aead.Seal(b, n[:], payload, b[:HeaderSize]), nil
+	aad:=append(append([]byte(nil),b[:HeaderSize]...),binding...)
+	return s.aead.Seal(b, n[:], payload, aad), nil
 }
 
 type Receiver struct {
@@ -96,6 +103,10 @@ func NewReceiver(c Context) (*Receiver, error) {
 // Open authenticates the complete envelope before changing replay state.
 // This reports packet receipt, not acceptance or destination delivery of frames.
 func (r *Receiver) Open(packet []byte) ([]byte, error) {
+	return r.OpenBound(packet,nil)
+}
+
+func (r *Receiver) OpenBound(packet,binding []byte) ([]byte,error) {
 	if len(packet) < Overhead || len(packet) > Overhead+MaxPlaintext || binary.BigEndian.Uint16(packet[:2]) != r.slot {
 		return nil, ErrPacket
 	}
@@ -107,7 +118,8 @@ func (r *Receiver) Open(packet []byte) ([]byte, error) {
 	slot := seq % replaySize
 	marker := uint64(seq)+1
 	if r.seen[slot] == marker { return nil, ErrReplay }
-	plain, err := r.aead.Open(nil,n[:],packet[HeaderSize:],packet[:HeaderSize])
+	aad:=append(append([]byte(nil),packet[:HeaderSize]...),binding...)
+	plain, err := r.aead.Open(nil,n[:],packet[HeaderSize:],aad)
 	if err != nil { return nil, ErrPacket }
 	if !r.initialized || seq > r.highest { r.highest=seq; r.initialized=true }
 	r.seen[slot]=marker
