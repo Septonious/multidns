@@ -37,8 +37,8 @@ public final class MainActivity extends Activity {
 
   private boolean editing;
   private TextView dashboard, scanStatus, scanResults;
-  private EditText ranges, workers, timeout, zone;
-  private CheckBox txtFilter, nsFilter;
+  private EditText ranges, workers, timeout, zone, diagnosticZone;
+  private CheckBox[] scanChecks, resultChecks;
   private final Handler handler = new Handler(Looper.getMainLooper());
   private String pendingProfile, exportText;
   private boolean exportingScan;
@@ -59,15 +59,15 @@ public final class MainActivity extends Activity {
                     + " tested · "
                     + ScannerService.working
                     + " tunnel verified");
-          if (scanResults != null && txtFilter != null && !scanRefreshing) {
+          if (scanResults != null && resultChecks != null && !scanRefreshing) {
             scanRefreshing = true;
             final TextView output = scanResults;
-            final boolean txt = txtFilter.isChecked(), ns = nsFilter.isChecked();
+            final String[] required = selectedScanChecks(resultChecks);
             new Thread(
                     () -> {
                       String rows;
                       try {
-                        rows = ScannerService.display(MainActivity.this, txt, ns, true);
+                        rows = ScannerService.display(MainActivity.this, required);
                       } catch (Exception e) {
                         rows = "Unable to read results: " + e.getMessage();
                       }
@@ -78,7 +78,7 @@ public final class MainActivity extends Activity {
                             if (scanResults == output)
                               output.setText(
                                   snapshot.isEmpty()
-                                      ? "Verified resolvers will appear here."
+                                      ? "No matching results yet."
                                       : snapshot);
                           });
                     },
@@ -1551,10 +1551,23 @@ public final class MainActivity extends Activity {
           running ? Ui.ACCENT : ScannerService.state.equals("Completed") ? Ui.GREEN : Ui.MUTED);
   }
 
+  private String[] selectedScanChecks(CheckBox[] boxes) {
+    ArrayList<String> selected = new ArrayList<>();
+    if (boxes != null) for (int i = 0; i < boxes.length; i++)
+      if (boxes[i].isChecked()) selected.add(ScannerService.CHECKS[i]);
+    return selected.toArray(new String[0]);
+  }
+
   private void startScan(boolean resume) {
     stopLatencyTest();
     try {
       if (ScannerService.running) return;
+      String[] selected = selectedScanChecks(scanChecks);
+      if (selected.length == 0) throw new Exception("Select at least one capability");
+      android.content.SharedPreferences.Editor scanPrefs = getSharedPreferences("scanner", 0).edit();
+      for (int i=0;i<scanChecks.length;i++)
+        scanPrefs.putBoolean("cap-"+ScannerService.CHECKS[i], scanChecks[i].isChecked());
+      scanPrefs.putString("diagnostic-zone", diagnosticZone.getText().toString()).apply();
       getSharedPreferences("scanner", 0)
           .edit()
           .putString("ranges", ranges.getText().toString())
@@ -1568,6 +1581,8 @@ public final class MainActivity extends Activity {
               .put("workers", Integer.parseInt(workers.getText().toString()))
               .put("timeout_ms", Integer.parseInt(timeout.getText().toString()))
               .put("ns_zone", zone.getText().toString().trim())
+              .put("diagnostic_zone", diagnosticZone.getText().toString().trim())
+              .put("checks", new JSONArray(Arrays.asList(selected)))
               .put("profile", profile());
       startManagedService(
           new Intent(this, ScannerService.class)
@@ -1592,12 +1607,12 @@ public final class MainActivity extends Activity {
     ranges =
         field(
             settings,
-            "IPs, CIDRs, or start–end ranges",
-            prefs.getString("ranges", "1.1.1.1\n8.8.8.8"),
+            "Authorized resolver IPs (one per line)",
+            prefs.getString("ranges", ""),
             true);
     LinearLayout scanAdvanced =
-        fold(settings, "Scan options", "For IPv6, use narrow ranges. Scans bypass this VPN.");
-    workers = field(scanAdvanced, "DNS workers (1–256)", prefs.getString("workers", "16"), false);
+        fold(settings, "Scan options", "Use explicit authorized resolver IPs, up to 100. Detailed checks bypass this VPN.");
+    workers = field(scanAdvanced, "DNS workers (1–4)", prefs.getString("workers", "4"), false);
     timeout =
         field(
             scanAdvanced,
@@ -1605,20 +1620,31 @@ public final class MainActivity extends Activity {
             prefs.getString("timeout", "1500"),
             false);
     zone = field(scanAdvanced, "NS probe zone (optional)", prefs.getString("zone", ""), false);
+    diagnosticZone = field(scanAdvanced, "Controlled diagnostic zone (optional)", prefs.getString("diagnostic-zone", ""), false);
+    LinearLayout checks = fold(settings, "Capability checks", "TXT, RND, DPI (long name), EDNS and NXD require known fixture records. No zone means untested.");
+    scanChecks = new CheckBox[ScannerService.CHECKS.length];
+    for (int i=0;i<scanChecks.length;i++) {
+      String name=ScannerService.CHECKS[i];
+      CheckBox cb = new CheckBox(this);
+      cb.setText("DPI".equals(name) ? "DPI / long-name integrity" : name);
+      cb.setChecked(prefs.getBoolean("cap-"+name, "E2E".equals(name) || "NS".equals(name)));
+      checks.addView(cb);
+      Ui.styleCheck(cb);
+      scanChecks[i]=cb;
+    }
     workers.setInputType(InputType.TYPE_CLASS_NUMBER);
     timeout.setInputType(InputType.TYPE_CLASS_NUMBER);
     LinearLayout results = section(page, "Results", "");
     scanStatus = text(results, ScannerService.state);
     LinearLayout filters = fold(results, "Filters", "");
-    txtFilter = new CheckBox(this);
-    txtFilter.setText("Only TXT verified");
-    txtFilter.setChecked(true);
-    filters.addView(txtFilter);
-    Ui.styleCheck(txtFilter);
-    nsFilter = new CheckBox(this);
-    nsFilter.setText("Also require NS → A");
-    filters.addView(nsFilter);
-    Ui.styleCheck(nsFilter);
+    resultChecks = new CheckBox[ScannerService.CHECKS.length];
+    for (int i=0;i<resultChecks.length;i++) {
+      CheckBox cb = new CheckBox(this);
+      cb.setText("Require " + ScannerService.CHECKS[i]);
+      filters.addView(cb);
+      Ui.styleCheck(cb);
+      resultChecks[i]=cb;
+    }
     scanResults = text(results, "");
     scanResults.setTextIsSelectable(true);
     scanResults.setTypeface(android.graphics.Typeface.MONOSPACE);
@@ -1650,7 +1676,7 @@ public final class MainActivity extends Activity {
           try {
             String s =
                 ScannerService.export(
-                    this, txtFilter.isChecked(), nsFilter.isChecked(), true, 500000);
+                    this, selectedScanChecks(resultChecks), false, 500000);
             ((android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
                 .setPrimaryClip(ClipData.newPlainText("DNS resolvers", s));
             Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show();
@@ -1672,7 +1698,7 @@ public final class MainActivity extends Activity {
           try {
             String s =
                 ScannerService.export(
-                    this, txtFilter.isChecked(), nsFilter.isChecked(), true, 10000);
+                    this, selectedScanChecks(resultChecks), true, 10000);
             JSONObject p = new JSONObject(profile().toString());
             JSONArray groups = p.getJSONArray("groups");
             Set<String> existing = new HashSet<>();
@@ -1757,9 +1783,8 @@ public final class MainActivity extends Activity {
           if (exportingScan) {
             ScannerService.writeExport(
                 this,
-                txtFilter.isChecked(),
-                nsFilter.isChecked(),
-                true,
+                selectedScanChecks(resultChecks),
+                false,
                 s -> out.write(s.getBytes(StandardCharsets.UTF_8)));
           } else out.write(exportText.getBytes(StandardCharsets.UTF_8));
         }
