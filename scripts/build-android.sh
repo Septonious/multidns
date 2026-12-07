@@ -29,7 +29,8 @@ cp build-deps/hev/third-part/hev-task-system/LICENSE android/app/src/main/assets
 cp build-deps/hev/third-part/lwip/LICENSE android/app/src/main/assets/licenses/lwip.txt
 cp build-deps/hev/third-part/yaml/LICENSE android/app/src/main/assets/licenses/yaml.txt
 cd android
-tasks=(assembleDebug lintDebug)
+tasks=(assembleDebug)
+if [ "${ANDROID_PACKAGE_ONLY:-0}" != 1 ]; then tasks+=(lintDebug); fi
 if [ "${CLEAN_ANDROID:-0}" = 1 ]; then
  tasks=(clean "${tasks[@]}")
 fi
