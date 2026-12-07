@@ -203,3 +203,26 @@ func(s *Stream)buildData(room int,now time.Time,rto time.Duration)([]byte,bool){
 	s.markSent(interval{r.start,r.start+uint64(n)},index,now.Add(rto))
 	return b,last
 }
+
+// PacketFailed only accelerates still-unacknowledged reliable ranges. A
+// successful member of a resolver race never calls this method.
+func(m *Mux)PacketFailed(payload []byte,now time.Time){
+ fs,e:=decodeFrames(payload);if e!=nil{return}
+ m.mu.Lock();defer m.mu.Unlock()
+ for _,f:=range fs{
+  s:=m.streams[f.id];if s==nil{continue}
+  switch f.kind{
+  case dataFrame:
+   end:=f.offset+uint64(len(f.data))
+   for i:=range s.flights{
+    r:=&s.flights[i]
+    if r.start<end&&r.end>f.offset{r.due=now.Add(50*time.Millisecond)}
+   }
+  case ackFrame:s.ackDirty=true
+  case finFrame:if !s.txFinAck{s.finDue=now}
+  case resetFrame:if s.err!=nil{s.resetDue=now}
+  case creditFrame:s.creditDue=now
+  }
+ }
+ m.notify()
+}

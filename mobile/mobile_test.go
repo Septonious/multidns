@@ -29,7 +29,7 @@ func TestStopCancelsPendingStartup(t *testing.T) {
 					}
 				}
 			}()
-			profile, _ := json.Marshal(core.Profile{Domain: "t.test", Key: "0123456789abcdef", Groups: []core.Group{{Resolvers: []string{packet.LocalAddr().String()}}}, Automatic: automatic, TimeoutMS: 30000})
+			profile, _ := json.Marshal(core.Profile{Domain: "t.test", Key: "0123456789abcdef", Groups: []core.Group{{Resolvers: []string{packet.LocalAddr().String()}}}, TimeoutMS: 30000})
 			engine := NewEngine()
 			done := make(chan error, 1)
 			go func() { done <- engine.Start(string(profile), 0, nil) }()
@@ -60,20 +60,6 @@ func TestStopCancelsPendingStartup(t *testing.T) {
 				t.Fatal("late startup resurrected a stopped engine")
 			}
 		})
-	}
-}
-
-func TestCancelParameterTestBeforeWorkerStarts(t *testing.T) {
-	engine := NewEngine()
-	engine.CancelParameterTest()
-	profile, _ := json.Marshal(core.Profile{Domain: "t.test", Key: "0123456789abcdef", Groups: []core.Group{{Resolvers: []string{"127.0.0.1:53"}}}})
-	report, err := engine.FindOptimalParameters(string(profile), nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var result core.TuningReport
-	if err := json.Unmarshal([]byte(report), &result); err != nil || !result.Cancelled || len(result.Settings) > 0 {
-		t.Fatalf("early cancel ignored: %v %s", err, report)
 	}
 }
 

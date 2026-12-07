@@ -41,7 +41,7 @@ type Admission struct {
 	foreground bool
 }
 type Observation struct {
-	Success,Useful,Truncated bool
+	Success,Useful,Truncated,Skipped bool
 	RTT time.Duration
 	UpWire,DownWire int
 }
@@ -206,6 +206,7 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 	a,ok:=c.active[id];if !ok{return ErrLease}
 	if err:=c.gate.Complete(id);err!=nil{return err}
 	delete(c.active,id);p:=c.byID[a.Endpoint];p.flight--
+	if o.Skipped{p.queries--;return nil}
 	p.upWire+=uint64(max(0,o.UpWire));p.downWire+=uint64(max(0,o.DownWire))
 	if o.Success{p.replies++}else{p.failures++}
 	// A physical completion always releases its credit. Stale network or

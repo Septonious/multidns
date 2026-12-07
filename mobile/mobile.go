@@ -19,8 +19,6 @@ type Engine struct {
 	listener      net.Listener
 	scanCancel    context.CancelFunc
 	latencyCancel context.CancelFunc
-	tuneCancel    context.CancelFunc
-	tuneStopped   bool
 	startCancel   context.CancelFunc
 	generation    uint64
 	stopped       bool
@@ -63,10 +61,6 @@ func (e *Engine) Start(profile string, port int, protector Protector) error {
 	if err != nil {
 		return err
 	}
-	// Android uses automatic control even for profiles saved by older builds.
-	p.Adaptive = true
-	p.ResolverSettings = nil
-	p.Window = 8
 	// Startup has a deadline, but the connected client lives until Stop.
 	clientCtx, clientCancel := context.WithCancel(context.Background())
 	stop := context.AfterFunc(ctx, clientCancel)
@@ -177,8 +171,6 @@ func (e *Engine) TestLatency(profile string, events Events) error {
 	if err != nil {
 		return err
 	}
-	p.Automatic = false
-	p.Adaptive = false
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	e.mu.Lock()
 	if e.stopped {
@@ -201,53 +193,6 @@ func (e *Engine) TestLatency(profile string, events Events) error {
 		}
 	})
 	return ctx.Err()
-}
-
-// FindOptimalParameters uses protected sockets when the VPN is active. Its
-// result contains settings/evidence only; server credentials never enter it.
-func (e *Engine) FindOptimalParameters(profile string, protector Protector, events Events) (string, error) {
-	p, err := core.ParseProfile(profile)
-	if err != nil {
-		return "", err
-	}
-	p.Automatic = false
-	// Ignore saved recommendations while measuring the raw path again.
-	p.ResolverSettings = nil
-	p.Adaptive = false
-	e.mu.Lock()
-	if e.tuneStopped {
-		e.mu.Unlock()
-		now := time.Now()
-		return (core.TuningReport{Started: now, Finished: now, Cancelled: true, Settings: map[string]core.ResolverSettings{}}).JSON(), nil
-	}
-	if e.tuneCancel != nil {
-		e.mu.Unlock()
-		return "", core.ErrTuningBusy
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	e.tuneCancel = cancel
-	e.mu.Unlock()
-	defer func() { cancel(); e.mu.Lock(); e.tuneCancel = nil; e.mu.Unlock() }()
-	c, err := core.NewClientContext(ctx, p, protector)
-	if err != nil {
-		return "", err
-	}
-	defer c.Close()
-	report := c.FindOptimalParameters(ctx, func(message string) {
-		if events != nil {
-			events.OnEvent(message)
-		}
-	})
-	return report.JSON(), nil
-}
-func (e *Engine) CancelParameterTest() {
-	e.mu.Lock()
-	cancel := e.tuneCancel
-	e.tuneStopped = true
-	e.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
 }
 
 func NormalizeResolver(endpoint string) (string, error) { return core.Endpoint(endpoint) }

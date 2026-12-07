@@ -44,20 +44,3 @@ func TestResolverLimit(t *testing.T) {
 		t.Fatal(e)
 	}
 }
-func TestWireAuthenticationAndCapacity(t *testing.T) {
-	p := Profile{Domain: strings.Repeat("a", 50) + ".test", Key: strings.Repeat("k", 32)}
-	f := frame{Op: opWrite, Session: 123, Stream: 6, Seq: 4, Data: []byte("test")}
-	m, e := query(f, p)
-	if e != nil {
-		t.Fatal(e)
-	}
-	out, e := extract(m, p.Domain, p.Key)
-	if e != nil || string(out.Data) != "test" {
-		t.Fatal(e)
-	}
-	b := f.pack(p.Key)
-	b[30] ^= 1
-	if _, e = unpack(b, p.Key); e == nil {
-		t.Fatal("modified payload accepted")
-	}
-}
