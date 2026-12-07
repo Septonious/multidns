@@ -1,0 +1,294 @@
+package scheduler
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"sync"
+	"time"
+)
+
+type PathConfig struct {
+	Endpoint string
+	MTU int
+	Transport string
+	MaxFlight int
+}
+type Config struct {
+	MaxQPS, PathQPS int
+	MaxFlight int
+	UpWireBPS,DownWireBPS int
+	QueueTarget time.Duration
+	Paths []PathConfig
+}
+type path struct {
+	config PathConfig
+	network string
+	rate float64
+	flight int
+	next,cooldown,lastTune,lastSample,lastIssue time.Time
+	minRTT,srtt,variation time.Duration
+	consecutive int
+	queries,replies,failures,lossCuts,delayCuts,recoveries uint64
+	upWire,downWire uint64
+}
+type Admission struct {
+	ID uint64
+	Endpoint,Network string
+	MTU int
+	RTO time.Duration
+	generation uint64
+	foreground bool
+}
+type Observation struct {
+	Success,Useful,Truncated bool
+	RTT time.Duration
+	UpWire,DownWire int
+}
+type PathSnapshot struct {
+	Endpoint string `json:"endpoint"`
+	Transport string `json:"transport"`
+	Reachable bool `json:"reachable"`
+	State string `json:"state"`
+	Status string `json:"status"`
+	RTTMS float64 `json:"rtt_ms"`
+	MinRTTMS float64 `json:"min_rtt_ms"`
+	QueueMS float64 `json:"queue_ms"`
+	Rate float64 `json:"rate_qps"`
+	Capacity int `json:"capacity"`
+	InFlight int `json:"in_flight"`
+	MTU int `json:"mtu"`
+	Queries uint64 `json:"queries"`
+	Replies uint64 `json:"replies"`
+	Failures uint64 `json:"timeouts_or_errors"`
+	LossCuts uint64 `json:"capacity_loss_cuts"`
+	DelayCuts uint64 `json:"capacity_delay_cuts"`
+	Recoveries uint64 `json:"capacity_recoveries"`
+	UpWire uint64 `json:"up_wire_bytes"`
+	DownWire uint64 `json:"down_wire_bytes"`
+}
+type ControllerSnapshot struct {
+	Rate float64 `json:"global_rate_qps"`
+	MaximumQPS int `json:"global_max_qps"`
+	Capacity int `json:"global_capacity"`
+	InFlight int `json:"global_in_flight"`
+	UpInFlight int `json:"up_in_flight_bytes"`
+	DownInFlight int `json:"down_in_flight_bytes"`
+	SharedCuts uint64 `json:"shared_congestion_cuts"`
+	Paths []PathSnapshot `json:"resolvers"`
+}
+
+// Controller is the single admission authority for one client session.
+// The embedded Gate is the immutable hard-limit ledger. Adaptive measurements
+// can only reduce or recover within those bounds.
+type Controller struct {
+	mu sync.Mutex
+	config Config
+	gate *Gate
+	paths []*path
+	byID map[string]*path
+	active map[uint64]Admission
+	rate float64
+	next,lastTune,lastForeground time.Time
+	generation uint64
+	sharedCuts uint64
+}
+
+func intervalFor(rate float64)time.Duration{return time.Duration(float64(time.Second)/max(1,rate))}
+func startPath(maxQPS int)float64{return min(float64(maxQPS),4)}
+func startGlobal(c Config)float64{return min(float64(c.MaxQPS),float64(max(4,min(24,len(c.Paths)*4))))}
+func NewController(c Config)(*Controller,error){
+	if c.MaxQPS<1||c.MaxQPS>10000||c.PathQPS<1||c.PathQPS>1000||
+		c.MaxFlight<1||c.MaxFlight>512||c.UpWireBPS<1024||c.DownWireBPS<1024||
+		c.QueueTarget<5*time.Millisecond||c.QueueTarget>500*time.Millisecond||len(c.Paths)==0||len(c.Paths)>100{return nil,ErrInvalid}
+	g:=&Controller{config:c,byID:map[string]*path{},active:map[uint64]Admission{},rate:startGlobal(c)}
+	hard:=map[string]Limits{}
+	for _,cfg:=range c.Paths{
+		if cfg.Endpoint==""||g.byID[cfg.Endpoint]!=nil||cfg.MTU<512||cfg.MTU>1232||
+			cfg.MaxFlight<1||cfg.MaxFlight>64||cfg.Transport!=""&&cfg.Transport!="udp"&&cfg.Transport!="tcp"{return nil,ErrInvalid}
+		network:=cfg.Transport;if network==""{network="udp"}
+		p:=&path{config:cfg,network:network,rate:startPath(c.PathQPS)}
+		g.paths=append(g.paths,p);g.byID[cfg.Endpoint]=p
+		hard[cfg.Endpoint]=Limits{Interval:intervalFor(float64(c.PathQPS)),InFlight:cfg.MaxFlight,
+			UpBytes:cfg.MaxFlight*360,DownBytes:cfg.MaxFlight*(cfg.MTU+64)}
+	}
+	var err error
+	g.gate,err=New(Limits{Interval:intervalFor(float64(c.MaxQPS)),InFlight:c.MaxFlight,
+		UpBytes:c.MaxFlight*360,DownBytes:c.MaxFlight*1296},hard)
+	return g,err
+}
+
+func(p *path)window(target time.Duration)int{
+	if p.network=="tcp"{return 1}
+	base:=p.minRTT
+	if base==0{base=75*time.Millisecond}
+	w:=int(math.Ceil(p.rate*(base+target/2).Seconds()))
+	return min(p.config.MaxFlight,max(1,w))
+}
+func(c *Controller)window()int{
+	n:=0
+	var maxRTT time.Duration
+	for _,p:=range c.paths{
+		n+=p.window(c.config.QueueTarget);maxRTT=max(maxRTT,p.minRTT)
+	}
+	maxRTT=max(maxRTT,75*time.Millisecond)
+	return min(c.config.MaxFlight,n,max(1,int(math.Ceil(c.rate*(maxRTT+c.config.QueueTarget/2).Seconds()))))
+}
+func(p *path)score()float64{
+	rtt:=p.srtt;if rtt==0{rtt=75*time.Millisecond}
+	return float64(rtt)+float64(p.flight)*float64(intervalFor(p.rate))
+}
+func(p *path)rto()time.Duration{
+	if p.srtt==0{return 400*time.Millisecond}
+	return min(2*time.Second,max(150*time.Millisecond,2*p.srtt+4*p.variation))
+}
+func earliest(a,b time.Time)time.Time{
+	if a.IsZero()||(!b.IsZero()&&b.Before(a)){return b}
+	return a
+}
+func latest(a,b time.Time)time.Time{if b.After(a){return b};return a}
+
+// Try accounts for worst-case DNS wire sizes, including IP/transport overhead.
+// Polls borrow unused foreground credit; active foreground traffic gets a
+// bounded reserve. All physical exchanges, including probes, use this method.
+func(c *Controller)Try(now time.Time,foreground bool)(Admission,time.Time,error){
+	c.mu.Lock();defer c.mu.Unlock()
+	if now.IsZero(){return Admission{},time.Time{},ErrInvalid}
+	if foreground{c.lastForeground=now}
+	if now.Before(c.next){return Admission{},c.next,ErrBusy}
+	capacity:=c.window()
+	if !foreground&&!c.lastForeground.IsZero()&&now.Sub(c.lastForeground)<150*time.Millisecond{
+		capacity=max(1,capacity-max(1,capacity/4))
+	}
+	if len(c.active)>=capacity{return Admission{},time.Time{},ErrBusy}
+	ready:=make([]*path,0,len(c.paths))
+	var next time.Time
+	for _,p:=range c.paths{
+		w:=p.window(c.config.QueueTarget)
+		if p.flight>=w{continue}
+		when:=latest(p.next,p.cooldown)
+		if now.Before(when){next=earliest(next,when);continue}
+		ready=append(ready,p)
+	}
+	sort.SliceStable(ready,func(i,j int)bool{
+		a,b:=ready[i],ready[j]
+		if a.score()==b.score(){return a.next.Before(b.next)}
+		return a.score()<b.score()
+	})
+	for _,p:=range ready{
+		up:=360;if !foreground{up=128}
+		cost:=Cost{Up:up,Down:p.config.MTU+64}
+		id,when,err:=c.gate.TryAcquire(now,p.config.Endpoint,cost)
+		if err!=nil{
+			if err!=ErrBusy{return Admission{},time.Time{},err}
+			next=earliest(next,when);continue
+		}
+		a:=Admission{ID:id,Endpoint:p.config.Endpoint,Network:p.network,MTU:p.config.MTU,RTO:p.rto(),
+			generation:c.generation,foreground:foreground}
+		c.active[id]=a;p.flight++;p.queries++
+		p.next=now.Add(intervalFor(p.rate))
+		// Never accumulate burst credit while idle. Enforce both directional
+		// byte ceilings as well as the transaction-rate ceiling.
+		d:=max(intervalFor(c.rate),
+			time.Duration(float64(time.Second)*float64(cost.Up)/float64(c.config.UpWireBPS)),
+			time.Duration(float64(time.Second)*float64(cost.Down)/float64(c.config.DownWireBPS)))
+		c.next=now.Add(d)
+		return a,time.Time{},nil
+	}
+	return Admission{},next,ErrBusy
+}
+
+func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
+	c.mu.Lock();defer c.mu.Unlock()
+	a,ok:=c.active[id];if !ok{return ErrLease}
+	if err:=c.gate.Complete(id);err!=nil{return err}
+	delete(c.active,id);p:=c.byID[a.Endpoint];p.flight--
+	p.upWire+=uint64(max(0,o.UpWire));p.downWire+=uint64(max(0,o.DownWire))
+	if o.Success{p.replies++}else{p.failures++}
+	// A physical completion always releases its credit. Stale network or
+	// transport feedback must not mutate a newer measurement epoch.
+	if a.generation!=c.generation||a.Network!=p.network{return nil}
+	p.lastSample=now
+	target:=c.config.QueueTarget
+	if o.Success&&o.RTT>0{
+		wasDown:=p.consecutive>=3
+		p.consecutive=0;p.cooldown=time.Time{}
+		if wasDown{p.recoveries++}
+		if p.minRTT==0||o.RTT<p.minRTT{p.minRTT=o.RTT}
+		if p.srtt==0{p.srtt=o.RTT;p.variation=o.RTT/2}else{
+			d:=p.srtt-o.RTT;if d<0{d=-d}
+			p.variation=(3*p.variation+d)/4;p.srtt=(7*p.srtt+o.RTT)/8
+		}
+		bad:=p.srtt-p.minRTT>target||o.RTT-p.minRTT>2*target
+		if bad{
+			p.lastIssue=now
+			if now.Sub(p.lastTune)>=100*time.Millisecond{
+				p.rate=max(1,p.rate*0.75);p.delayCuts++;p.lastTune=now
+				p.next=latest(p.next,now.Add(intervalFor(p.rate)))
+			}
+		}else if o.Useful&&now.Sub(p.lastTune)>=200*time.Millisecond{
+			p.rate=min(float64(c.config.PathQPS),p.rate+max(1,p.rate*0.15));p.lastTune=now
+		}
+	}else{
+		p.consecutive++;p.lastIssue=now
+		if now.Sub(p.lastTune)>=100*time.Millisecond||p.consecutive==1{
+			p.rate=max(1,p.rate*0.65);p.lossCuts++;p.lastTune=now
+			p.next=latest(p.next,now.Add(intervalFor(p.rate)))
+		}
+		if p.consecutive>=3{
+			backoff:=time.Second*time.Duration(1<<min(5,p.consecutive-3))
+			p.cooldown=latest(p.cooldown,now.Add(min(30*time.Second,backoff)))
+		}
+		// A confirmed truncated UDP response permits TCP compatibility
+		// fallback. The path's hard caps and loss cooldown stay in force.
+		if o.Truncated&&p.network=="udp"&&p.config.Transport!="udp"{
+			p.network="tcp";p.minRTT=0;p.srtt=0;p.variation=0
+		}
+	}
+	recent,bad:=0,0
+	for _,v:=range c.paths{
+		if v.lastSample.IsZero()||now.Sub(v.lastSample)>time.Second{continue}
+		recent++
+		if !v.lastIssue.IsZero()&&now.Sub(v.lastIssue)<500*time.Millisecond{bad++}
+	}
+	shared:=bad>0&&(len(c.paths)==1||recent>=2&&bad*2>=recent&&bad>=2)
+	if shared&&now.Sub(c.lastTune)>=200*time.Millisecond{
+		c.rate=max(1,c.rate*0.7);c.sharedCuts++;c.lastTune=now
+		c.next=latest(c.next,now.Add(intervalFor(c.rate)))
+	}else if !shared&&o.Success&&o.Useful&&now.Sub(c.lastTune)>=200*time.Millisecond{
+		c.rate=min(float64(c.config.MaxQPS),c.rate+max(2,c.rate*0.15));c.lastTune=now
+	}
+	return nil
+}
+
+// NetworkChanged retains physical leases and hard caps; old completions
+// can no longer change the new network's congestion estimates.
+func(c *Controller)NetworkChanged(){
+	c.mu.Lock();defer c.mu.Unlock()
+	c.generation++;c.rate=startGlobal(c.config);c.lastTune=time.Time{}
+	for _,p:=range c.paths{
+		p.rate=startPath(c.config.PathQPS);p.minRTT=0;p.srtt=0;p.variation=0
+		p.lastSample=time.Time{};p.lastIssue=time.Time{};p.lastTune=time.Time{}
+		p.cooldown=time.Time{};p.consecutive=0;p.network=p.config.Transport
+		if p.network==""{p.network="udp"}
+	}
+}
+func(c *Controller)Snapshot(now time.Time)ControllerSnapshot{
+	c.mu.Lock();defer c.mu.Unlock()
+	s:=c.gate.Snapshot()
+	out:=ControllerSnapshot{Rate:c.rate,MaximumQPS:c.config.MaxQPS,Capacity:c.window(),
+		InFlight:s.InFlight,UpInFlight:s.UpBytes,DownInFlight:s.DownBytes,SharedCuts:c.sharedCuts}
+	for _,p:=range c.paths{
+		state,status:="yellow","Checking";reachable:=p.srtt>0&&p.consecutive<3
+		if reachable{state,status="green","Ready"}
+		if p.consecutive>=3||now.Before(p.cooldown){state,status="red","Cooldown"}else if reachable&&!p.lastIssue.IsZero()&&now.Sub(p.lastIssue)<time.Second{state,status="yellow","Recent congestion"}
+		if state=="green"&&p.flight>0{status="Active"}
+		out.Paths=append(out.Paths,PathSnapshot{Endpoint:p.config.Endpoint,Transport:p.network,Reachable:reachable,State:state,Status:status,
+			RTTMS:float64(p.srtt)/float64(time.Millisecond),MinRTTMS:float64(p.minRTT)/float64(time.Millisecond),
+			QueueMS:float64(max(0,p.srtt-p.minRTT))/float64(time.Millisecond),Rate:p.rate,Capacity:p.window(c.config.QueueTarget),
+			InFlight:p.flight,MTU:p.config.MTU,Queries:p.queries,Replies:p.replies,Failures:p.failures,
+			LossCuts:p.lossCuts,DelayCuts:p.delayCuts,Recoveries:p.recoveries,UpWire:p.upWire,DownWire:p.downWire})
+	}
+	return out
+}
+func(c Config)String()string{return fmt.Sprintf("global %d qps, path %d qps, %d paths",c.MaxQPS,c.PathQPS,len(c.Paths))}
