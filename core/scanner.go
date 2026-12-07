@@ -15,6 +15,9 @@ import (
 )
 
 type ScanOptions struct {
+	Checks []string `json:"checks,omitempty"`
+	DiagnosticZone string `json:"diagnostic_zone,omitempty"`
+	scanTicks <-chan time.Time
 	ResumeAt  uint64  `json:"resume_at"`
 	Ranges    string  `json:"ranges"`
 	Workers   int     `json:"workers"`
@@ -23,6 +26,9 @@ type ScanOptions struct {
 	NSZone    string  `json:"ns_zone"`
 }
 type ScanResult struct {
+	Capabilities map[string]CapabilityResult `json:"capabilities,omitempty"`
+	UDP bool `json:"udp,omitempty"`
+	TCP bool `json:"tcp,omitempty"`
 	Transport  string `json:"transport,omitempty"`
 	Index      uint64 `json:"index"`
 	Endpoint   string `json:"endpoint"`
@@ -113,6 +119,8 @@ func parseRanges(input string) ([]interval, error) {
 	return merged, nil
 }
 func Scan(ctx context.Context, o ScanOptions, protector Protector, emit func(ScanResult)) error {
+	if err:=validateScanChecks(o); err!=nil{return err}
+	if o.Checks!=nil { ticker:=time.NewTicker(100*time.Millisecond);defer ticker.Stop();o.scanTicks=ticker.C }
 	ranges, e := parseRanges(o.Ranges)
 	if e != nil {
 		return e
@@ -175,6 +183,7 @@ loop:
 	return ctx.Err()
 }
 func scanOne(ctx context.Context, o ScanOptions, endpoint string, protector Protector) ScanResult {
+	if o.Checks!=nil{return scanSelected(ctx,o,endpoint,protector)}
 	result := ScanResult{Endpoint: endpoint}
 	p := o.Profile
 	p.Automatic = false
