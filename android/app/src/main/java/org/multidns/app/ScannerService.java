@@ -47,19 +47,33 @@ public final class ScannerService extends Service {
     }
   }
 
-  static String export(Context c, boolean txt, boolean ns, boolean tunnel, int limit)
+  static final String[] CHECKS = {"NS", "TXT", "RND", "DPI", "EDNS", "NXD", "E2E"};
+
+  static String status(JSONObject row, String name) {
+    JSONObject caps = row.optJSONObject("capabilities");
+    if (caps != null) {
+      JSONObject check = caps.optJSONObject(name);
+      return check == null ? "untested" : check.optString("status", "untested");
+    }
+    if ("E2E".equals(name)) return row.optBoolean("tunnel") ? "pass" : "fail";
+    if ("NS".equals(name)) return row.optBoolean("ns_a") ? "pass" : "fail";
+    return "untested";
+  }
+
+  static boolean matches(JSONObject row, String[] required, boolean requireTunnel) {
+    if (requireTunnel && !row.optBoolean("tunnel")) return false;
+    for (String check : required) if (!"pass".equals(status(row, check))) return false;
+    return true;
+  }
+
+  static String export(Context c, String[] required, boolean tunnel, int limit)
       throws Exception {
     StringBuilder b = new StringBuilder();
-    writeExport(
-        c,
-        txt,
-        ns,
-        tunnel,
-        (s) -> {
-          if (b.length() + s.length() > limit)
-            throw new IOException("Result list is too large for clipboard; use Export list");
-          b.append(s);
-        });
+    writeExport(c, required, tunnel, (s) -> {
+      if (b.length() + s.length() > limit)
+        throw new IOException("Result list is too large for clipboard; use Export list");
+      b.append(s);
+    });
     return b.toString();
   }
 
@@ -67,19 +81,15 @@ public final class ScannerService extends Service {
     void write(String s) throws Exception;
   }
 
-  static void writeExport(Context c, boolean txt, boolean ns, boolean tunnel, LineWriter writer)
+  static void writeExport(Context c, String[] required, boolean tunnel, LineWriter writer)
       throws Exception {
     synchronized (DB_LOCK) {
       try (SQLiteDatabase db = db(c);
-          Cursor cursor =
-              db.rawQuery(
-                  "SELECT endpoint FROM results WHERE tunnel=1"
-                      + (txt ? " AND txt=1" : "")
-                      + (ns ? " AND ns=1" : "")
-                      + (tunnel ? " AND tunnel=1" : "")
-                      + " ORDER BY rtt ASC",
-                  null)) {
+           Cursor cursor = db.rawQuery("SELECT endpoint,json FROM results ORDER BY CASE WHEN rtt>0 THEN rtt ELSE 999999 END ASC", null)) {
         while (cursor.moveToNext()) {
+          JSONObject row;
+          try { row = new JSONObject(cursor.getString(1)); } catch (JSONException ex) { continue; }
+          if (!matches(row, required, tunnel) || !row.optBoolean("responding")) continue;
           String endpoint = cursor.getString(0);
           if (endpoint.endsWith(":53")) {
             endpoint = endpoint.substring(0, endpoint.length() - 3);
@@ -91,26 +101,34 @@ public final class ScannerService extends Service {
     }
   }
 
-  static String display(Context c, boolean txt, boolean ns, boolean tunnel) {
+  static String display(Context c, String[] required) {
     StringBuilder b = new StringBuilder();
     synchronized (DB_LOCK) {
       try (SQLiteDatabase db = db(c);
-          Cursor cursor =
-              db.rawQuery(
-                  "SELECT endpoint,txt,ns,tunnel,rtt FROM results WHERE tunnel=1"
-                      + (txt ? " AND txt=1" : "")
-                      + (ns ? " AND ns=1" : "")
-                      + " ORDER BY rtt ASC LIMIT 150",
-                  null)) {
-        while (cursor.moveToNext()) {
-          b.append(cursor.getString(0))
-              .append("  ")
-              .append(cursor.getLong(4))
-              .append(" ms  TXT ")
-              .append(cursor.getInt(1) == 1 ? "✓" : "✗")
-              .append("  NS→A ")
-              .append(cursor.getInt(2) == 1 ? "✓" : "✗")
-              .append("\n");
+           Cursor cursor = db.rawQuery("SELECT endpoint,rtt,json FROM results ORDER BY CASE WHEN rtt>0 THEN rtt ELSE 999999 END ASC", null)) {
+        int shown = 0;
+        while (cursor.moveToNext() && shown < 150) {
+          JSONObject row;
+          try { row = new JSONObject(cursor.getString(2)); } catch (JSONException ex) { continue; }
+          if (!matches(row, required, false)) continue;
+          b.append(cursor.getString(0)).append("  ");
+          long rtt = cursor.getLong(1);
+          b.append(rtt > 0 ? rtt + " ms" : "RTT —");
+          if (row.optBoolean("udp")) b.append(" UDP");
+          if (row.optBoolean("tcp")) b.append(" TCP");
+          b.append("\n");
+          for (String name : CHECKS) {
+            String state = status(row, name);
+            b.append(name).append(" ").append("pass".equals(state) ? "✓" : "fail".equals(state) ? "✗" : "—").append("  ");
+            if ("EDNS".equals(name)) {
+              JSONObject caps = row.optJSONObject("capabilities");
+              JSONObject edns = caps == null ? null : caps.optJSONObject("EDNS");
+              if (edns != null && edns.optInt("txt_bytes") > 0) b.append(edns.optInt("txt_bytes")).append("B  ");
+            }
+          }
+          if (row.has("error")) b.append("\n").append(row.optString("error"));
+          b.append("\n\n");
+          shown++;
         }
       }
     }
