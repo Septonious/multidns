@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"strings"
 	"syscall"
 )
 
@@ -17,6 +18,8 @@ func main() {
 	ranges := flag.String("ranges", "", "newline, comma, or space separated IPs/CIDRs/ranges")
 	workers := flag.Int("workers", 32, "concurrent endpoints, 1..256")
 	timeout := flag.Int("timeout", 1500, "timeout milliseconds")
+	checks := flag.String("checks", "", "optional comma-separated NS,TXT,RND,DPI,EDNS,NXD,E2E diagnostics (explicit authorized IPs, workers <= 4)")
+	diagnosticZone := flag.String("diagnostic-zone", "", "operator-controlled fixture DNS zone")
 	flag.Parse()
 	b, e := os.ReadFile(*path)
 	if e != nil {
@@ -30,7 +33,9 @@ func main() {
 	defer cancel()
 	var mu sync.Mutex
 	encoder := json.NewEncoder(os.Stdout)
-	e = core.Scan(ctx, core.ScanOptions{Ranges: *ranges, Workers: *workers, TimeoutMS: *timeout, Profile: p}, nil, func(r core.ScanResult) { mu.Lock(); defer mu.Unlock(); encoder.Encode(r) })
+	var selected []string
+	if *checks!="" { for _,name:=range strings.Split(*checks,","){selected=append(selected,strings.ToUpper(strings.TrimSpace(name)))} }
+	e = core.Scan(ctx, core.ScanOptions{Ranges: *ranges, Workers: *workers, TimeoutMS: *timeout, Profile: p, Checks:selected, DiagnosticZone:*diagnosticZone}, nil, func(r core.ScanResult) { mu.Lock(); defer mu.Unlock(); encoder.Encode(r) })
 	if e != nil && ctx.Err() == nil {
 		log.Fatal(e)
 	}
