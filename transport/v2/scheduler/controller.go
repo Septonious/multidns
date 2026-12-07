@@ -176,7 +176,7 @@ func(c *Controller)Try(now time.Time,foreground bool)(Admission,time.Time,error)
 		return a.score()<b.score()
 	})
 	for _,p:=range ready{
-		up:=360;if !foreground{up=128}
+		up:=360;if !foreground{up=240}
 		cost:=Cost{Up:up,Down:p.config.MTU+64}
 		id,when,err:=c.gate.TryAcquire(now,p.config.Endpoint,cost)
 		if err!=nil{
