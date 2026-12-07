@@ -75,6 +75,7 @@ type ControllerSnapshot struct {
 	UpInFlight int `json:"up_in_flight_bytes"`
 	DownInFlight int `json:"down_in_flight_bytes"`
 	SharedCuts uint64 `json:"shared_congestion_cuts"`
+	PairFailures uint64 `json:"pair_failures"`
 	Paths []PathSnapshot `json:"resolvers"`
 }
 
@@ -92,6 +93,8 @@ type Controller struct {
 	next,lastTune,lastForeground time.Time
 	generation uint64
 	sharedCuts uint64
+	failedPairs map[[2]string]time.Time
+	pairFailures uint64
 }
 
 func intervalFor(rate float64)time.Duration{return time.Duration(float64(time.Second)/max(1,rate))}
@@ -101,7 +104,7 @@ func NewController(c Config)(*Controller,error){
 	if c.MaxQPS<1||c.MaxQPS>10000||c.PathQPS<1||c.PathQPS>1000||
 		c.MaxFlight<1||c.MaxFlight>512||c.UpWireBPS<1024||c.DownWireBPS<1024||
 		c.QueueTarget<5*time.Millisecond||c.QueueTarget>500*time.Millisecond||len(c.Paths)==0||len(c.Paths)>100{return nil,ErrInvalid}
-	g:=&Controller{config:c,byID:map[string]*path{},active:map[uint64]Admission{},rate:startGlobal(c)}
+	g:=&Controller{config:c,byID:map[string]*path{},active:map[uint64]Admission{},failedPairs:map[[2]string]time.Time{},rate:startGlobal(c)}
 	hard:=map[string]Limits{}
 	for _,cfg:=range c.Paths{
 		if cfg.Endpoint==""||g.byID[cfg.Endpoint]!=nil||cfg.MTU<512||cfg.MTU>1232||
@@ -132,7 +135,7 @@ func(c *Controller)window()int{
 		n+=p.window(c.config.QueueTarget);maxRTT=max(maxRTT,p.minRTT)
 	}
 	maxRTT=max(maxRTT,75*time.Millisecond)
-	return min(c.config.MaxFlight,n,max(1,int(math.Ceil(c.rate*(maxRTT+c.config.QueueTarget/2).Seconds()))))
+	return min(c.config.MaxFlight,n,max(2,int(math.Ceil(c.rate*(maxRTT+c.config.QueueTarget/2).Seconds()))))
 }
 func(p *path)score()float64{
 	rtt:=p.srtt;if rtt==0{rtt=75*time.Millisecond}
@@ -277,7 +280,7 @@ func(c *Controller)Snapshot(now time.Time)ControllerSnapshot{
 	c.mu.Lock();defer c.mu.Unlock()
 	s:=c.gate.Snapshot()
 	out:=ControllerSnapshot{Rate:c.rate,MaximumQPS:c.config.MaxQPS,Capacity:c.window(),
-		InFlight:s.InFlight,UpInFlight:s.UpBytes,DownInFlight:s.DownBytes,SharedCuts:c.sharedCuts}
+		InFlight:s.InFlight,UpInFlight:s.UpBytes,DownInFlight:s.DownBytes,SharedCuts:c.sharedCuts,PairFailures:c.pairFailures}
 	for _,p:=range c.paths{
 		state,status:="yellow","Checking";reachable:=p.srtt>0&&p.consecutive<3
 		if reachable{state,status="green","Ready"}
@@ -292,3 +295,70 @@ func(c *Controller)Snapshot(now time.Time)ControllerSnapshot{
 	return out
 }
 func(c Config)String()string{return fmt.Sprintf("global %d qps, path %d qps, %d paths",c.MaxQPS,c.PathQPS,len(c.Paths))}
+
+func pairKey(a,b string)[2]string{if a>b{a,b=b,a};return [2]string{a,b}}
+
+// PairFailed does not reset path cooldowns or raise any pacing limits.
+// Prefer a different pair after both attempts fail; no alternate is assumed
+// to be healthy merely because it has not been used.
+func(c *Controller)PairFailed(now time.Time,a,b string){
+	c.mu.Lock();defer c.mu.Unlock()
+	if a==b||c.byID[a]==nil||c.byID[b]==nil{return}
+	c.failedPairs[pairKey(a,b)]=now.Add(5*time.Second);c.pairFailures++
+}
+func(c *Controller)TryRace(now time.Time,foreground bool,exclude [2]string)([]Admission,time.Time,error){
+	c.mu.Lock()
+	if now.IsZero(){c.mu.Unlock();return nil,time.Time{},ErrInvalid}
+	if foreground{c.lastForeground=now}
+	if now.Before(c.next){when:=c.next;c.mu.Unlock();return nil,when,ErrBusy}
+	for k,t:=range c.failedPairs{if !now.Before(t){delete(c.failedPairs,k)}}
+	capacity:=c.window()
+	if !foreground&&!c.lastForeground.IsZero()&&now.Sub(c.lastForeground)<150*time.Millisecond{
+		capacity=max(2,capacity-max(1,capacity/4))
+	}
+	var ready []*path
+	var next time.Time
+	for _,p:=range c.paths{
+		if p.flight>=p.window(c.config.QueueTarget){continue}
+		when:=latest(p.next,p.cooldown)
+		if now.Before(when){next=earliest(next,when);continue}
+		ready=append(ready,p)
+	}
+	sort.SliceStable(ready,func(i,j int)bool{
+		a,b:=ready[i],ready[j]
+		// During recovery, prefer observed responsive partners.
+		if exclude[0]!=""{
+			ha:=a.srtt>0&&a.consecutive==0
+			hb:=b.srtt>0&&b.consecutive==0
+			if ha!=hb{return ha}
+		}
+		if a.score()==b.score(){return a.next.Before(b.next)}
+		return a.score()<b.score()
+	})
+	if len(c.active)+2<=capacity{
+		for i,a:=range ready{
+			for _,b:=range ready[i+1:]{
+				k:=pairKey(a.config.Endpoint,b.config.Endpoint)
+				if _,bad:=c.failedPairs[k];bad||exclude[0]!=""&&k==pairKey(exclude[0],exclude[1]){continue}
+				up:=360;if !foreground{up=240}
+				ca,cb:=Cost{Up:up,Down:a.config.MTU+64},Cost{Up:up,Down:b.config.MTU+64}
+				ids,when,e:=c.gate.TryPair(now,a.config.Endpoint,b.config.Endpoint,ca,cb)
+				if e==ErrBusy{next=earliest(next,when);continue}
+				if e!=nil{c.mu.Unlock();return nil,time.Time{},e}
+				out:=make([]Admission,2)
+				for j,p:=range []*path{a,b}{
+					ad:=Admission{ID:ids[j],Endpoint:p.config.Endpoint,Network:p.network,MTU:p.config.MTU,RTO:p.rto(),generation:c.generation,foreground:foreground}
+					out[j]=ad;c.active[ad.ID]=ad;p.flight++;p.queries++;p.next=now.Add(intervalFor(p.rate))
+				}
+				d:=max(2*intervalFor(c.rate),time.Duration(float64(time.Second)*float64(ca.Up+cb.Up)/float64(c.config.UpWireBPS)),time.Duration(float64(time.Second)*float64(ca.Down+cb.Down)/float64(c.config.DownWireBPS)))
+				c.next=now.Add(d);c.mu.Unlock();return out,time.Time{},nil
+			}
+		}
+	}
+	// A single path is allowed only if no distinct eligible pair can be
+	// admitted. Never stall the transport because a partner is unavailable.
+	c.mu.Unlock()
+	a,when,e:=c.Try(now,foreground)
+	if e!=nil{return nil,earliest(next,when),e}
+	return []Admission{a},time.Time{},nil
+}

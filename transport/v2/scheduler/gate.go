@@ -95,3 +95,29 @@ func(g *Gate)Snapshot()Snapshot{
 	g.mu.Lock();defer g.mu.Unlock()
 	return Snapshot{g.global.count,g.global.up,g.global.down}
 }
+
+// TryPair reserves a bounded two-request burst atomically. Both attempts
+// consume physical credit. The next send pays two global intervals.
+func(g *Gate)TryPair(now time.Time,a,b string,ca,cb Cost)([2]uint64,time.Time,error){
+	g.mu.Lock();defer g.mu.Unlock()
+	var ids [2]uint64
+	pa,pb:=g.paths[a],g.paths[b]
+	if pa==nil||pb==nil||a==b||now.IsZero()||ca.Up<1||cb.Up<1||ca.Down<0||cb.Down<0||
+		ca.Up>pa.limits.UpBytes||ca.Down>pa.limits.DownBytes||cb.Up>pb.limits.UpBytes||cb.Down>pb.limits.DownBytes||
+		ca.Up>g.global.limits.UpBytes-cb.Up||ca.Down>g.global.limits.DownBytes-cb.Down||
+		g.next>^uint64(0)-2{return ids,time.Time{},ErrInvalid}
+	if g.global.count+2>g.global.limits.InFlight||ca.Up+cb.Up>g.global.limits.UpBytes-g.global.up||
+		ca.Down+cb.Down>g.global.limits.DownBytes-g.global.down||!fits(pa,ca)||!fits(pb,cb){
+		return ids,time.Time{},ErrBusy
+	}
+	next:=g.global.next
+	if pa.next.After(next){next=pa.next};if pb.next.After(next){next=pb.next}
+	if now.Before(next){return ids,next,ErrBusy}
+	for i,v:=range []struct{p *usage;id string;cost Cost}{{pa,a,ca},{pb,b,cb}}{
+		g.next++;ids[i]=g.next
+		reserve(v.p,now,v.cost);reserve(&g.global,now,v.cost)
+		g.active[g.next]=record{path:v.id,cost:v.cost}
+	}
+	g.global.next=now.Add(2*g.global.limits.Interval)
+	return ids,time.Time{},nil
+}
