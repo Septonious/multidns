@@ -211,13 +211,17 @@ func TestIndependentResolverFailureRedistributesAndRecovers(t *testing.T) {
 	var recovered bool
 	for _, h := range c.healthSnapshot() {
 		if h.Endpoint == p.Groups[0].Resolvers[0] {
-			recovered = h.Healthy && h.Timeouts > 0
+			// A failed physical attempt can expire after a successful backup
+			// has already completed the logical RPC. Those expirations are
+			// explicitly recorded as abandoned timeouts in v0.3.8.
+			recovered = h.Healthy && (h.Timeouts > 0 || h.AbandonedTimeouts > 0)
 		}
 	}
 	if c.Stats().DataHedges > c.Stats().Exchanges {
 		t.Fatal("more than one opportunistic data backup per exchange")
 	}
-	if !recovered || c.Stats().Retries == 0 {
+	stats := c.Stats()
+	if !recovered || (stats.Retries == 0 && stats.DataHedges == 0) {
 		t.Fatalf("missing failure/recovery evidence: %s", c.StatsJSON())
 	}
 }
