@@ -139,7 +139,7 @@ func(m *Mux)cleanup(now time.Time){
 
 // ApplyResult is used for demand-driven session polling, not as evidence
 // of application delivery or as congestion credit by itself.
-type ApplyResult struct { More, Data bool }
+type ApplyResult struct { More, Data bool; Acked uint64 }
 
 func(m *Mux)Apply(payload []byte,now time.Time)(ApplyResult,error){
 	fs,err:=decodeFrames(payload);if err!=nil{return ApplyResult{},err}
@@ -193,7 +193,9 @@ func(m *Mux)Apply(payload []byte,now time.Time)(ApplyResult,error){
 			if e!=nil{return result,e}
 			result.Data=result.Data||fresh
 		case ackFrame:
+			before:=s.txBase
 			if e:=s.acceptAck(f);e!=nil{return result,e}
+			result.Acked+=s.txBase-before
 		case finFrame:
 			if f.offset<s.rxContig||f.offset>s.rxConsumed+window||
 				(s.rxFin&&s.rxFinal!=f.offset)||
