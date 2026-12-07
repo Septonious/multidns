@@ -45,6 +45,8 @@ type readNotice struct {
 	users int
 }
 type Server struct {
+	v2 *v2Server
+	DisableV2 bool
 	Domain, Key string
 	mu          sync.Mutex
 	streams     map[streamKey]*serverStream
@@ -61,6 +63,9 @@ func NewServer(domain, key string) (*Server, error) {
 	return &Server{Domain: p.Domain, Key: key, streams: map[streamKey]*serverStream{}, slots: make(chan struct{}, 512), readSlots: make(chan struct{}, 384), readSize: downloadCapacity(p)}, nil
 }
 func (s *Server) ServeDNS(w dns.ResponseWriter, m *dns.Msg) {
+	if kind:=v2Kind(m);kind!="" && s.v2!=nil && !s.DisableV2 {
+		s.v2.serve(w,m,kind);return
+	}
 	f, e := extract(m, s.Domain, s.Key)
 	if e != nil {
 		r := new(dns.Msg)
@@ -538,6 +543,7 @@ func (st *serverStream) appendChunk(b []byte) {
 	}
 }
 func (s *Server) Cleanup(ctx context.Context) {
+	if s.v2!=nil{go s.v2.cleanup(ctx)}
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
