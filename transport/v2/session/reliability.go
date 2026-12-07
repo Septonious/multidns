@@ -29,6 +29,7 @@ func(s *Stream)acceptData(off uint64,data []byte)(bool,error){
 	for _,v:=range s.rxRanges{
 		a,b:=max(v.start,r.start),min(v.end,r.end)
 		for p:=a;p<b;p++{if s.rx[p%window]!=data[p-off]{return false,ErrProtocol}}
+		if v.start<=r.start&&v.end>=r.end{s.signal();return false,nil}
 	}
 	rs:=mergeRange(s.rxRanges,r)
 	if len(rs)>maxReceiveSpans{s.signal();return false,nil}
