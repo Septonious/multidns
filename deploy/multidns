@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# MultiDNS server management. Does not read or modify the server's credentials.
+set -euo pipefail
+
+unit=multidns.service
+bin=/usr/local/bin/multidns-server
+backup="$bin.previous"
+lock=/run/lock/multidns-update.lock
+
+usage() {
+ cat <<'HELP'
+Usage: multidns COMMAND
+  status                 Show service status
+  logs [--follow]        Show recent logs or follow them
+  start | stop | restart Manage multidns.service
+  update [FILE] [SHA256] Install a trusted local server binary
+                         (default: /tmp/multidns-server)
+  rollback               Restore the previous binary
+  version                Show installed binary identity
+HELP
+}
+root() {
+ if [[ $EUID != 0 ]]; then
+  echo "Run this command with sudo." >&2
+  exit 1
+ fi
+}
+verify_active() {
+ # Check sustained process survival, not merely systemctl restart's return.
+ for _ in {1..5}; do
+  sleep 1
+  systemctl is-active --quiet "$unit" || return 1
+ done
+}
+replace() (
+ root
+ [[ -f "$bin" && ! -L "$bin" ]] || { echo "Missing regular installed binary: $bin" >&2; exit 1; }
+ [[ -f "$1" && ! -L "$1" ]] || { echo "Candidate must be a regular, non-symlink file" >&2; exit 1; }
+ exec 9>"$lock"
+ flock -n 9 || { echo "Another MultiDNS update is running" >&2; exit 1; }
+ stage=$(mktemp /usr/local/bin/.multidns-stage.XXXXXXXX)
+ old=$(mktemp /usr/local/bin/.multidns-old.XXXXXXXX)
+ trap 'rm -f -- "$stage" "$old"' EXIT
+ # Stage before checking the digest. The installed path and staging directory
+ # are root-owned; the original upload is never executed directly.
+ install -m 0755 -- "$1" "$stage"
+ if [[ -n "${2:-}" ]]; then
+  [[ "$2" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Invalid SHA-256" >&2; exit 1; }
+  actual=$(sha256sum -- "$stage" | awk '{print $1}')
+  [[ "$actual" == "${2,,}" ]] || { echo "SHA-256 mismatch" >&2; exit 1; }
+ else
+  echo "No expected SHA-256 supplied; use only a trusted build." >&2
+ fi
+ # Reject an obviously incompatible candidate before replacing the service.
+ if command -v readelf >/dev/null 2>&1; then
+  old_machine=$(LC_ALL=C readelf -h "$bin" | awk '/Machine:/{sub(/^[[:space:]]*Machine:[[:space:]]*/, "");print}')
+  new_machine=$(LC_ALL=C readelf -h "$stage" | awk '/Machine:/{sub(/^[[:space:]]*Machine:[[:space:]]*/, "");print}')
+  [[ -n "$old_machine" && "$old_machine" == "$new_machine" ]] || { echo "Binary architecture mismatch" >&2; exit 1; }
+ fi
+ install -m 0755 -- "$bin" "$old"
+ was_active=0
+ if systemctl is-active --quiet "$unit"; then was_active=1; fi
+ mv -fT -- "$stage" "$bin"
+ if systemctl restart "$unit" && verify_active; then
+  mv -fT -- "$old" "$backup"
+  echo "MultiDNS updated; previous binary retained at $backup"
+  sha256sum -- "$bin"
+ else
+  echo "Service failed startup checks; restoring previous binary." >&2
+  mv -fT -- "$old" "$bin"
+  if [[ $was_active == 1 ]]; then
+   systemctl restart "$unit"
+   verify_active || { echo "Rollback service check failed; inspect journalctl." >&2; exit 1; }
+  else
+   systemctl stop "$unit"
+  fi
+  exit 1
+ fi
+)
+case "${1:-}" in
+ status) systemctl status "$unit" --no-pager ;;
+ logs)
+  if [[ "${2:-}" == --follow || "${2:-}" == -f ]]; then
+   journalctl -u "$unit" -n 100 -f
+  else
+   journalctl -u "$unit" -n 100 --no-pager
+  fi ;;
+ start|stop|restart) root; systemctl "$1" "$unit" ;;
+ update) replace "${2:-/tmp/multidns-server}" "${3:-}" ;;
+ rollback) replace "$backup" ;;
+ version) sha256sum -- "$bin"; if command -v go >/dev/null 2>&1; then go version -m "$bin"; fi ;;
+ help|--help|-h|'') usage ;;
+ *) usage >&2; exit 2 ;;
+esac
