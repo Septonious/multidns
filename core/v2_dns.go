@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -20,6 +21,7 @@ const (
 	v2LimitFrame = 9
 )
 
+var encoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 var errV2DNS=errors.New("invalid v2 DNS exchange")
 
 func v2Query(label string,packet []byte,domain string,mtu int)(*dns.Msg,error){

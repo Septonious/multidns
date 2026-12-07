@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/miekg/dns"
 )
 
 type ScanOptions struct {
@@ -119,7 +118,8 @@ func parseRanges(input string) ([]interval, error) {
 	return merged, nil
 }
 func Scan(ctx context.Context, o ScanOptions, protector Protector, emit func(ScanResult)) error {
-	if err:=validateScanChecks(o); err!=nil{return err}
+	if o.Checks==nil{o.Checks=[]string{"NS","E2E"}}
+ if err:=validateScanChecks(o); err!=nil{return err}
 	if o.Checks!=nil { ticker:=time.NewTicker(100*time.Millisecond);defer ticker.Stop();o.scanTicks=ticker.C }
 	ranges, e := parseRanges(o.Ranges)
 	if e != nil {
@@ -182,84 +182,8 @@ loop:
 	wg.Wait()
 	return ctx.Err()
 }
-func scanOne(ctx context.Context, o ScanOptions, endpoint string, protector Protector) ScanResult {
-	if o.Checks!=nil{return scanSelected(ctx,o,endpoint,protector)}
-	result := ScanResult{Endpoint: endpoint}
-	p := o.Profile
-	p.Automatic = false
-	p.Adaptive = false
-	p.Pool = nil
-	p.Groups = []Group{{Resolvers: []string{endpoint}}}
-	p.TimeoutMS = o.TimeoutMS
-	c, e := NewClient(p, protector)
-	if e != nil {
-		result.Error = e.Error()
-		return result
-	}
-	defer c.Close()
-	start := time.Now()
-	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(2*o.TimeoutMS)*time.Millisecond)
-	defer cancel()
-	e = c.Probe(probeCtx)
-	result.RTTMS = time.Since(start).Milliseconds()
-	result.Tunnel = e == nil
-	result.TXT = e == nil
-	network := "udp"
-	if e == nil {
-		for _, h := range c.healthSnapshot() {
-			if h.Endpoint == endpoint {
-				network = h.Transport
-				result.Transport = network
-				if h.RTTMS > 0 {
-					result.RTTMS = max(1, int64(h.RTTMS))
-				}
-			}
-		}
-	}
-	dc := &dns.Client{Net: network, Timeout: time.Duration(o.TimeoutMS) * time.Millisecond, Dialer: c.dialer}
-	zone := strings.TrimSuffix(o.NSZone, ".")
-	if zone == "" {
-		parts := strings.Split(p.Domain, ".")
-		if len(parts) > 2 {
-			zone = strings.Join(parts[1:], ".")
-		} else {
-			zone = p.Domain
-		}
-	}
-	m := new(dns.Msg)
-	m.SetQuestion(dns.Fqdn(zone), dns.TypeNS)
-	nsCtx, nsCancel := context.WithTimeout(ctx, time.Duration(o.TimeoutMS)*time.Millisecond)
-	defer nsCancel()
-	r, _, err := dc.ExchangeContext(nsCtx, m, endpoint)
-	if err == nil {
-		result.Responding = true
-		if r.Rcode == dns.RcodeSuccess {
-			records := append(append([]dns.RR{}, r.Answer...), r.Ns...)
-			for _, rr := range records {
-				ns, ok := rr.(*dns.NS)
-				if !ok {
-					continue
-				}
-				q := new(dns.Msg)
-				q.SetQuestion(ns.Ns, dns.TypeA)
-				a, _, err := dc.ExchangeContext(nsCtx, q, endpoint)
-				if err == nil && a.Rcode == dns.RcodeSuccess {
-					for _, rr := range a.Answer {
-						if _, ok := rr.(*dns.A); ok {
-							result.NS = true
-						}
-					}
-				}
-				if result.NS {
-					break
-				}
-			}
-		}
-	}
-	result.Responding = result.Responding || result.Tunnel
-	if e != nil {
-		result.Error = e.Error()
-	}
-	return result
+func scanOne(ctx context.Context,o ScanOptions,endpoint string,protector Protector)ScanResult{
+ if o.Checks==nil{o.Checks=[]string{"NS","E2E"}}
+ return scanSelected(ctx,o,endpoint,protector)
 }
 func (r ScanResult) JSON() string { b, _ := json.Marshal(r); return string(b) }

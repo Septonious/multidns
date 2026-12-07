@@ -22,37 +22,32 @@ type Rule struct {
 	Action   string `json:"action"`
 }
 
-// ResolverSettings bounds actual in-flight DNS exchanges, not OS threads.
+// ResolverSettings specifies independently verified path limits. Zero uses
+// the session defaults; these are hard ceilings, not speed targets.
 type ResolverSettings struct {
-	MTU       int `json:"mtu,omitempty"`
-	UploadMTU int `json:"upload_mtu,omitempty"`
-	TXWorkers int `json:"tx_workers,omitempty"`
-	RXWorkers int `json:"rx_workers,omitempty"`
+ MTU int `json:"mtu,omitempty"`
+ TXTBytes int `json:"txt_bytes,omitempty"`
+ Transport string `json:"transport,omitempty"`
 }
 type Profile struct {
-	LoadedRTTLimitMS int                         `json:"loaded_rtt_limit_ms,omitempty"`
-	ResolverSettings map[string]ResolverSettings `json:"resolver_settings,omitempty"`
-	LatencyTargetMS  int                         `json:"latency_target_ms,omitempty"`
-	Obfuscation      string                      `json:"obfuscation,omitempty"`
-
-	Pool       []string `json:"resolver_pool,omitempty"`
-	Automatic  bool     `json:"automatic_groups"`
-	Adaptive   bool     `json:"adaptive"`
-	GroupSize  int      `json:"group_size"`
-	GroupCount int      `json:"group_count"`
-
-	Name          string   `json:"name"`
-	Domain        string   `json:"domain"`
-	ClientID      string   `json:"client_id"`
-	Key           string   `json:"key"`
-	Groups        []Group  `json:"groups"`
-	Mode          string   `json:"mode"`
-	Rules         []Rule   `json:"rules"`
-	DefaultAction string   `json:"default_action"`
-	TimeoutMS     int      `json:"timeout_ms"`
-	Window        int      `json:"window"`
-	AppMode       string   `json:"app_mode"`
-	Apps          []string `json:"apps"`
+ Name string `json:"name"`
+ Domain string `json:"domain"`
+ ClientID string `json:"client_id,omitempty"`
+ Key string `json:"key"`
+ Groups []Group `json:"groups"`
+ Pool []string `json:"resolver_pool,omitempty"`
+ Rules []Rule `json:"rules"`
+ DefaultAction string `json:"default_action"`
+ TimeoutMS int `json:"timeout_ms"`
+ LatencyTargetMS int `json:"latency_target_ms,omitempty"`
+ MaxQPS int `json:"max_qps,omitempty"`
+ PathQPS int `json:"path_qps,omitempty"`
+ MaxFlight int `json:"max_flight,omitempty"`
+ UpWireBPS int `json:"up_wire_bps,omitempty"`
+ DownWireBPS int `json:"down_wire_bps,omitempty"`
+ ResolverSettings map[string]ResolverSettings `json:"resolver_settings,omitempty"`
+ AppMode string `json:"app_mode"`
+ Apps []string `json:"apps"`
 }
 
 func ParseProfile(s string) (Profile, error) {
@@ -78,51 +73,26 @@ func (p *Profile) Validate() error {
 			}
 		}
 	}
-	if p.Obfuscation != "" && p.Obfuscation != "none" && p.Obfuscation != "xor" {
-		return fmt.Errorf("obfuscation must be none or xor")
-	}
-	if p.LoadedRTTLimitMS == 0 {
-		p.LoadedRTTLimitMS = 500
-	}
-	if p.LoadedRTTLimitMS < 100 || p.LoadedRTTLimitMS > 2000 {
-		return fmt.Errorf("loaded RTT limit must be 100..2000 ms")
-	}
-	if p.LatencyTargetMS == 0 {
-		p.LatencyTargetMS = 30
-	}
-	if p.LatencyTargetMS < 5 || p.LatencyTargetMS > 500 {
-		return fmt.Errorf("latency target must be 5..500 ms")
-	}
-	normalized := map[string]ResolverSettings{}
-	for addr, settings := range p.ResolverSettings {
-		endpoint, err := Endpoint(addr)
-		if err != nil {
-			return err
-		}
-		if settings.MTU != 0 && (settings.MTU < 512 || settings.MTU > 1232) {
-			return fmt.Errorf("DNS MTU must be 512..1232")
-		}
-		if settings.UploadMTU != 0 && (settings.UploadMTU < 8 || settings.UploadMTU > uploadCapacity(*p)) {
-			return fmt.Errorf("upload payload exceeds DNS name capacity")
-		}
-		if settings.TXWorkers < 0 || settings.TXWorkers > 64 || settings.RXWorkers < 0 || settings.RXWorkers > 32 {
-			return fmt.Errorf("TX workers must be 0..64 and RX workers 0..32")
-		}
-		normalized[endpoint] = settings
-	}
-	p.ResolverSettings = normalized
-	if len(p.Key) < 16 {
-		return fmt.Errorf("authentication key must contain at least 16 characters")
-	}
-	if p.ClientID == "" {
-		p.ClientID = "android"
-	}
-	if p.Mode == "" {
-		p.Mode = "stripe"
-	}
-	if p.Mode != "stripe" && p.Mode != "affinity" {
-		return fmt.Errorf("mode must be stripe or affinity")
-	}
+ if len(p.Key)<16{return fmt.Errorf("authentication key must contain at least 16 characters")}
+ if p.LatencyTargetMS==0{p.LatencyTargetMS=30}
+ if p.LatencyTargetMS<5||p.LatencyTargetMS>500{return fmt.Errorf("latency target must be 5..500 ms")}
+ if p.MaxQPS==0{p.MaxQPS=500}
+ if p.PathQPS==0{p.PathQPS=40}
+ if p.MaxFlight==0{p.MaxFlight=128}
+ if p.UpWireBPS==0{p.UpWireBPS=200000}
+ if p.DownWireBPS==0{p.DownWireBPS=800000}
+ if p.MaxQPS<1||p.MaxQPS>10000||p.PathQPS<1||p.PathQPS>1000||p.MaxFlight<1||p.MaxFlight>512||
+ p.UpWireBPS<1024||p.DownWireBPS<1024{return fmt.Errorf("invalid physical transaction or wire byte limits")}
+ if _,e:=v2Query(v2HelloLabel,make([]byte,59),p.Domain,1232);e!=nil{return fmt.Errorf("domain does not leave enough space for v2 handshake")}
+ normalized:=map[string]ResolverSettings{}
+ for addr,s:=range p.ResolverSettings{
+  ep,e:=Endpoint(addr);if e!=nil{return e}
+  if s.MTU!=0&&(s.MTU<512||s.MTU>1232){return fmt.Errorf("DNS MTU must be 512..1232")}
+  if s.TXTBytes!=0&&(s.TXTBytes<64||s.TXTBytes>1024){return fmt.Errorf("TXT limit must be 64..1024 bytes")}
+  if s.Transport!=""&&s.Transport!="udp"&&s.Transport!="tcp"{return fmt.Errorf("transport must be udp or tcp")}
+  normalized[ep]=s
+ }
+ p.ResolverSettings=normalized
 	if p.DefaultAction == "" {
 		p.DefaultAction = "tunnel"
 	}
@@ -135,23 +105,8 @@ func (p *Profile) Validate() error {
 	if p.TimeoutMS < 100 || p.TimeoutMS > 30000 {
 		return fmt.Errorf("timeout must be 100..30000 ms")
 	}
-	if p.Window == 0 {
-		p.Window = 8
-	}
-	if p.Window < 1 || p.Window > 32 {
-		return fmt.Errorf("window must be 1..32")
-	}
 	if len(p.Groups) == 0 && len(p.Pool) > 0 {
 		p.Groups = []Group{{Name: "Candidates", Resolvers: append([]string(nil), p.Pool...)}}
-	}
-	if p.GroupSize == 0 {
-		p.GroupSize = 2
-	}
-	if p.GroupCount == 0 {
-		p.GroupCount = 5
-	}
-	if p.GroupSize < 1 || p.GroupSize > 100 || p.GroupCount < 1 || p.GroupCount > 100 || p.GroupSize*p.GroupCount > 100 {
-		return fmt.Errorf("automatic groups require size/count 1..100 and capacity at most 100")
 	}
 	if len(p.Groups) == 0 {
 		return fmt.Errorf("at least one resolver group is required")

@@ -42,7 +42,7 @@ func main() {
 			cancel()
 		}
 	}()
-	log.Printf("MultiDNS protocol v1 authoritative server on %s for %s", *addr, *domain)
+	log.Printf("MultiDNS protocol v2 authoritative server on %s for %s", *addr, *domain)
 	if e := udp.ActivateAndServe(); e != nil {
 		log.Fatal(e)
 	}

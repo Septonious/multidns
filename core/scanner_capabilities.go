@@ -55,7 +55,7 @@ func scanSelected(ctx context.Context,o ScanOptions,endpoint string,protector Pr
 	selected:=map[string]bool{}
 	for _,k:=range o.Checks {selected[k]=true}
 	p:=o.Profile
-	p.Automatic=false; p.Adaptive=false; p.Pool=nil; p.ResolverSettings=nil
+	p.Pool=nil; p.ResolverSettings=nil
 	p.Groups=[]Group{{Resolvers:[]string{endpoint}}};p.TimeoutMS=o.TimeoutMS
 	c,err:=NewClientContext(ctx,p,protector)
 	if err!=nil {result.Error=err.Error();return result}

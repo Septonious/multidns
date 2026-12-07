@@ -142,23 +142,15 @@ func (c *Client) handleSOCKS(conn net.Conn) {
 	remote.SetDeadline(time.Time{})
 	done := make(chan struct{})
 	go func() {
-		if tunnel, ok := remote.(*Conn); ok && tunnel.queuedACK {
-			// Each accepted byte is already in the bounded server reorder queue.
-			// A flush after every local TCP read adds a DNS RTT per ~32KiB and
-			// stalls the next batch. Half-close below is the final commit barrier.
-			tunnel.copyUpload(conn)
-		} else {
-			io.Copy(remote, conn)
-		}
-		if cw, ok := remote.(interface{ CloseWrite() error }); ok {
-			cw.CloseWrite()
-		}
-		close(done)
-	}()
-	io.Copy(conn, remote)
-	conn.Close()
-	remote.Close()
-	<-done
+  _,err:=io.Copy(remote,conn)
+  if err==nil{if cw,ok:=remote.(interface{CloseWrite()error});ok{_ = cw.CloseWrite()}}
+  if err!=nil{_ = remote.Close();_ = conn.Close()}
+  close(done)
+ }()
+ _,err:=io.Copy(conn,remote)
+ if err==nil{if cw,ok:=conn.(interface{CloseWrite()error});ok{_ = cw.CloseWrite()}}
+ if err!=nil{_ = remote.Close();_ = conn.Close()}
+ <-done
 }
 
 type udpFlow struct {
@@ -266,41 +258,4 @@ func (r *byteReader) Read(p []byte) (int, error) {
 	n := copy(p, r.b)
 	r.b = r.b[n:]
 	return n, nil
-}
-
-type datagramConn struct {
-	net.Conn
-	readMu, writeMu sync.Mutex
-}
-
-func (d *datagramConn) Write(b []byte) (int, error) {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
-	if len(b) > 65507 {
-		return 0, fmt.Errorf("UDP datagram too large")
-	}
-	p := make([]byte, 4+len(b))
-	binary.BigEndian.PutUint32(p, uint32(len(b)))
-	copy(p[4:], b)
-	if e := writeFull(d.Conn, p); e != nil {
-		return 0, e
-	}
-	return len(b), nil
-}
-func (d *datagramConn) Read(b []byte) (int, error) {
-	d.readMu.Lock()
-	defer d.readMu.Unlock()
-	var h [4]byte
-	if _, e := io.ReadFull(d.Conn, h[:]); e != nil {
-		return 0, e
-	}
-	n := int(binary.BigEndian.Uint32(h[:]))
-	if n > 65507 {
-		return 0, fmt.Errorf("invalid datagram length")
-	}
-	data := make([]byte, n)
-	if _, e := io.ReadFull(d.Conn, data); e != nil {
-		return 0, e
-	}
-	return copy(b, data), nil
 }
