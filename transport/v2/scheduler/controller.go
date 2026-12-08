@@ -95,6 +95,7 @@ type Controller struct {
 	active map[uint64]Admission
 	rate float64
 	next,lastTune,lastForeground time.Time
+ lastSharedCut time.Time
 	generation uint64
 	sharedCuts uint64
 	failedPairs map[[2]string]time.Time
@@ -231,13 +232,16 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 			p.variation=(3*p.variation+d)/4;p.srtt=(7*p.srtt+o.RTT)/8
 		}
 		bad:=p.srtt-p.minRTT>target||o.RTT-p.minRTT>2*target
-		if bad{
-			p.lastIssue=now;p.lastIssueKind="delay"
-			if now.Sub(p.lastTune)>=100*time.Millisecond{
+  // Historical SRTT is still a hold on growth, but a newly arrived
+  // below-target observation is not fresh evidence for another cut.
+  freshDelay:=o.RTT-p.minRTT>target
+  if bad&&freshDelay{
+   p.lastIssue=now;p.lastIssueKind="delay"
+   if now.Sub(p.lastTune)>=100*time.Millisecond{
 				p.rate=max(1,p.rate*0.75);p.delayCuts++;p.lastTune=now
 				p.next=latest(p.next,now.Add(intervalFor(p.rate)))
 			}
-		}else if (o.Useful||o.PathUseful)&&now.Sub(p.lastTune)>=200*time.Millisecond{
+		}else if !bad&&(o.Useful||o.PathUseful)&&now.Sub(p.lastTune)>=200*time.Millisecond{
 			p.rate=min(float64(c.config.PathQPS),p.rate+max(1,p.rate*0.15));p.lastTune=now
 		}
 	}else{
@@ -256,27 +260,39 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 			p.network="tcp";p.minRTT=0;p.srtt=0;p.variation=0
 		}
 	}
-	recent,bad:=0,0
-	for _,v:=range c.paths{
-		if v.lastSample.IsZero()||now.Sub(v.lastSample)>time.Second{continue}
-		recent++
-		if !v.lastIssue.IsZero()&&now.Sub(v.lastIssue)<500*time.Millisecond{bad++}
-	}
-	shared:=bad>0&&(len(c.paths)==1||recent>=2&&bad*2>=recent&&bad>=2)
-	if shared&&now.Sub(c.lastTune)>=200*time.Millisecond{
-		c.rate=max(1,c.rate*0.7);c.sharedCuts++;c.lastTune=now
-		c.next=latest(c.next,now.Add(intervalFor(c.rate)))
-	}else if !shared&&o.Success&&o.Useful&&now.Sub(c.lastTune)>=200*time.Millisecond{
-		c.rate=min(float64(c.config.MaxQPS),c.rate+max(2,c.rate*0.15));c.lastTune=now
-	}
-	return nil
+ c.updateShared(now,o)
+ return nil
+}
+
+// updateShared is called under the controller mutex. A correlated set of
+// adverse observations may justify a reduction once. Old evidence still
+// prevents growth during its hold window; it is not counted twice as a new
+// congestion event. New correlated observations can trigger another cut.
+func(c *Controller)updateShared(now time.Time,o Observation){
+ recent,bad,fresh:=0,0,0
+ for _,v:=range c.paths{
+  if v.lastSample.IsZero()||now.Sub(v.lastSample)>time.Second{continue}
+  recent++
+  if !v.lastIssue.IsZero()&&now.Sub(v.lastIssue)<500*time.Millisecond{
+   bad++
+   if v.lastIssue.After(c.lastSharedCut){fresh++}
+  }
+ }
+ correlated:=func(n int)bool{return n>0&&(len(c.paths)==1||recent>=2&&n*2>=recent&&n>=2)}
+ shared:=correlated(bad)
+ if shared&&correlated(fresh)&&now.Sub(c.lastTune)>=200*time.Millisecond{
+  c.rate=max(1,c.rate*0.7);c.sharedCuts++;c.lastTune=now;c.lastSharedCut=now
+  c.next=latest(c.next,now.Add(intervalFor(c.rate)))
+ }else if !shared&&o.Success&&o.Useful&&now.Sub(c.lastTune)>=200*time.Millisecond{
+  c.rate=min(float64(c.config.MaxQPS),c.rate+max(2,c.rate*0.15));c.lastTune=now
+ }
 }
 
 // NetworkChanged retains physical leases and hard caps; old completions
 // can no longer change the new network's congestion estimates.
 func(c *Controller)NetworkChanged(){
 	c.mu.Lock();defer c.mu.Unlock()
-	c.generation++;c.rate=startGlobal(c.config);c.lastTune=time.Time{}
+	c.generation++;c.rate=startGlobal(c.config);c.lastTune=time.Time{};c.lastSharedCut=time.Time{}
 	for _,p:=range c.paths{
 		p.rate=startPath(c.config.PathQPS);p.minRTT=0;p.srtt=0;p.variation=0
 		p.lastSample=time.Time{};p.lastIssue=time.Time{};p.lastTune=time.Time{};p.lastRTT=0;p.lastIssueKind=""
