@@ -209,7 +209,7 @@ func (c *Client) recordStart(addr string) {
 	h.InFlight++
 	h.Queries++
 }
-func (c *Client) recordEnd(addr string, elapsed time.Duration, size int, op byte, err error, canceled bool) {
+func (c *Client) recordEnd(addr string, elapsed time.Duration, size int, op byte, err error, canceled bool, generation ...uint64) {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
 	h := c.health[addr]
@@ -217,7 +217,7 @@ func (c *Client) recordEnd(addr string, elapsed time.Duration, size int, op byte
 		return
 	}
 	h.InFlight = max(0, h.InFlight-1)
-	if canceled {
+	if canceled || c.Profile.ProtocolVersion == 4 && len(generation) > 0 && generation[0] != c.networkChanges.Load() {
 		return
 	}
 	h.Checked = time.Now()
@@ -453,11 +453,16 @@ func (c *Client) testLatency(ctx context.Context, emit func(ResolverHealth), ski
 		go func() {
 			defer wg.Done()
 			for addr := range jobs {
+				generation := c.networkChanges.Load()
 				h := c.measure(ctx, addr)
 				if ctx.Err() != nil {
 					continue
 				}
 				c.adaptiveMu.Lock()
+				if c.Profile.ProtocolVersion == 4 && generation != c.networkChanges.Load() {
+					c.adaptiveMu.Unlock()
+					continue
+				}
 				if h.Healthy {
 					path := c.pathLocked(addr)
 					path.lastSuccess, path.failureSince = time.Now(), time.Time{}

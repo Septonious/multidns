@@ -46,7 +46,12 @@ func (c *Client) ResetSockets() {
 		for _, p := range c.paths {
 			p.probeFloor = 0
 			p.rx.minimum, p.rx.rtt, p.rx.variance = 0, 0, 0
-			p.rx.checked, p.rx.baselineAt = time.Time{}, time.Time{}
+			p.rx.checked, p.rx.baselineAt, p.rx.nextSend = time.Time{}, time.Time{}, time.Time{}
+			p.txRTT, p.txVariance, p.minRTT = 0, 0, 0
+			p.txChecked, p.baselineAt, p.lastFailure, p.nextSend = time.Time{}, time.Time{}, time.Time{}, time.Time{}
+		}
+		for _, h := range c.health {
+			h.RTTMS, h.RTTVarianceMS, h.MinRTTMS = 0, 0, 0
 		}
 		c.wakeAdmissionsLocked()
 		c.adaptiveMu.Unlock()

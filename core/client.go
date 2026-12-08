@@ -218,7 +218,9 @@ func freshNonce() uint64 {
 }
 func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 	f.Session = c.session
-	f.Nonce = freshNonce()
+	if c.Profile.ProtocolVersion != 4 {
+		f.Nonce = freshNonce()
+	}
 	m, request, e := c.makeRPC(ctx, &f)
 	if e != nil {
 		return frame{}, e
@@ -401,7 +403,7 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 			if err != nil && raceCtx.Err() == nil {
 				c.recordFailure(err)
 			}
-			c.recordEnd(addr, attempt.elapsed, size, f.Op, err, raceCtx.Err() != nil)
+			c.recordEnd(addr, attempt.elapsed, size, f.Op, err, raceCtx.Err() != nil, attempt.generation)
 			if err == nil {
 				c.replies.Add(1)
 			}

@@ -106,7 +106,7 @@ func(s *Server) helloRev4(raw []byte,now time.Time)([]byte,error){
 }
 
 func(s *Server) exchangeRev4(raw []byte,now time.Time)([]byte,error){
- if len(raw)<wire.V3Overhead+rev4RPCHeader||len(raw)>wire.MaxPlaintext+wire.V3Overhead{return nil,errRev4Packet}
+ if len(raw)<wire.Overhead+rev4RPCHeader||len(raw)>wire.MaxPlaintext+wire.Overhead{return nil,errRev4Packet}
  id,e:=identity.ParseHeader(raw[:identity.HeaderSize]);if e!=nil{return nil,e}
  state:=s.rev4;state.mu.Lock();v:=state.sessions[id];state.mu.Unlock()
  if v==nil{return nil,errRev4Packet}

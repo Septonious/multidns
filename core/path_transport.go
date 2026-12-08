@@ -9,6 +9,7 @@ import (
 )
 
 type pathReply struct {
+	generation uint64
 	message        *dns.Msg
 	err            error
 	done           <-chan struct{}
@@ -25,6 +26,7 @@ type pathReply struct {
 // DNS answer. TCP connections use the same protection, cancellation and reuse.
 func (c *Client) exchangePathDNS(ctx context.Context, m *dns.Msg, addr string, op byte) pathReply {
 	started := time.Now()
+	generation := c.networkChanges.Load()
 	network := "udp"
 	canary := false
 	c.adaptiveMu.Lock()
@@ -93,12 +95,16 @@ func (c *Client) exchangePathDNS(ctx context.Context, m *dns.Msg, addr string, o
 		c.adaptiveMu.Unlock()
 	}
 	a.started = started
+	a.generation = generation
 	return a
 }
 
 func (c *Client) recordTransportSuccess(addr string, a pathReply) {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
+	if c.Profile.ProtocolVersion == 4 && a.generation != c.networkChanges.Load() {
+		return
+	}
 	p := c.pathLocked(addr)
 	previous := p.preferTCP
 	if a.network == "udp" {
