@@ -1,0 +1,61 @@
+name: Rev3 RC3 sustained isolated comparison
+on:
+  push:
+    branches: [transport-v3-dns]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        version: [rc2, rc3]
+        profile: [control, high]
+        phase: [upload, download, duplex]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Record and stage exact runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/test-source
+          if [ "${{ matrix.version }}" = rc2 ]; then
+            cp core/rev3_sustained_test.go "$RUNNER_TEMP/rev3_sustained_test.go"
+            git fetch --depth=1 origin 74dc6177e66d0ac54a7944339fcfbaacae4041fb
+            git checkout --detach FETCH_HEAD
+            cp "$RUNNER_TEMP/rev3_sustained_test.go" core/
+          fi
+          git rev-parse HEAD > evidence/runtime-source
+      - name: Repeated 60 second loopback-only qualification
+        shell: bash
+        env:
+          MULTIDNS_SUSTAINED_SECONDS: '60'
+          MULTIDNS_SUSTAINED_PHASE: ${{ matrix.phase }}
+          MULTIDNS_MATRIX_PROFILE: ${{ matrix.profile }}
+        run: |
+          set -o pipefail
+          go test -race -v -count=2 -timeout=300s -run '^TestRev3SustainedLocal$' ./core | tee evidence/results.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc3-${{ matrix.version }}-${{ matrix.profile }}-${{ matrix.phase }}
+          path: evidence/
+  efficiency:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Capacity equivalence and microbenchmark
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -count=1 -run '^Test(ReplyCapacityMatchesPackedOracle|AdmissionWakeDelay)$' -bench '^BenchmarkReplyCapacity$' -benchmem ./core

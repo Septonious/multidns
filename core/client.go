@@ -20,7 +20,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion="3.0.0-rc2"
+const TransportVersion="3.0.0-rc3"
 const legacyTransportVersion="2.0.0-rc9"
 const maxPacketRetries=1
 
@@ -275,6 +275,15 @@ func(c *Client)newWork(s *clientSession,as []scheduler.Admission,foreground,prob
  return &packetWork{query:q,packet:packet,payload:payload,foreground:foreground||len(payload)>0,probe:probe,created:now,mtu:mtu,txtLimit:txt},nil
 }
 
+// Admission deadlines are authoritative; this only controls when we recheck.
+// A positive floor prevents a busy loop on already elapsed deadlines.
+func admissionWakeDelay(now,next time.Time,fallback time.Duration,precise bool)time.Duration{
+ if next.IsZero(){return fallback}
+ floor:=time.Millisecond
+ if precise{floor=50*time.Microsecond}
+ return max(floor,min(fallback,next.Sub(now)))
+}
+
 func(c *Client)run(s *clientSession){
  out:=make(chan attemptResult,c.Profile.MaxFlight)
  var retry []*packetWork
@@ -285,6 +294,9 @@ func(c *Client)run(s *clientSession){
  lastSend:=time.Time{}
  nextPoll:=time.Time{}
  idlePoll:=20*time.Millisecond
+ timer:=time.NewTimer(time.Hour)
+ timer.Stop()
+ defer timer.Stop()
  defer func(){
   s.mux.Close()
   // The next session may start while old physical attempts expire. Retain
@@ -380,8 +392,8 @@ func(c *Client)run(s *clientSession){
   }
   delay:=20*time.Millisecond
   if !s.mux.Pending()&&ready&&physical==0&&len(retry)==0&&!c.controller.InitialSamplesPending(){delay=time.Second}
-  if !next.IsZero(){delay=max(time.Millisecond,min(delay,time.Until(next)))}
-  timer:=time.NewTimer(delay)
+  delay=admissionWakeDelay(time.Now(),next,delay,c.Profile.ProtocolVersion==3)
+  timer.Reset(delay)
   select{
   case <-timer.C:
   case r:=<-out:timer.Stop();handle(r)

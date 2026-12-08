@@ -89,15 +89,22 @@ func v2DNSLimit(req *dns.Msg)int{
 // Leave measured intermediary overhead headroom; 1024 is an encoded TXT
 // compatibility ceiling from the small-query probe, not decoded goodput.
 func v2ReplyCapacity(req *dns.Msg,mtu,txtLimit,rawLimit int)int{
-	limit:=min(v2DNSLimit(req),mtu)-v2ResolverHeadroom
-	lo,hi:=0,min(rawLimit,base64.RawStdEncoding.DecodedLen(min(v2MaxTXT,txtLimit)))
-	for lo<hi{
-		mid:=(lo+hi+1)/2
-		reply:=v2Reply(req,make([]byte,mid))
-		packed,e:=reply.Pack()
-		if e==nil&&len(packed)<=limit&&base64.RawStdEncoding.EncodedLen(mid)<=txtLimit{lo=mid}else{hi=mid-1}
-	}
-	return lo
+ limit:=min(v2DNSLimit(req),mtu)-v2ResolverHeadroom
+ lo,hi:=0,min(rawLimit,base64.RawStdEncoding.DecodedLen(min(v2MaxTXT,txtLimit)))
+ if hi<=0{return 0}
+ // The compressed question/answer owner and EDNS record are invariant
+ // with respect to TXT content. Pack a one-byte reference to determine
+ // the exact fixed cost, then account for Base64 and each TXT length octet.
+ sample,e:=v2Reply(req,[]byte{0}).Pack()
+ if e!=nil{return 0}
+ fixed:=len(sample)-3 // two Base64 characters and one length octet
+ for lo<hi{
+  mid:=(lo+hi+1)/2
+  chars:=base64.RawStdEncoding.EncodedLen(mid)
+  wireSize:=fixed+chars+(chars+254)/255
+  if wireSize<=limit&&chars<=txtLimit{lo=mid}else{hi=mid-1}
+ }
+ return lo
 }
 func v2ParseReply(req,r *dns.Msg)([]byte,error){
 	if r==nil||!r.Response||r.Opcode!=dns.OpcodeQuery||r.Truncated||r.Rcode!=dns.RcodeSuccess||
