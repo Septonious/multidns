@@ -16,14 +16,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.1'
-      - name: Go source formatting audit
+      - name: Enforce Go formatting
         shell: bash
         run: |
-          while IFS= read -r path; do
-            printf 'FMT_BEGIN %s\n' "$path"
-            gofmt "$path" | base64 -w 1000 | sed 's/^/FMT_DATA /'
-            printf 'FMT_END\n'
-          done < <(git ls-files '*.go' | xargs gofmt -l)
+          unformatted="$(git ls-files '*.go' | xargs gofmt -l)"
+          if [[ -n "$unformatted" ]]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
       - run: go version && go mod verify
       - run: go test -mod=readonly -race -count=1 -timeout=180s ./transport/...
       - run: go test -mod=readonly -race -v -count=3 -timeout=180s ./core -run '^TestRev4'
@@ -43,12 +43,12 @@ jobs:
           rm -rf dist
           bash scripts/build-binaries.sh
           install -m 755 deploy/multidns deploy/install-rev4 dist/
-          install -m 644 deploy/multidns.service dist/
+          install -m 644 deploy/multidns.service deploy/server.env.example dist/
           git rev-parse HEAD > dist/SOURCE_COMMIT
           go version > dist/GO_VERSION
           printf 'Rev4 RC11 field candidate; physical qualification pending.\n' > dist/STATUS
           cp docs/REV4_RC10.md docs/REV4_RC10_PLAN.md docs/REV4_RC11.md dist/
-          (cd dist && sha256sum multidns* install-rev4 SOURCE_COMMIT GO_VERSION STATUS REV4*.md > SHA256SUMS && sha256sum -c SHA256SUMS)
+          (cd dist && sha256sum multidns* install-rev4 server.env.example SOURCE_COMMIT GO_VERSION STATUS REV4*.md > SHA256SUMS && sha256sum -c SHA256SUMS)
       - name: Test management selection
         run: sudo bash scripts/test-management.sh dist/multidns-server-linux-amd64 dist/multidns-client-linux-amd64 dist/multidns-server-linux-arm64
       - name: Packaged authenticated local UDP/53 smoke

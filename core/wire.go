@@ -61,10 +61,10 @@ func downloadCapacity(p Profile) int {
 
 type frame struct {
 	wake       func() <-chan struct{} // local activity notification; never serialized
-	foreground func() bool           // local head-of-line promotion; never serialized
-	Bulk       bool                  // local scheduler hint; never serialized
-	Retry      bool                  // local diagnostic hint
-	XOR        bool                  // authenticated high bit in operation; no added bytes
+	foreground func() bool            // local head-of-line promotion; never serialized
+	Bulk       bool                   // local scheduler hint; never serialized
+	Retry      bool                   // local diagnostic hint
+	XOR        bool                   // authenticated high bit in operation; no added bytes
 	Op         byte
 	Session    uint64
 	Stream     uint32

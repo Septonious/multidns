@@ -189,7 +189,7 @@ func TestRev4QueuedHeadPromotion(t *testing.T) {
 	defer cancel()
 	type result struct {
 		release func()
-		err error
+		err     error
 	}
 	done := make(chan result, 1)
 	go func() {
@@ -249,7 +249,7 @@ func TestRev4ReducedReceiveCapByteIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(18*time.Second))
+	_ = conn.SetDeadline(time.Now().Add(18 * time.Second))
 	payload := bytes.Repeat([]byte{9, 3, 5, 7}, 16384)
 	done := make(chan error, 1)
 	go func() {

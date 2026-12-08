@@ -48,16 +48,16 @@ type Stats struct {
 	Streams    int64  `json:"streams"`
 }
 type Client struct {
-	readGuard               receiveGuard
+	readGuard                                   receiveGuard
 	replayReplies, invalidEnvelopes, invalidDNS atomic.Uint64
-	rev4Mu                  sync.Mutex
-	rev4                    *rev4ClientSession
-	rev4Starting            chan struct{}
-	rev4Hello               *rev4ClientHello
-	rev4RetryAt             time.Time
-	diagnostics             atomic.Bool
-	started                 time.Time
-	leasedData, leasedReads int
+	rev4Mu                                      sync.Mutex
+	rev4                                        *rev4ClientSession
+	rev4Starting                                chan struct{}
+	rev4Hello                                   *rev4ClientHello
+	rev4RetryAt                                 time.Time
+	diagnostics                                 atomic.Bool
+	started                                     time.Time
+	leasedData, leasedReads                     int
 
 	dataHedges, controlHedges atomic.Uint64
 	flowFlight                map[flowKey]int
@@ -203,12 +203,12 @@ func (c *Client) StatsJSON() string {
 	c.adaptiveMu.Unlock()
 	b, _ := json.Marshal(struct {
 		Stats
-		Groups       []Group           `json:"groups"`
-		Resolvers    []ResolverHealth  `json:"resolvers"`
-		Spares       []string          `json:"spares"`
-		Queued       int               `json:"admission_queued"`
-		OldestMS     float64           `json:"oldest_admission_ms"`
-		ReceiveGuard receiveGuardStats `json:"receive_guard"`
+		Groups        []Group           `json:"groups"`
+		Resolvers     []ResolverHealth  `json:"resolvers"`
+		Spares        []string          `json:"spares"`
+		Queued        int               `json:"admission_queued"`
+		OldestMS      float64           `json:"oldest_admission_ms"`
+		ReceiveGuard  receiveGuardStats `json:"receive_guard"`
 		InvalidDetail invalidReplyStats `json:"invalid_reply_detail"`
 	}{c.Stats(), c.groupsSnapshot(), c.healthSnapshot(), spares, queued, oldestMS, guard, c.invalidReplyStats()})
 	return string(b)

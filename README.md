@@ -1,77 +1,90 @@
-# MultiDNS
+# MultiDNS — Rev4 RC11
 
-Go DNS tunnel and Android VPN with resolver groups, live scanning, profiles,
-and app/destination split routing. Experimental wire protocol v1; incompatible
-with other DNS tunnels. Optional zero-byte XOR obfuscation is not encryption; use application TLS for confidentiality.
-All transport frames have an 8-byte truncated HMAC-SHA256 authentication tag.
+Go DNS tunnel and Android VPN with resolver groups, profiles, authenticated
+health checks and split routing. This branch is based on the requalified
+historical 0.3.5 stream engine, with Rev4 authentication and independent
+receive/transmit feedback. The historical control remains available at
+commit `1ee0ff4414529847d19643b51d68b879c37582a6`.
 
-## Local development
+Rev4 uses a per-user 128-bit root credential, eight-digit UID, random 64-bit
+SID, authenticated handshake and independently derived directional AES-GCM
+keys with full 16-byte tags. The server defaults to Rev4 only. Historical V1
+is an explicit control mode (`-legacy-v1` on the server); it is not an
+automatic downgrade and must not share Rev4 credentials.
 
-Use the existing checkout in an isolated task; no additional worktree is needed.
-Go 1.25+ is required. `go test -race ./...` runs the integration and unit tests.
-`go build ./cmd/...` builds all command-line tools.
+## Build and qualify
 
-## Server
+Use Go 1.27.1, the compiler pinned by the qualification workflow:
 
-Delegate `t.example.com` using `NS t.example.com -> ns.example.com` and an A/AAAA
-record pointing `ns.example.com` at the server. Allow UDP/TCP 53. Generate a key
-with `openssl rand -hex 32` and pass it in the `MULTIDNS_KEY` environment variable.
-
+```sh
+go mod verify
+go test -race -p=1 ./...
+go vet ./...
+bash scripts/build-binaries.sh
 ```
-multidns-server -listen :53 -domain t.example.com
+
+The Rev4 workflow also repeats integration tests, verifies Go formatting,
+builds Linux AMD64/ARM64 and Android, runs local authenticated forwarding and
+management smoke tests, and checks Android lint, unit tests, native alignment,
+APK signing and artifact checksums. Debug APKs are field-test builds, not
+Play Store releases. See [RC11 evidence and limitations](docs/REV4_RC11.md).
+
+## Installation
+
+Use the trusted matching Linux artifact. Verify the archive and extracted
+SHA256SUMS before installing. The supplied installer archives the known
+previous installation, binds to an explicitly configured address, generates
+a random user credential, configures systemd, and restores the previous
+installation on startup failure.
+
+```sh
+sudo bash install-rev4 t.example.com 192.0.2.10:53 10000001
+```
+
+The installer prints the UID and new credential once. The server registry
+belongs in a protected environment file (see
+[server.env.example](deploy/server.env.example)). Never put real credentials
+in source or diagnostics. Use only DNS infrastructure you are authorized to
+use; configure DNS delegation and UDP/TCP access separately.
+
+For an existing Rev4 installation, use a trusted matching server binary and
+`sudo multidns update` (newest compatible root-owned regular file in
+`/tmp`) or pass an explicit binary path and verified SHA-256. An ordinary
+update retains the existing user registry and supports binary rollback.
+A full reinstall generates a new credential and is not required for RC10
+to RC11. The server service must be active and an authenticated client probe
+must succeed before field measurement.
+
+## Client
+
+Select Rev4 in the Android profile, with the assigned UID and 32 hexadecimal
+characters from the server. RC10 and RC11 use the same production wire format.
+The CLI provides a local SOCKS5 endpoint:
+
+```sh
 multidns-client -profile profile.json -listen 127.0.0.1:1080
 ```
 
-The server and profile must use the same key. No key is shipped in the APK.
-The CLI provides a SOCKS5 endpoint; Android wraps it in a VpnService.
-In adaptive mode healthy fast paths carry controls with a delayed backup; unique data work and one opportunistic delayed backup share the whole live pool,
-regardless of group shape. Fixed scheduling retains group duplication.
-Each stream uses independent sequence numbers and a bounded retransmission window.
-Resolver failover preserves destination connections while server stream state lives.
-Switching independent servers creates a new session.
+Profiles use `protocol_version: 4`, `client_id` as the UID, and `key`
+as the credential. Existing historical V1 profiles remain explicit controls.
+Split routing applies ordered rules (domain suffix/exact, CIDR, port and
+protocol); first match wins with `default_action` as fallback. Android
+app exclusion occurs before destination rules.
 
-## Split routing
+## Transport
 
-Profiles contain an ordered `rules` list. First match wins; fallback is `default_action`.
-Rules can match domain suffix, exact domain, IP CIDR, port, and TCP/UDP protocol.
-Actions: `direct`, `tunnel`, `block`. Domain rules use SOCKS hostnames or captured DNS
-mappings; encrypted external DNS can hide names, so IP rules remain the fallback.
-Android app selection is VPN-wide: include only selected apps, or exclude selected apps.
-Excluded apps bypass all destination rules because their traffic never enters the VPN.
-This is the explicit precedence model, not a promise of undocumented ITOM behavior.
+The shared read guard controls the existing receive credits without creating
+a new queue or reducing the TX budget. Foreground promotion operates on queued
+ordered reads, not by resending already admitted packets. Network changes
+invalidate old feedback; established idle sessions receive bounded authenticated
+keepalives. Historical upload pipelining, selective acknowledgement, reorder
+bounds and UDP/TCP fallback remain. A server restart or exhausted session
+requires reconnection; live stream migration across independent servers is
+not implemented.
 
-## Builds
-
-Local builds are saved in [`dist/`](dist/): the Android debug APK and Linux
-amd64/arm64 server, client, and scanner binaries. Version 0.3.5 keeps the compact
-dark interface and automatic resolver control. The **Resolvers** tab offers
-ICMP + authenticated E2E tests while disconnected, then slim live cards with
-latency, stream assignments, UDP/TCP transport and status. Detailed debug
-capture remains off by default; normal snapshots stay small.
-
-The SOCKS upload pipeline now spans local TCP read boundaries, without a flush
-round trip after every buffer. Separate TX/RX feedback prevents lost downloads
-from shrinking reliable upload capacity. Download pacing and delay feedback,
-bounded shared credits, fair scheduling and opportunistic global backups keep
-both group layouts under the same control. Health confirmation tolerates a
-single batch of simultaneous expirations and one failed post-load probe cycle.
-
-UDP/53 is preferred. Authenticated TCP/53 fallback covers unavailable UDP as well
-as truncated responses, reuses bounded protected connections, and periodically
-checks whether UDP has recovered. Uploads, reads and controls have separate TCP
-connections so an idle long-poll cannot block an upload ACK. Existing 0.3.0–0.3.4
-servers already listen on both transports and remain compatible. Saved profiles,
-keys, wire format, authentication and optional XOR are unchanged. The 500 ms RTT
-setting is a feedback target, not a worst-case Internet/recovery guarantee.
-See [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) for exact semantics.
-Verify downloads with `sha256sum -c SHA256SUMS` from that directory. Build and
-signature evidence is in `dist/validation/`.
-
-See [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for tuning, counter definitions,
-and controlled before/after measurements. Resolver probe RTT is not a throughput
-measurement. Members carry unique work; delayed backup attempts can duplicate it.
-
-The GitHub Actions `Prototype builds` workflow tests Go, builds Linux amd64/arm64
-server and CLI binaries, builds a debug-signed Android APK, and uploads artifacts.
-Native source dependencies and Go mobile tooling are pinned by the build script.
-Debug APKs are for testing and are not Play Store releases.
+The detailed snapshot includes `receive_guard`, directional RX RTT/reference
+and `invalid_reply_detail`. These cumulative diagnostics are not direct
+packet-loss rates. Compare phase-aligned physical measurements under matched
+conditions; the deterministic model and loopback tests cannot certify
+cellular RTT. Historical performance and diagnostics documents describe
+their original revisions and may not apply to Rev4.

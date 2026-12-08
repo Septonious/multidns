@@ -71,9 +71,9 @@ func failureSummary(err error) string {
 
 // These counts classify local reply rejection; they are not packet-loss rates.
 type invalidReplyStats struct {
-	Replay uint64 `json:"replay"`
+	Replay   uint64 `json:"replay"`
 	Envelope uint64 `json:"envelope"`
-	Other uint64 `json:"dns_or_other"`
+	Other    uint64 `json:"dns_or_other"`
 }
 
 func (c *Client) invalidReplyStats() invalidReplyStats {
