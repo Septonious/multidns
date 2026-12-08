@@ -65,6 +65,8 @@ type v2Server struct {
 	nextSlot uint16
  lastAdmissionLog time.Time
 	slots,streamSlots chan struct{}
+ account session.Accounting
+ destinationTCPWritten,destinationTCPRead,destinationErrors atomic.Uint64
 }
 func newV2Server(domain,key string)*v2Server{
 	ctx,cancel:=context.WithCancel(context.Background())
@@ -91,7 +93,11 @@ func(s *v2Server)cleanup(ctx context.Context){
 			for _,v:=range s.sessions{v.close()}
 			clear(s.sessions);clear(s.hellos);s.mu.Unlock();return
 		case now:=<-t.C:
-			s.mu.Lock();s.prune(now);s.mu.Unlock()
+			s.mu.Lock();s.prune(now);sessions,streams:=len(s.sessions),len(s.streamSlots);s.mu.Unlock()
+ a:=s.account.Snapshot()
+ if sessions>0||streams>0{
+  log.Printf("multidns health: sessions=%d streams=%d destination_tcp_written_bytes=%d destination_tcp_read_bytes=%d destination_errors=%d retired_without_cumulative_ack_bytes=%d",sessions,streams,s.destinationTCPWritten.Load(),s.destinationTCPRead.Load(),s.destinationErrors.Load(),a.RetiredUnacked)
+ }
 		}
 	}
 }
@@ -121,9 +127,9 @@ func(s *v2Server)hello(packet []byte,now time.Time)([]byte,error){
 	w,keys,e:=session.NewWelcome(s.key,s.domain,h,slot);if e!=nil{return nil,e}
 	sender,e:=wire.NewSender(keys.Send);if e!=nil{return nil,e}
 	receiver,e:=wire.NewReceiver(keys.Receive);if e!=nil{return nil,e}
-	m:=session.NewMux(s.ctx,true,func()bool{
+	m:=session.NewMuxWithAccounting(s.ctx,true,func()bool{
 		select{case s.streamSlots<-struct{}{}:return true;default:return false}
-	},func(){<-s.streamSlots},s.openStream)
+	},func(){<-s.streamSlots},s.openStream,&s.account)
 	v:=&v2ServerSession{slots:make(chan struct{},16),mux:m,send:sender,receive:receiver,
 		receiveLimit:int(h.Receive),created:now}
 	v.last.Store(now.UnixNano());s.sessions[slot]=v
@@ -210,7 +216,7 @@ func(s *v2Server)openStream(st *session.Stream){
 	ctx,cancel:=context.WithTimeout(st.Context(),10*time.Second)
 	d:=net.Dialer{Timeout:10*time.Second}
 	dest,e:=d.DialContext(ctx,network,address);cancel()
-	if e!=nil{rejectV2Stream(st);return}
+	if e!=nil{s.destinationErrors.Add(1);rejectV2Stream(st);return}
 	defer dest.Close()
 	stop:=context.AfterFunc(st.Context(),func(){dest.Close()});defer stop()
 	_ = st.SetDeadline(time.Time{})
@@ -223,17 +229,17 @@ func(s *v2Server)openStream(st *session.Stream){
 	}
 	done:=make(chan error,2)
 	go func(){
-		_,e:=io.Copy(dest,st)
+		_,e:=io.Copy(destinationWriter{dest,&s.destinationTCPWritten},st)
 		if e==nil{if cw,ok:=dest.(interface{CloseWrite()error});ok{e=cw.CloseWrite()}}
 		done<-e
 	}()
 	go func(){
-		_,e:=io.Copy(st,dest)
+		_,e:=io.Copy(st,destinationReader{dest,&s.destinationTCPRead})
 		if e==nil{e=st.CloseWrite()}
 		done<-e
 	}()
 	for range 2 {
-		if e:=<-done;e!=nil{st.Abort();dest.Close()}
+		if e:=<-done;e!=nil{s.destinationErrors.Add(1);st.Abort();dest.Close()}
 	}
 	_ = st.Close()
 }
@@ -251,4 +257,13 @@ func v2UDPBridge(a,b net.Conn){
 	}
 	go pump(a,b);go pump(b,a)
 	<-done;a.Close();b.Close();<-done
+}
+
+type destinationWriter struct{w io.Writer; total *atomic.Uint64}
+func(w destinationWriter)Write(p []byte)(int,error){
+ n,e:=w.w.Write(p);if n>0{w.total.Add(uint64(n))};return n,e
+}
+type destinationReader struct{r io.Reader;total *atomic.Uint64}
+func(r destinationReader)Read(p []byte)(int,error){
+ n,e:=r.r.Read(p);if n>0{r.total.Add(uint64(n))};return n,e
 }

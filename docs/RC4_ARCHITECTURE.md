@@ -13,3 +13,5 @@ At the current configured 500 transaction/s and 124 envelope payload bytes, the 
 ## Accounting
 
 Reliable submitted bytes include protocol stream metadata. Cumulative accepted and consumed bytes describe peer buffer and application read progress, not successful destination writes. Retired without cumulative ACK means unresolved at retirement, not proven lost. Datagram framed means local framing only, not delivered. The sum of cumulative acceptance, live pending bytes and retired unacknowledged bytes should reconcile with reliable submissions at quiescence. Independent atomic snapshots can briefly differ during active traffic. No secrets or payloads are exported. 
+
+Server journal reports cumulative bytes accepted by destination TCP socket writes, bytes read from destination TCP sockets, bridge/dial errors and current sessions/streams every 30 seconds when active. These are aggregate local socket counters, not remote application receipts. UDP is excluded. No destination addresses, keys or payloads are logged.
