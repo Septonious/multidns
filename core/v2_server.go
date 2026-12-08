@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+ rev1lab "github.com/Septonious/multidns/internal/rev1lab"
 	"github.com/Septonious/multidns/transport/v2/session"
 	"github.com/Septonious/multidns/transport/v2/wire"
 	"github.com/Septonious/multidns/transport/v3/identity"
@@ -46,6 +47,7 @@ type v2ServerSession struct {
 	mu sync.Mutex
 	slots chan struct{}
 	mux *session.Mux
+ lab *rev1lab.LabServer
 	send *wire.Sender
 	receive *wire.Receiver
 	receiveLimit int
@@ -57,7 +59,7 @@ type v2ServerSession struct {
 	cache [v2ReplayCache]v2CachedReply
 }
 func(s *v2ServerSession)close(){
-	if s.closed.CompareAndSwap(false,true){s.mux.Close()}
+	if s.closed.CompareAndSwap(false,true){s.mux.Close();if s.lab!=nil{s.lab.Close()}}
 }
 type v2Server struct {
 	domain,key string
@@ -88,7 +90,7 @@ func(s *v2Server)prune(now time.Time){
   v.mux.Sweep(now)
   age:=now.Sub(time.Unix(0,v.last.Load()))
   if v.closed.Load()||now.Sub(v.created)>v2SessionLifetime||
-   (len(v.slots)==0&&(age>v2SessionIdle||age>v2EmptySessionIdle&&!v.mux.Pending())){
+   (len(v.slots)==0&&(age>v2SessionIdle||age>v2EmptySessionIdle&&v.lab==nil&&!v.mux.Pending())){
    delete(s.sessions,slot)
    v.close()
   }
@@ -148,6 +150,7 @@ func(s *v2Server)acceptHello(packet []byte,now time.Time,nonce [16]byte,id ident
 	},func(){<-s.streamSlots},s.openStream,&s.account)
 	v:=&v2ServerSession{slots:make(chan struct{},16),mux:m,send:sender,receive:receiver,
 		receiveLimit:int(receive),helloNonce:nonce,identity:id,created:now}
+ if s.domain==RC9LabDomain{v.lab,e=rev1lab.NewLabServer(s.ctx,rc9ReadMax);if e!=nil{m.Close();return nil,e}}
 	v.last.Store(now.UnixNano());s.sessions[slot]=v
 	s.hellos[nonce]=v2HelloRecord{slot:slot,request:digest,welcome:w,expires:now.Add(181*time.Second)}
 	return w,nil
@@ -164,6 +167,7 @@ func(s *v2Server)exchange(req *dns.Msg,packet []byte,now time.Time)([]byte,error
  }else{slot:=binary.BigEndian.Uint16(packet[:2]);s.mu.Lock();v=s.sessions[slot];s.mu.Unlock()}
 	if v==nil||v.closed.Load(){return nil,errV2DNS}
 	select{case v.slots<-struct{}{}:defer func(){<-v.slots}();default:return nil,errV2DNS}
+ if v.lab!=nil{return v.exchangeRev1Lab(req,packet,now)}
 	v.mu.Lock();defer v.mu.Unlock()
 	if v.closed.Load()||now.Sub(v.created)>v2SessionLifetime||
 		now.Sub(time.Unix(0,v.last.Load()))>v2SessionIdle{return nil,errV2DNS}

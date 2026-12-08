@@ -20,6 +20,7 @@ func main() {
 	usersFile := flag.String("users-file", "", "Rev3 user credential JSON file")
 	version := flag.Bool("version", false, "show application version")
 	flag.Parse()
+	if *domain==core.RC9LabDomain{h,_,err:=net.SplitHostPort(*addr);if err!=nil||net.ParseIP(h)==nil||!net.ParseIP(h).IsLoopback(){log.Fatal("RC9 lab requires literal loopback listen address")}}
 	if *version { fmt.Println(core.TransportVersion);return }
 	var s *core.Server
 	var e error

@@ -17,7 +17,7 @@ import time
 
 DIST = Path(sys.argv[1]).resolve()
 KEY = "00112233445566778899aabbccddeeff"
-DOMAIN = "t.fixture.test"
+DOMAIN = os.environ.get("MULTIDNS_SMOKE_DOMAIN", "t.fixture.test")
 PROCESSES = []
 LOGS = []
 ENV = os.environ.copy()
@@ -72,7 +72,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         try:
-            assert subprocess.check_output([str(DIST / "multidns-server-linux-amd64"), "-version"], text=True).strip() == "3.0.0-rc8"
+            assert subprocess.check_output([str(DIST / "multidns-server-linux-amd64"), "-version"], text=True).strip() == "3.0.0-rc9"
             server = start([str(DIST / "multidns-server-linux-amd64"), "-listen", "127.0.0.1:53", "-domain", DOMAIN], directory, "server", ENV)
             resolver = start(["dnsmasq", "--conf-file=/dev/null", "--no-daemon", "--no-resolv", "--no-hosts",
                               "--bind-interfaces", "--listen-address=127.0.0.2", "--port=53",

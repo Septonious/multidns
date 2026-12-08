@@ -17,6 +17,7 @@ if [ -f docs/REV3_RC5.md ]; then cp docs/REV3_RC5.md dist/; fi
 if [ -f docs/REV3_RC6.md ]; then cp docs/REV3_RC6.md dist/; fi
 if [ -f docs/REV3_RC7.md ]; then cp docs/REV3_RC7.md dist/; fi
 if [ -f docs/REV3_RC8.md ]; then cp docs/REV3_RC8.md dist/; fi
+if [ -f docs/REV3_RC9.md ]; then cp docs/REV3_RC9.md dist/; fi
 if [ -f examples/profile-rev3.json ]; then cp examples/profile-rev3.json dist/; fi
 git rev-parse HEAD > dist/SOURCE_COMMIT
 cd dist

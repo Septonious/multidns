@@ -15,13 +15,14 @@ import (
  "sync/atomic"
  "time"
 
+ rev1lab "github.com/Septonious/multidns/internal/rev1lab"
  "github.com/Septonious/multidns/transport/v2/scheduler"
  "github.com/Septonious/multidns/transport/v2/session"
  "github.com/Septonious/multidns/transport/v2/wire"
  "github.com/miekg/dns"
 )
 
-const TransportVersion="3.0.0-rc8"
+const TransportVersion="3.0.0-rc9"
 const legacyTransportVersion="2.0.0-rc9"
 const maxPacketRetries=1
 
@@ -60,6 +61,10 @@ type Client struct {
  cancel context.CancelFunc
  dialer *net.Dialer
  controller *scheduler.Controller
+ lab *rev1lab.Client
+ labGate *scheduler.Gate
+ labMu sync.Mutex
+ labSession *clientSession
  started time.Time
  uploadSize int
  mu sync.Mutex
@@ -119,10 +124,12 @@ func NewClientContext(parent context.Context,p Profile,protector Protector)(*Cli
  if p.ProtocolVersion==3{c.uploadSize=v3UploadCapacity(p.Domain)}
  c.dialer.Control = protectSocket(protector)
  c.diagnostics.Store(true)
+ if p.Domain==RC9LabDomain{if e=c.initRev1Lab(protector);e!=nil{c.Close();return nil,e}}
  return c,nil
 }
 func(c *Client)Close(){
  c.cancel()
+ if c.lab!=nil{c.lab.Close()}
  c.mu.Lock();s:=c.active;c.mu.Unlock()
  if s!=nil{s.mux.Close()}
  c.socketsMu.Lock()
@@ -131,6 +138,7 @@ func(c *Client)Close(){
  c.proxies.Range(func(k,v any)bool{_ = k.(net.Conn).Close();return true})
 }
 func(c *Client)Stats()Stats{
+ if c.lab!=nil{return c.rev1LabStats()}
  c.mu.Lock();s:=c.active;c.mu.Unlock()
  n:=0;var q session.QueueSnapshot;if s!=nil{n=s.mux.Streams();q=s.mux.QueueSnapshot(time.Now())}
  version:=legacyTransportVersion;if c.Profile.ProtocolVersion==3{version=TransportVersion}
@@ -138,14 +146,16 @@ func(c *Client)Stats()Stats{
  return Stats{TransportVersion:version,SessionSeconds:time.Since(c.started).Seconds(),Queries:c.queries.Load(),Replies:c.replies.Load(),LogicalPackets:c.logicalSent.Load(),LogicalDelivered:c.logicalDelivered.Load(),DuplicateReplies:c.duplicates.Load(),PacketRetries:c.packetRetries.Load(),ObsoleteRetries:c.obsoleteRetries.Load(),StaleRemoteHints:c.staleRemoteHints.Load(),EmptyLogicalPackets:c.emptyLogicalPackets.Load(),LogicalFrameBytes:c.logicalFrameBytes.Load(),LastUploadProgressAgeMS:age,FailedPackets:c.failedPackets.Load(),NetworkChanges:c.networkChanges.Load(),Uploaded:c.uploaded.Load(),Downloaded:c.downloaded.Load(),Streams:n,UploadPayloadBytes:c.uploadSize,RaceWidth:c.raceWidth(),AckedBytes:c.acked.Load(),ConsumedBytes:c.consumed.Load(),AbandonedAttempts:c.abandoned.Load(),Queue:q,Accounting:c.account.Snapshot()}
 }
 func(c *Client)StatsJSON()string{
+ if c.lab!=nil{return c.rev1LabJSON(c.lab.StatsJSON())}
  b,_:=json.Marshal(struct{Stats;scheduler.ControllerSnapshot;Groups []Group `json:"groups"`}{c.Stats(),c.controller.Snapshot(time.Now()),c.Profile.Groups})
  return string(b)
 }
 func(c *Client)SummaryJSON()string{
+ if c.lab!=nil{return c.rev1LabJSON(c.lab.SummaryJSON())}
  b,_:=json.Marshal(struct{Stats;GroupCount int `json:"group_count"`;Resolvers []scheduler.PathSnapshot `json:"resolvers"`;Debug bool `json:"debug_enabled"`}{c.Stats(),len(c.Profile.Groups),c.controller.Snapshot(time.Now()).Paths,c.DiagnosticsEnabled()})
  return string(b)
 }
-func(c *Client)SetDiagnostics(enabled bool){c.diagnostics.Store(enabled)}
+func(c *Client)SetDiagnostics(enabled bool){c.diagnostics.Store(enabled);if c.lab!=nil{c.lab.SetDiagnostics(enabled)}}
 func(c *Client)DiagnosticsEnabled()bool{return c.diagnostics.Load()}
 
 func(c *Client)pathTXT(endpoint string)int{
@@ -266,6 +276,7 @@ func(c *Client)waitReady(ctx context.Context,s *clientSession)error{
  }
 }
 func(c *Client)Probe(ctx context.Context)error{
+ if c.lab!=nil{return c.lab.Probe(ctx)}
  s,e:=c.getSession(ctx);if e!=nil{return e};return c.waitReady(ctx,s)
 }
 func(c *Client)newWork(s *clientSession,as []scheduler.Admission,foreground,probe bool,now time.Time)(*packetWork,error){
@@ -451,10 +462,12 @@ func(c *Client)run(s *clientSession){
 func(c *Client)DialContext(ctx context.Context,network,address string)(net.Conn,error){
  host,portText,e:=net.SplitHostPort(address);if e!=nil{return nil,e}
  port,e:=strconv.Atoi(portText);if e!=nil{return nil,e}
+ if c.lab!=nil&&!rc9Loopback(address){return nil,fmt.Errorf("RC9 lab destination must be loopback")}
  switch c.route(host,port,network){
  case "block":return nil,errors.New("blocked by routing rule")
  case "direct":return c.dialer.DialContext(ctx,network,address)
  }
+ if c.lab!=nil{return c.lab.DialContext(ctx,network,address)}
  header,e:=v2OpenHeader(network,address);if e!=nil{return nil,e}
  s,e:=c.getSession(ctx);if e!=nil{return nil,e}
  if e=c.waitReady(ctx,s);e!=nil{return nil,e}

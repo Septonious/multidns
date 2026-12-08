@@ -1,7 +1,7 @@
 name: Prototype builds
 on:
  push:
-  branches: [main, transport-v2, transport-v2-integration, transport-v3-dns]
+  branches: [main, transport-v2, transport-v2-integration, transport-v3-dns, transport-v3-rc9-rev1]
  workflow_dispatch:
 concurrency:
  group: prototype-${{ github.ref }}
@@ -44,16 +44,20 @@ jobs:
        dist/REV3_RC6.md
        dist/REV3_RC7.md
        dist/REV3_RC8.md
+       dist/REV3_RC9.md
        dist/profile-rev3.json
       retention-days: 30
    - name: Packaged Rev3 UDP/53 resolver smoke
-     if: github.ref_name == 'transport-v3-dns'
+     if: github.ref_name == 'transport-v3-dns' || github.ref_name == 'transport-v3-rc9-rev1'
      shell: bash
      run: |
       sudo apt-get update -qq
       sudo apt-get install -y --no-install-recommends dnsmasq-base
       (cd dist && sha256sum -c SHA256SUMS)
       sudo unshare --net bash -c 'ip link set lo up; exec python3 "$1" "$2"' _ "$PWD/scripts/rev3-package-smoke.py" "$PWD/dist"
+      if [ "${{ github.ref_name }}" = transport-v3-rc9-rev1 ]; then
+        sudo unshare --net bash -c 'ip link set lo up; export MULTIDNS_SMOKE_DOMAIN=rc9.rev1.test; exec python3 "$1" "$2"' _ "$PWD/scripts/rev3-package-smoke.py" "$PWD/dist"
+      fi
  android:
   needs: test
   runs-on: ubuntu-24.04

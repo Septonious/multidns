@@ -57,6 +57,7 @@ func(c *Client)socket(ctx context.Context,ep string)(*dnsSocket,error){
  c.sockets[ep]=s;go s.read();return s,nil
 }
 func(c *Client)ResetSockets(){
+ if c.lab!=nil{c.lab.ResetSockets()}
  c.controller.NetworkChanged()
  c.socketsMu.Lock()
  for _,s:=range c.sockets{s.close()}
