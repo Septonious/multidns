@@ -1,0 +1,7 @@
+# RC3 reliability and diagnostic revision
+
+No change to the data envelope or request-rate, wire-byte or per-path admission ceilings. Race mode remains off by default. New profiles use a 2000 ms maximum exchange timeout (previously 1500 ms); existing explicit values remain unchanged. The adaptive exchange timeout continues to apply. The logical reliability deadline is derived from the admitted paths' timeout bounds, leaving room for the original exchange and one recovery round, clamped to 1–5 seconds.
+
+Locally abandoned physical attempts are counted independently instead of being treated as path failures; their leases still release exactly once. Historical RTT samples are explicitly labelled stale after three seconds without an exchange. Sample age and last observed RTT are exported. This does not claim that actual network congestion is absent or change congestion admission thresholds.
+
+New cumulative peer-accepted and peer-consumed byte counters and live queue diagnostics distinguish untransmitted bytes, outstanding ranges, receive credit pressure, and out-of-order data. Peer consumption is not proof of application sink delivery. All tests are local fixtures; the 1.5 Mbps field target has not been qualified. With a 500 physical-QPS cap and 124 envelope payload bytes the upload target is mathematically unattainable on this carrier at these limits. Use authorized infrastructure and measured, permitted budgets for any further capacity qualification.

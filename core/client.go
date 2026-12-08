@@ -21,7 +21,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion="2.0.0-rc2"
+const TransportVersion="2.0.0-rc3"
 const maxPacketRetries=1
 
 type Protector interface{Protect(fd int)bool}
@@ -41,6 +41,10 @@ type Stats struct {
  Streams int `json:"streams"`
  UploadPayloadBytes int `json:"upload_payload_bytes"`
  RaceWidth int `json:"race_width"`
+ AckedBytes uint64 `json:"peer_accepted_bytes"`
+ ConsumedBytes uint64 `json:"peer_consumed_bytes"`
+ AbandonedAttempts uint64 `json:"abandoned_attempts"`
+ Queue session.QueueSnapshot `json:"stream_queue"`
 }
 
 type Client struct {
@@ -61,7 +65,7 @@ type Client struct {
  names map[string]nameEntry
  proxies sync.Map
  diagnostics atomic.Bool
- queries,replies,logicalSent,logicalDelivered,duplicates,packetRetries,failedPackets,networkChanges,uploaded,downloaded atomic.Uint64
+ queries,replies,logicalSent,logicalDelivered,duplicates,packetRetries,failedPackets,networkChanges,uploaded,downloaded,acked,consumed,abandoned atomic.Uint64
 }
 
 type clientSession struct {
@@ -123,8 +127,8 @@ func(c *Client)Close(){
 }
 func(c *Client)Stats()Stats{
  c.mu.Lock();s:=c.active;c.mu.Unlock()
- n:=0;if s!=nil{n=s.mux.Streams()}
- return Stats{TransportVersion:TransportVersion,SessionSeconds:time.Since(c.started).Seconds(),Queries:c.queries.Load(),Replies:c.replies.Load(),LogicalPackets:c.logicalSent.Load(),LogicalDelivered:c.logicalDelivered.Load(),DuplicateReplies:c.duplicates.Load(),PacketRetries:c.packetRetries.Load(),FailedPackets:c.failedPackets.Load(),NetworkChanges:c.networkChanges.Load(),Uploaded:c.uploaded.Load(),Downloaded:c.downloaded.Load(),Streams:n,UploadPayloadBytes:c.uploadSize,RaceWidth:c.raceWidth()}
+ n:=0;var q session.QueueSnapshot;if s!=nil{n=s.mux.Streams();q=s.mux.QueueSnapshot(time.Now())}
+ return Stats{TransportVersion:TransportVersion,SessionSeconds:time.Since(c.started).Seconds(),Queries:c.queries.Load(),Replies:c.replies.Load(),LogicalPackets:c.logicalSent.Load(),LogicalDelivered:c.logicalDelivered.Load(),DuplicateReplies:c.duplicates.Load(),PacketRetries:c.packetRetries.Load(),FailedPackets:c.failedPackets.Load(),NetworkChanges:c.networkChanges.Load(),Uploaded:c.uploaded.Load(),Downloaded:c.downloaded.Load(),Streams:n,UploadPayloadBytes:c.uploadSize,RaceWidth:c.raceWidth(),AckedBytes:c.acked.Load(),ConsumedBytes:c.consumed.Load(),AbandonedAttempts:c.abandoned.Load(),Queue:q}
 }
 func(c *Client)StatsJSON()string{
  b,_:=json.Marshal(struct{Stats;scheduler.ControllerSnapshot;Groups []Group `json:"groups"`}{c.Stats(),c.controller.Snapshot(time.Now()),c.Profile.Groups})
@@ -209,7 +213,7 @@ func(c *Client)handshake(ctx context.Context)(session.Keys,error){
     return session.Keys{},ctx.Err()
    case <-c.ctx.Done():
     remaining:=len(as)-i
-    go func(){for range remaining{late:=<-out;c.finish(late,false,false)}}()
+    go func(){for range remaining{late:=<-out;c.abandon(late)}}()
     return session.Keys{},net.ErrClosed
    }
   }
@@ -264,7 +268,7 @@ func(c *Client)newWork(s *clientSession,as []scheduler.Admission,foreground,prob
  if txt<v2MaxTXT{room-=3}
  // Ranges remain outstanding while the two physical attempts and the
  // bounded exact-packet recovery are unresolved.
- payload:=s.mux.Build(room,now,5*time.Second,false)
+ payload:=s.mux.Build(room,now,reliabilityDeadline(as,time.Duration(c.Profile.TimeoutMS)*time.Millisecond),false)
  plaintext:=payload
  if txt<v2MaxTXT{plaintext=v2LimitPrefix(payload,base64.RawStdEncoding.DecodedLen(txt))}
  packet,e:=s.send.Seal(plaintext);if e!=nil{return nil,e}
@@ -286,7 +290,7 @@ func(c *Client)run(s *clientSession){
   s.mux.Close()
   // The next session may start while old physical attempts expire. Retain
   // their admission leases until actual completion; no old frame is applied.
-  for physical>0{r:=<-out;physical--;c.finish(r,false,false)}
+  for physical>0{r:=<-out;physical--;c.abandon(r)}
  }()
  handle:=func(r attemptResult){
   physical--
@@ -307,6 +311,7 @@ func(c *Client)run(s *clientSession){
      success=true;useful=applied.Data||applied.Acked>0
      w.winner=r.packet;w.useful=useful
      c.logicalDelivered.Add(1);lastGood=now
+     c.acked.Add(applied.Acked);c.consumed.Add(applied.Consumed)
      remoteMore=applied.More
      if useful||remoteMore{idlePoll=20*time.Millisecond;nextPoll=now}else{idlePoll=min(200*time.Millisecond,idlePoll+10*time.Millisecond);nextPoll=now.Add(idlePoll)}
      if !w.foreground{polls--}
@@ -497,3 +502,17 @@ func(c *Client)tryAdmission(now time.Time,foreground bool,exclude [2]string)([]s
 }
 
 func maxTime(a,b time.Time)time.Time{if a.After(b){return a};return b}
+
+func(c *Client)abandon(r attemptResult){
+ c.abandoned.Add(1)
+ r.observation.Abandoned=true
+ _=c.controller.Complete(r.admission.ID,time.Now(),r.observation)
+}
+
+// Leave time for both the original physical exchange and the bounded retry.
+// This does not change the physical admission or request-rate ceilings.
+func reliabilityDeadline(as []scheduler.Admission,timeout time.Duration)time.Duration{
+ var longest time.Duration
+ for _,a:=range as{longest=max(longest,min(timeout,max(150*time.Millisecond,a.RTO)))}
+ return min(5*time.Second,max(time.Second,2*longest+250*time.Millisecond))
+}

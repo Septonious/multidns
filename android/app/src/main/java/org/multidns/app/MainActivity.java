@@ -714,7 +714,7 @@ public final class MainActivity extends Activity {
     try {
       return new JSONObject(
           "{\"name\":\"My"
-              + " server\",\"domain\":\"\",\"client_id\":\"phone\",\"key\":\"\",\"groups\":[],\"rules\":[],\"default_action\":\"tunnel\",\"app_mode\":\"all\",\"apps\":[],\"timeout_ms\":1500}");
+              + " server\",\"domain\":\"\",\"client_id\":\"phone\",\"key\":\"\",\"groups\":[],\"rules\":[],\"default_action\":\"tunnel\",\"app_mode\":\"all\",\"apps\":[],\"timeout_ms\":2000}");
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
@@ -785,7 +785,7 @@ public final class MainActivity extends Activity {
     tuning.addView(raceResolvers);
     text(tuning, "Off by default. When enabled, each attempt consumes independent physical pacing credit.").setTextColor(Ui.MUTED);
     EditText latencyBudget = field(tuning, "Target added network delay (5–500 ms)", "" + original.optInt("latency_target_ms", 30), false);
-    EditText exchangeTimeout = field(tuning, "Maximum DNS timeout (100–30000 ms)", "" + original.optInt("timeout_ms", 1500), false);
+    EditText exchangeTimeout = field(tuning, "Maximum DNS timeout (100–30000 ms)", "" + original.optInt("timeout_ms", 2000), false);
     EditText globalQPS = field(tuning, "Maximum total DNS requests/s", "" + original.optInt("max_qps", 500), false);
     EditText pathQPS = field(tuning, "Maximum requests/s per resolver", "" + original.optInt("path_qps", 40), false);
     latencyBudget.setInputType(InputType.TYPE_CLASS_NUMBER);

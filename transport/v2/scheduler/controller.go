@@ -27,9 +27,9 @@ type path struct {
 	rate float64
 	flight int
 	next,cooldown,lastTune,lastSample,lastIssue time.Time
-	minRTT,srtt,variation time.Duration
+	minRTT,srtt,variation,lastRTT time.Duration
 	consecutive int
-	queries,replies,failures,lossCuts,delayCuts,recoveries uint64
+	queries,replies,failures,lossCuts,delayCuts,recoveries,abandoned uint64
 	upWire,downWire uint64
 }
 type Admission struct {
@@ -41,7 +41,7 @@ type Admission struct {
 	foreground bool
 }
 type Observation struct {
-	Success,Useful,PathUseful,Truncated,Skipped bool
+	Success,Useful,PathUseful,Truncated,Skipped,Abandoned bool
 	RTT time.Duration
 	UpWire,DownWire int
 }
@@ -61,6 +61,9 @@ type PathSnapshot struct {
 	Queries uint64 `json:"queries"`
 	Replies uint64 `json:"replies"`
 	Failures uint64 `json:"timeouts_or_errors"`
+ Abandoned uint64 `json:"abandoned_attempts"`
+ SampleAgeMS int64 `json:"sample_age_ms"`
+ LastRTTMS float64 `json:"last_rtt_ms"`
 	LossCuts uint64 `json:"capacity_loss_cuts"`
 	DelayCuts uint64 `json:"capacity_delay_cuts"`
 	Recoveries uint64 `json:"capacity_recoveries"`
@@ -209,6 +212,7 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 	delete(c.active,id);p:=c.byID[a.Endpoint];p.flight--
 	if o.Skipped{p.queries--;return nil}
 	p.upWire+=uint64(max(0,o.UpWire));p.downWire+=uint64(max(0,o.DownWire))
+	if o.Abandoned{p.abandoned++;return nil}
 	if o.Success{p.replies++}else{p.failures++}
 	// A physical completion always releases its credit. Stale network or
 	// transport feedback must not mutate a newer measurement epoch.
@@ -216,6 +220,7 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 	p.lastSample=now
 	target:=c.config.QueueTarget
 	if o.Success&&o.RTT>0{
+		p.lastRTT=o.RTT
 		wasDown:=p.consecutive>=3
 		p.consecutive=0;p.cooldown=time.Time{}
 		if wasDown{p.recoveries++}
@@ -273,7 +278,7 @@ func(c *Controller)NetworkChanged(){
 	c.generation++;c.rate=startGlobal(c.config);c.lastTune=time.Time{}
 	for _,p:=range c.paths{
 		p.rate=startPath(c.config.PathQPS);p.minRTT=0;p.srtt=0;p.variation=0
-		p.lastSample=time.Time{};p.lastIssue=time.Time{};p.lastTune=time.Time{}
+		p.lastSample=time.Time{};p.lastIssue=time.Time{};p.lastTune=time.Time{};p.lastRTT=0
 		p.cooldown=time.Time{};p.consecutive=0;p.network=p.config.Transport
 		if p.network==""{p.network="udp"}
 	}
@@ -287,12 +292,13 @@ func(c *Controller)Snapshot(now time.Time)ControllerSnapshot{
 		state,status:="yellow","Not sampled";reachable:=p.srtt>0&&p.consecutive<3
 		if p.lastSample.IsZero()&&p.flight>0{status="Probing"}else if !p.lastSample.IsZero()&&!reachable{status="No authenticated reply"}
 		if reachable{state,status="green","Ready"}
-		if p.consecutive>=3||now.Before(p.cooldown){state,status="red","Cooldown"}else if reachable&&!p.lastIssue.IsZero()&&now.Sub(p.lastIssue)<time.Second{state,status="yellow","Recent congestion"}
+		if p.consecutive>=3||now.Before(p.cooldown){state,status="red","Cooldown"}else if reachable&&now.Sub(p.lastSample)>3*time.Second&&p.flight==0{state,status="yellow","Sample stale"}else if reachable&&!p.lastIssue.IsZero()&&now.Sub(p.lastIssue)<time.Second{state,status="yellow","Recent congestion"}
 		if state=="green"&&p.flight>0{status="Active"}
+		age:=int64(-1);if !p.lastSample.IsZero(){age=max(0,now.Sub(p.lastSample).Milliseconds())}
 		out.Paths=append(out.Paths,PathSnapshot{Endpoint:p.config.Endpoint,Transport:p.network,Reachable:reachable,State:state,Status:status,
 			RTTMS:float64(p.srtt)/float64(time.Millisecond),MinRTTMS:float64(p.minRTT)/float64(time.Millisecond),
 			QueueMS:float64(max(0,p.srtt-p.minRTT))/float64(time.Millisecond),Rate:p.rate,Capacity:p.window(c.config.QueueTarget),
-			InFlight:p.flight,MTU:p.config.MTU,Queries:p.queries,Replies:p.replies,Failures:p.failures,
+			InFlight:p.flight,MTU:p.config.MTU,Queries:p.queries,Replies:p.replies,Failures:p.failures,Abandoned:p.abandoned,SampleAgeMS:age,LastRTTMS:float64(p.lastRTT)/float64(time.Millisecond),
 			LossCuts:p.lossCuts,DelayCuts:p.delayCuts,Recoveries:p.recoveries,UpWire:p.upWire,DownWire:p.downWire})
 	}
 	return out

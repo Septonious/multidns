@@ -101,7 +101,7 @@ func (p *Profile) Validate() error {
 		return fmt.Errorf("invalid default action")
 	}
 	if p.TimeoutMS == 0 {
-		p.TimeoutMS = 1500
+		p.TimeoutMS = 2000
 	}
 	if p.TimeoutMS < 100 || p.TimeoutMS > 30000 {
 		return fmt.Errorf("timeout must be 100..30000 ms")

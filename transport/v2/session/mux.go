@@ -139,7 +139,7 @@ func(m *Mux)cleanup(now time.Time){
 
 // ApplyResult is used for demand-driven session polling, not as evidence
 // of application delivery or as congestion credit by itself.
-type ApplyResult struct { More, Data bool; Acked uint64 }
+type ApplyResult struct { More, Data bool; Acked, Consumed uint64 }
 
 func(m *Mux)Apply(payload []byte,now time.Time)(ApplyResult,error){
 	fs,err:=decodeFrames(payload);if err!=nil{return ApplyResult{},err}
@@ -193,9 +193,10 @@ func(m *Mux)Apply(payload []byte,now time.Time)(ApplyResult,error){
 			if e!=nil{return result,e}
 			result.Data=result.Data||fresh
 		case ackFrame:
-			before:=s.txBase
+			before, consumed:=s.txBase,s.peerConsumed
 			if e:=s.acceptAck(f);e!=nil{return result,e}
 			result.Acked+=s.txBase-before
+			result.Consumed+=s.peerConsumed-consumed
 		case finFrame:
 			if f.offset<s.rxContig||f.offset>s.rxConsumed+window||
 				(s.rxFin&&s.rxFinal!=f.offset)||
@@ -328,3 +329,34 @@ func(s *Stream)SetWriteDeadline(t time.Time)error{
 	s.mux.mu.Lock();defer s.mux.mu.Unlock();s.writeDeadline=t;s.signal();return nil
 }
 var _ net.Conn=(*Stream)(nil)
+
+// QueueSnapshot is a read-only diagnostic, not an admission signal.
+// Buffered acceptance and peer consumption are not proof of final sink delivery.
+type QueueSnapshot struct {
+ PendingBytes uint64 `json:"pending_send_bytes"`
+ UnsentBytes uint64 `json:"unsent_bytes"`
+ OutstandingBytes uint64 `json:"outstanding_range_bytes"`
+ ReadableBytes uint64 `json:"readable_bytes"`
+ OutOfOrderBytes uint64 `json:"out_of_order_bytes"`
+ CreditBlockedStreams int `json:"credit_blocked_streams"`
+ AwaitingAckStreams int `json:"awaiting_ack_streams"`
+ ExpiredRanges int `json:"expired_ranges"`
+}
+func(m *Mux)QueueSnapshot(now time.Time)QueueSnapshot{
+ m.mu.Lock();defer m.mu.Unlock()
+ var q QueueSnapshot
+ for _,s:=range m.streams{
+  if s.err!=nil||s.retired{continue}
+  q.PendingBytes+=s.txEnd-s.txBase
+  q.UnsentBytes+=s.txEnd-s.txNext
+  q.ReadableBytes+=s.rxContig-s.rxConsumed
+  if s.txEnd>s.txNext&&s.txNext>=s.peerConsumed+window{q.CreditBlockedStreams++}
+  if len(s.flights)>0{q.AwaitingAckStreams++}
+  for _,r:=range s.flights{
+   q.OutstandingBytes+=r.end-r.start
+   if !now.Before(r.due){q.ExpiredRanges++}
+  }
+  for _,r:=range s.rxRanges{q.OutOfOrderBytes+=r.end-r.start}
+ }
+ return q
+}
