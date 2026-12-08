@@ -54,8 +54,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.0.13004108'
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          : "${ANDROID_HOME:?Android SDK missing on hosted runner}"
+          sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -x "$sdkmanager"
+          "$sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.0.13004108'
       - run: bash scripts/build-android.sh
       - run: cd android && ./gradlew --no-daemon testDebugUnitTest
       - run: |
