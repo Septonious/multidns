@@ -8,6 +8,7 @@ import (
  "time"
 
  "github.com/miekg/dns"
+ "github.com/Septonious/multidns/transport/v2/wire"
 )
 
 type raceFixture struct{
@@ -23,7 +24,8 @@ func(f *raceFixture)handler(s *Server,path int)dns.Handler{
    name:=q.Question[0].Name
    f.mu.Lock()
    previous:=f.seen[name]
-   if f.armed&&f.target==""&&len(previous)==0{f.target=name}
+   packet,_:=v2Extract(q,s.Domain,v2DataLabel)
+   if f.armed&&f.target==""&&len(previous)==0&&len(packet)>wire.Overhead{f.target=name}
    f.seen[name]=append(previous,path)
    drop:=name==f.target&&len(previous)<f.dropN
    f.mu.Unlock()

@@ -42,3 +42,18 @@ func TestDiagnosticWrongKey(t *testing.T){
  c,e:=NewClient(p,nil);if e!=nil{t.Fatal(e)};defer c.Close()
  if h:=c.Diagnostic(context.Background(),ep);h.Healthy{t.Fatal("wrong key accepted")}
 }
+
+func TestInitialPathSamplesWithoutApplicationTraffic(t *testing.T){
+ p,s:=testProfile(t)
+ for range 6{p.Groups[0].Resolvers=append(p.Groups[0].Resolvers,testDNS(t,s))}
+ ctx,cancel:=context.WithTimeout(context.Background(),4*time.Second);defer cancel()
+ c,e:=NewClientContext(ctx,p,nil);if e!=nil{t.Fatal(e)};defer c.Close()
+ if e=c.Probe(ctx);e!=nil{t.Fatal(e)}
+ ticker:=time.NewTicker(20*time.Millisecond);defer ticker.Stop()
+ for{
+  all:=true
+  for _,h:=range c.healthSnapshot(){if !h.Healthy{all=false}}
+  if all{return}
+  select{case <-ctx.Done():t.Fatal("some configured paths never sampled");case <-ticker.C:}
+ }
+}

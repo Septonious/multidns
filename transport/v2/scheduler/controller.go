@@ -175,6 +175,7 @@ func(c *Controller)Try(now time.Time,foreground bool)(Admission,time.Time,error)
 	}
 	sort.SliceStable(ready,func(i,j int)bool{
 		a,b:=ready[i],ready[j]
+		if a.lastSample.IsZero()!=b.lastSample.IsZero(){return a.lastSample.IsZero()}
 		if a.score()==b.score(){return a.next.Before(b.next)}
 		return a.score()<b.score()
 	})
@@ -284,6 +285,7 @@ func(c *Controller)Snapshot(now time.Time)ControllerSnapshot{
 		InFlight:s.InFlight,UpInFlight:s.UpBytes,DownInFlight:s.DownBytes,SharedCuts:c.sharedCuts,PairFailures:c.pairFailures}
 	for _,p:=range c.paths{
 		state,status:="yellow","Not sampled";reachable:=p.srtt>0&&p.consecutive<3
+		if p.lastSample.IsZero()&&p.flight>0{status="Probing"}else if !p.lastSample.IsZero()&&!reachable{status="No authenticated reply"}
 		if reachable{state,status="green","Ready"}
 		if p.consecutive>=3||now.Before(p.cooldown){state,status="red","Cooldown"}else if reachable&&!p.lastIssue.IsZero()&&now.Sub(p.lastIssue)<time.Second{state,status="yellow","Recent congestion"}
 		if state=="green"&&p.flight>0{status="Active"}
@@ -327,6 +329,7 @@ func(c *Controller)TryRace(now time.Time,foreground bool,exclude [2]string)([]Ad
 	}
 	sort.SliceStable(ready,func(i,j int)bool{
 		a,b:=ready[i],ready[j]
+		if a.lastSample.IsZero()!=b.lastSample.IsZero(){return a.lastSample.IsZero()}
 		// During recovery, prefer observed responsive partners.
 		if exclude[0]!=""{
 			ha:=a.srtt>0&&a.consecutive==0
@@ -376,4 +379,12 @@ func(c *Controller)TryRace(now time.Time,foreground bool,exclude [2]string)([]Ad
 	a,when,e:=c.Try(now,foreground)
 	if e!=nil{return nil,earliest(next,when),e}
 	return []Admission{a},time.Time{},nil
+}
+
+// InitialSamplesPending requests at most one initial observation per path
+// per network epoch. These exchanges go through the ordinary physical gate.
+func(c *Controller)InitialSamplesPending()bool{
+ c.mu.Lock();defer c.mu.Unlock()
+ for _,p:=range c.paths{if p.lastSample.IsZero()&&p.flight==0{return true}}
+ return false
 }

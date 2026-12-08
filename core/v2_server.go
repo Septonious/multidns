@@ -63,6 +63,7 @@ type v2Server struct {
 	sessions map[uint16]*v2ServerSession
 	hellos map[[16]byte]v2HelloRecord
 	nextSlot uint16
+ lastAdmissionLog time.Time
 	slots,streamSlots chan struct{}
 }
 func newV2Server(domain,key string)*v2Server{
@@ -74,7 +75,7 @@ func newV2Server(domain,key string)*v2Server{
 func(s *v2Server)prune(now time.Time){
 	var expired []*v2ServerSession
 	for slot,v:=range s.sessions{
-		if v.closed.Load()||now.Sub(time.Unix(0,v.last.Load()))>v2SessionIdle||now.Sub(v.created)>v2SessionLifetime||(now.Sub(time.Unix(0,v.last.Load()))>v2EmptySessionIdle&&!v.mux.Pending()){
+		if v.closed.Load()||now.Sub(time.Unix(0,v.last.Load()))>v2SessionIdle||now.Sub(v.created)>v2SessionLifetime||(now.Sub(time.Unix(0,v.last.Load()))>v2EmptySessionIdle&&len(v.slots)==0&&!v.mux.Pending()){
 			delete(s.sessions,slot);expired=append(expired,v)
 		}
 	}
@@ -106,7 +107,9 @@ func(s *v2Server)hello(packet []byte,now time.Time)([]byte,error){
 		return r.welcome,nil
 	}
 	if len(s.sessions)>=v2MaxSessions||len(s.hellos)>=2048{
- log.Printf("multidns session admission refused: sessions=%d/%d handshakes=%d streams=%d",len(s.sessions),v2MaxSessions,len(s.hellos),len(s.streamSlots))
+ if now.Sub(s.lastAdmissionLog)>=10*time.Second{
+  log.Printf("multidns session admission refused: sessions=%d/%d handshakes=%d streams=%d",len(s.sessions),v2MaxSessions,len(s.hellos),len(s.streamSlots));s.lastAdmissionLog=now
+ }
  return nil,session.ErrStreamLimit
  }
 	var slot uint16

@@ -278,6 +278,7 @@ func(c *Client)run(s *clientSession){
  physical,polls:=0,0
  ready,remoteMore:=false,false
  lastGood:=time.Now()
+ var busySince time.Time
  lastSend:=time.Time{}
  nextPoll:=time.Time{}
  idlePoll:=20*time.Millisecond
@@ -330,14 +331,18 @@ func(c *Client)run(s *clientSession){
  for{
   if c.ctx.Err()!=nil||s.mux.Context().Err()!=nil{return}
   now:=time.Now()
-  if now.Sub(s.created)>23*time.Hour||now.Sub(lastGood)>20*time.Second&&(!ready||s.mux.Pending()){return}
+  if !ready||s.mux.Pending(){
+   if busySince.IsZero(){busySince=now}
+   if now.Sub(maxTime(lastGood,busySince))>20*time.Second{return}
+  }else{busySince=time.Time{}}
+  if now.Sub(s.created)>23*time.Hour{return}
   // Drain completed replies before sending another logical packet.
   select{case r:=<-out:handle(r);continue;default:}
   for len(retry)>0&&now.Sub(retry[0].created)>=4*time.Second{
    w:=retry[0];retry=retry[1:];c.failedPackets.Add(1);s.mux.PacketFailed(w.payload,now)
   }
   foreground:=s.mux.HasSend(now)
-  wantPoll:=(!ready&&polls==0)||(s.mux.Pending()&&(remoteMore||polls==0&&!now.Before(nextPoll)))||now.Sub(lastSend)>30*time.Second&&polls==0
+  wantPoll:=c.controller.InitialSamplesPending()||(!ready&&polls==0)||(s.mux.Pending()&&(remoteMore||polls==0&&!now.Before(nextPoll)))||now.Sub(lastSend)>30*time.Second&&polls==0
   var next time.Time
   if len(retry)>0||foreground||wantPoll{
    var w *packetWork
@@ -370,7 +375,7 @@ func(c *Client)run(s *clientSession){
    if !errors.Is(e,scheduler.ErrBusy){return}
   }
   delay:=20*time.Millisecond
-  if !s.mux.Pending()&&ready&&physical==0&&len(retry)==0{delay=time.Second}
+  if !s.mux.Pending()&&ready&&physical==0&&len(retry)==0&&!c.controller.InitialSamplesPending(){delay=time.Second}
   if !next.IsZero(){delay=max(time.Millisecond,min(delay,time.Until(next)))}
   timer:=time.NewTimer(delay)
   select{
@@ -490,3 +495,5 @@ func(c *Client)tryAdmission(now time.Time,foreground bool,exclude [2]string)([]s
  if e!=nil{return nil,when,e}
  return []scheduler.Admission{a},when,nil
 }
+
+func maxTime(a,b time.Time)time.Time{if a.After(b){return a};return b}

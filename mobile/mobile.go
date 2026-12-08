@@ -171,7 +171,7 @@ func (e *Engine) TestLatency(profile string, events Events) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	e.mu.Lock()
 	if e.stopped {
 		e.mu.Unlock()

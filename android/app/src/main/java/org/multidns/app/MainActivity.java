@@ -391,7 +391,7 @@ public final class MainActivity extends Activity {
             "reachable",
             !resolver.optString("state").isEmpty()
                 && !resolver.optString("state").equals("red")
-                && !resolver.optString("status").equals("Checking"))) healthy++;
+                && !resolver.optString("status").equals("Checking") && !resolver.optString("status").equals("Not sampled") && !resolver.optString("status").equals("Probing") && !resolver.optString("status").equals("No authenticated reply"))) healthy++;
       }
       if (downValue != null) downValue.setText(String.format(Locale.US, "%.2f", downloadRate));
       if (upValue != null) upValue.setText(String.format(Locale.US, "%.2f", uploadRate));
@@ -1130,7 +1130,7 @@ public final class MainActivity extends Activity {
         double rtt = row.optDouble("rtt_ms", 0);
         card.set(
             row.optString("state", "yellow"),
-            row.optString("status", "Checking"),
+            row.optString("status", "Not sampled"),
             rtt > 0 ? String.format(Locale.ROOT, "%.0f ms", rtt) : "—",
             row.optInt("streams")
                 + (row.optInt("streams") == 1 ? " stream" : " streams")
