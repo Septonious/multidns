@@ -21,7 +21,8 @@ jobs:
       - run: go test -mod=readonly -race -count=3 -timeout=180s ./core -run '^TestRev4'
       - run: go test -mod=readonly -race -count=1 -timeout=300s -p=1 ./...
       - run: go vet -mod=readonly ./...
-      - run: bash -n deploy/multidns deploy/install-rev4 scripts/test-management.sh
+      - run: |
+          for f in deploy/multidns deploy/install-rev4 scripts/test-management.sh; do bash -n "$f"; done
   linux:
     needs: test
     runs-on: ubuntu-24.04
