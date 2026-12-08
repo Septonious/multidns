@@ -1,0 +1,69 @@
+name: Rev3 RC5 local compatibility and queue qualification
+on:
+  push:
+    branches: [transport-v3-rc5-qualification]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [rc4, rc5]
+        network: [variable, queue]
+        phase: [upload, download, duplex]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Record and stage exact runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/test-source
+          if [ "${{ matrix.version }}" = rc4 ]; then
+            cp core/rev3_sustained_test.go "$RUNNER_TEMP/rev3_sustained_test.go"
+            git fetch --depth=1 origin 1e4b137e6777d68fb6cd2abade10942e11b2f083
+            git checkout --detach FETCH_HEAD
+            cp "$RUNNER_TEMP/rev3_sustained_test.go" core/
+          fi
+          git rev-parse HEAD > evidence/runtime-source
+      - name: Controlled shared queue and variable delay qualification
+        shell: bash
+        env:
+          MULTIDNS_SUSTAINED_SECONDS: '15'
+          MULTIDNS_SUSTAINED_PHASE: ${{ matrix.phase }}
+          MULTIDNS_FIXTURE_NETWORK: ${{ matrix.network }}
+          MULTIDNS_MATRIX_PROFILE: control
+          MULTIDNS_BOUNDED_BACKLOG: '1'
+        run: |
+          set -o pipefail
+          go test -race -v -count=2 -timeout=180s -run '^TestRev3SustainedLocal$' ./core | tee evidence/results.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc5-${{ matrix.version }}-${{ matrix.network }}-${{ matrix.phase }}
+          path: evidence/
+  tcp-compatibility:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: UDP-first transition and fixed carrier tests
+        run: go test -race -v -count=3 -timeout=90s -run '^Test(MatchedTruncation|Rev3UDPFirstTCPCompatibility)$' ./core
+      - name: Build exact runtime packages
+        run: rm -rf dist && bash scripts/build-binaries.sh
+      - name: Real isolated DNS over UDP and TCP port 53
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends dnsmasq-base
+          for mode in auto tcp; do
+            sudo unshare --net bash -c 'ip link set lo up; exec python3 "$1" "$2" "$3"' _ "$PWD/scripts/rev3-package-smoke.py" "$PWD/dist" "$mode"
+          done

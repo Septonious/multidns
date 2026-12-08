@@ -92,6 +92,14 @@ def main():
                 profile.write_text(json.dumps({"domain": DOMAIN, "protocol_version": 3,
                     "client_id": "12345678", "key": KEY, "groups": [{"resolvers": ["127.0.0.2"]}],
                     "timeout_ms": 1500, "default_action": "tunnel"}))
+                # Explicit TCP compatibility test on actual port 53; both modes
+                # are isolated in a network namespace and use local dnsmasq only.
+                mode = sys.argv[2] if len(sys.argv) > 2 else "auto"
+                assert mode in ("auto", "tcp")
+                p = json.loads(profile.read_text())
+                p["resolver_settings"] = {"127.0.0.2:53": {"transport": mode}}
+                profile.write_text(json.dumps(p))
+                print("packaged DNS transport:", mode)
                 client = start([str(DIST / "multidns-client-linux-amd64"), "-profile", str(profile),
                                 "-listen", "127.0.0.1:1080"], directory, "client")
                 with wait_socks(client) as conn:
