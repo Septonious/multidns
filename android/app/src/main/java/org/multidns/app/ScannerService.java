@@ -14,7 +14,7 @@ import org.json.*;
 
 public final class ScannerService extends Service {
   static volatile String state = "Idle";
-  static volatile long scanned, working;
+  static volatile long scanned, working, total, responding;
   static volatile boolean running;
   static final ArrayList<String> recent = new ArrayList<>();
   private Engine engine;
@@ -42,6 +42,7 @@ public final class ScannerService extends Service {
     }
     scanned = 0;
     working = 0;
+    responding = 0;
     synchronized (recent) {
       recent.clear();
     }
@@ -105,7 +106,7 @@ public final class ScannerService extends Service {
     StringBuilder b = new StringBuilder();
     synchronized (DB_LOCK) {
       try (SQLiteDatabase db = db(c);
-           Cursor cursor = db.rawQuery("SELECT endpoint,rtt,json FROM results ORDER BY CASE WHEN rtt>0 THEN rtt ELSE 999999 END ASC", null)) {
+           Cursor cursor = db.rawQuery("SELECT endpoint,rtt,json FROM results WHERE rtt>0 ORDER BY rtt ASC", null)) {
         int shown = 0;
         while (cursor.moveToNext() && shown < 150) {
           JSONObject row;
@@ -152,6 +153,7 @@ public final class ScannerService extends Service {
     android.content.SharedPreferences prefs = getSharedPreferences("scan-progress", 0);
     try {
       Mobile.validateScan(options);
+      long validatedTotal = Mobile.scanTotal(options);
       JSONObject parsed = new JSONObject(options);
       String fingerprint =
           android.util.Base64.encodeToString(
@@ -161,6 +163,9 @@ public final class ScannerService extends Service {
       if (resume && !fingerprint.equals(prefs.getString("fingerprint", "")))
         throw new Exception("Scan settings changed. Start a new scan instead.");
       nextIndex = resume ? prefs.getLong("next", 0) : 0;
+      if (nextIndex < 0 || nextIndex > validatedTotal) throw new Exception("Invalid saved checkpoint");
+      completed.clear();
+      total = validatedTotal;
       parsed.put("resume_at", nextIndex);
       options = parsed.toString();
       prefs.edit().putString("fingerprint", fingerprint).putLong("next", nextIndex).apply();
@@ -171,6 +176,14 @@ public final class ScannerService extends Service {
       return START_NOT_STICKY;
     }
     if (!resume) clear(this);
+    else {
+      synchronized (DB_LOCK) {
+        try (SQLiteDatabase db = db(this);
+             Cursor cursor = db.rawQuery("SELECT COUNT(*), COALESCE(SUM(tunnel),0), COALESCE(SUM(CASE WHEN rtt>0 THEN 1 ELSE 0 END),0) FROM results", null)) {
+          if (cursor.moveToFirst()) { scanned = cursor.getLong(0); working = cursor.getLong(1); responding = cursor.getLong(2); }
+        }
+      }
+    }
     final String scanOptions = options;
     new Thread(
             () -> {
@@ -186,6 +199,16 @@ public final class ScannerService extends Service {
                         JSONObject r = new JSONObject(message);
                         synchronized (DB_LOCK) {
                           try (SQLiteDatabase db = db(this)) {
+                            boolean existed = false;
+                            int previousTunnel = 0;
+                            boolean previousResponding = false;
+                            try (Cursor previous = db.rawQuery("SELECT tunnel,rtt FROM results WHERE endpoint=?", new String[] {r.getString("endpoint")})) {
+                              if (previous.moveToFirst()) {
+                                existed = true;
+                                previousTunnel = previous.getInt(0);
+                                previousResponding = previous.getLong(1) > 0;
+                              }
+                            }
                             ContentValues values = new ContentValues();
                             values.put("endpoint", r.getString("endpoint"));
                             values.put("txt", r.optBoolean("txt") ? 1 : 0);
@@ -193,8 +216,11 @@ public final class ScannerService extends Service {
                             values.put("tunnel", r.optBoolean("tunnel") ? 1 : 0);
                             values.put("rtt", r.optLong("rtt_ms"));
                             values.put("json", message);
-                            db.insertWithOnConflict(
-                                "results", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                            if (db.insertWithOnConflict("results", null, values, SQLiteDatabase.CONFLICT_REPLACE) < 0)
+                              throw new IOException("Result insert failed");
+                            if (!existed) scanned++;
+                            working += (r.optBoolean("tunnel") ? 1 : 0) - previousTunnel;
+                            responding += (r.optLong("rtt_ms") > 0 ? 1 : 0) - (previousResponding ? 1 : 0);
                           }
                         }
                         synchronized (completed) {
@@ -206,8 +232,6 @@ public final class ScannerService extends Service {
                               .putLong("next", nextIndex)
                               .apply();
                         }
-                        scanned++;
-                        if (r.optBoolean("tunnel")) working++;
                       } catch (Exception e) {
                         state = "Storage error: " + e.getMessage();
                         engine.stopScan();

@@ -56,9 +56,10 @@ public final class MainActivity extends Activity {
                 ScannerService.state
                     + " · "
                     + ScannerService.scanned
+                    + (ScannerService.total > 0 ? "/" + ScannerService.total : "")
                     + " tested · "
                     + ScannerService.working
-                    + " tunnel verified");
+                    + " tunnel verified · " + ScannerService.responding + " DNS replies");
           if (scanResults != null && resultChecks != null && !scanRefreshing) {
             scanRefreshing = true;
             final TextView output = scanResults;
@@ -1534,6 +1535,11 @@ public final class MainActivity extends Activity {
     }
   }
 
+  private static String boundedWorkerSetting(String value) {
+    try { return Integer.toString(Math.max(1, Math.min(4, Integer.parseInt(value)))); }
+    catch (NumberFormatException e) { return "4"; }
+  }
+
   private void scanner() {
     clear();
     selectTab(1);
@@ -1558,13 +1564,13 @@ public final class MainActivity extends Activity {
             .setTitle("Address inventory")
             .setMessage(summary.optInt("entries") + " entries · " + summary.optString("unique_addresses", "0") + " distinct addresses\n"
                 + summary.optString("overlapping_addresses", "0") + " overlapping addresses · " + summary.optInt("invalid") + " invalid entries\n\n"
-                + "No network requests sent. Select NS only for CIDR inventory (up to 8192 addresses). Detailed checks use explicit endpoints.")
+                + "No network requests sent. Select NS only for CIDR inventory (up to 1,048,576 addresses). Detailed checks use explicit endpoints.")
             .setPositiveButton("OK", null).show();
       } catch (Exception e) { error(e.getMessage()); }
     });
     LinearLayout scanAdvanced =
-        fold(settings, "Scan options", "NS-only inventory accepts CIDR prefixes, up to 8192 addresses in networks you administer. Detailed tests: up to 100 explicit endpoints. Shared probe pacing applies.");
-    workers = field(scanAdvanced, "DNS workers (1–4)", prefs.getString("workers", "4"), false);
+        fold(settings, "Scan options", "NS-only inventory accepts CIDR prefixes, up to 1,048,576 addresses in networks you administer. Detailed tests: up to 100 explicit endpoints. Shared probe pacing applies.");
+    workers = field(scanAdvanced, "DNS workers (1–4)", boundedWorkerSetting(prefs.getString("workers", "4")), false);
     timeout =
         field(
             scanAdvanced,
