@@ -29,7 +29,7 @@ jobs:
    - run: rm -rf dist && bash scripts/build-binaries.sh
    - uses: actions/upload-artifact@v4
      with:
-      name: multidns-linux-binaries-${{ github.sha }}
+      name: multidns-linux-binaries-${{ github.sha }}-attempt-${{ github.run_attempt }}
       path: |
        dist/multidns-*-linux-*
        dist/multidns
@@ -58,16 +58,35 @@ jobs:
    - run: ANDROID_PACKAGE_ONLY=1 bash scripts/build-android.sh
    - uses: actions/upload-artifact@v4
      with:
-      name: multidns-android-debug-apk-${{ github.sha }}
+      name: multidns-android-debug-apk-${{ github.sha }}-attempt-${{ github.run_attempt }}
       path: android/app/build/outputs/apk/debug/app-debug.apk
       if-no-files-found: error
       retention-days: 30
-   - name: Android lint and unit tests
+   - name: Android lint
      run: |
       cd android
-      ./gradlew --no-daemon lintDebug testDebugUnitTest
+      ./gradlew --no-daemon lintDebug
+   - name: Android unit tests (retry transient dependency errors)
+     shell: bash
+     run: |
+      cd android
+      for attempt in 1 2 3; do
+        if ./gradlew --no-daemon testDebugUnitTest --stacktrace > "$RUNNER_TEMP/robolectric-$attempt.log" 2>&1; then
+          cat "$RUNNER_TEMP/robolectric-$attempt.log"
+          exit 0
+        fi
+        cat "$RUNNER_TEMP/robolectric-$attempt.log"
+        if ! grep -R -q 'MavenArtifactFetcher\|Could not resolve\|Could not GET' "$RUNNER_TEMP/robolectric-$attempt.log" app/build/test-results/testDebugUnitTest/; then
+          exit 1
+        fi
+        if [ "$attempt" = 3 ]; then exit 1; fi
+        sleep $((attempt * 15))
+      done
    - uses: actions/upload-artifact@v4
      if: always()
      with:
-      name: android-lint-report
-      path: android/app/build/reports/lint-results-debug.html
+      name: android-qualification-attempt-${{ github.run_attempt }}
+      path: |
+       android/app/build/reports/lint-results-debug.html
+       android/app/build/reports/tests/testDebugUnitTest/
+       android/app/build/test-results/testDebugUnitTest/
