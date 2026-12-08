@@ -72,7 +72,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         try:
-            assert subprocess.check_output([str(DIST / "multidns-server-linux-amd64"), "-version"], text=True).strip() == "3.0.0-rc4"
+            assert subprocess.check_output([str(DIST / "multidns-server-linux-amd64"), "-version"], text=True).strip() == "3.0.0-rc5"
             server = start([str(DIST / "multidns-server-linux-amd64"), "-listen", "127.0.0.1:53", "-domain", DOMAIN], directory, "server", ENV)
             resolver = start(["dnsmasq", "--conf-file=/dev/null", "--no-daemon", "--no-resolv", "--no-hosts",
                               "--bind-interfaces", "--listen-address=127.0.0.2", "--port=53",

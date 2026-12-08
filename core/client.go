@@ -20,7 +20,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion="3.0.0-rc4"
+const TransportVersion="3.0.0-rc5"
 const legacyTransportVersion="2.0.0-rc9"
 const maxPacketRetries=1
 
@@ -151,7 +151,7 @@ func(c *Client)attempt(w *packetWork,a scheduler.Admission,out chan<- attemptRes
  o:=scheduler.Observation{RTT:time.Since(start),UpWire:w.query.Len()+64}
  var packet []byte
  if r!=nil{
-  o.DownWire=r.Len()+64;o.Truncated=r.Truncated
+  o.DownWire=r.Len()+64;o.Truncated=matchedTruncation(w.query,r)
   if e==nil{packet,e=v2ParseReply(w.query,r)}
  }
  if e==nil&&len(packet)==0{e=errV2DNS}

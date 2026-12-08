@@ -1,7 +1,7 @@
 name: Rev3 RC4 variable-network qualification
 on:
   push:
-    branches: [transport-v3-dns]
+    branches: [transport-v3-rc4-historical]
   workflow_dispatch:
 permissions:
   contents: read

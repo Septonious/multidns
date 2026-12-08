@@ -100,7 +100,7 @@ func (p *Profile) Validate() error {
   ep,e:=Endpoint(addr);if e!=nil{return e}
   if s.MTU!=0&&(s.MTU<512||s.MTU>1232){return fmt.Errorf("DNS MTU must be 512..1232")}
   if s.TXTBytes!=0&&(s.TXTBytes<64||s.TXTBytes>1024){return fmt.Errorf("TXT limit must be 64..1024 bytes")}
-  if s.Transport!=""&&s.Transport!="udp"&&s.Transport!="tcp"{return fmt.Errorf("transport must be udp or tcp")}
+  if s.Transport!=""&&s.Transport!="auto"&&s.Transport!="udp"&&s.Transport!="tcp"{return fmt.Errorf("transport must be auto, udp or tcp")}
   normalized[ep]=s
  }
  p.ResolverSettings=normalized

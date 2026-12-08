@@ -106,6 +106,15 @@ func v2ReplyCapacity(req *dns.Msg,mtu,txtLimit,rawLimit int)int{
  }
  return lo
 }
+// The physical exchange has already checked the DNS transaction ID and
+// source socket. A malformed or unrelated reply cannot change the carrier.
+func matchedTruncation(req,r *dns.Msg)bool{
+ return req!=nil&&r!=nil&&r.Response&&r.Opcode==dns.OpcodeQuery&&
+  r.Truncated&&r.Rcode==dns.RcodeSuccess&&len(req.Question)==1&&len(r.Question)==1&&
+  strings.EqualFold(req.Question[0].Name,r.Question[0].Name)&&
+  r.Question[0].Qtype==req.Question[0].Qtype&&r.Question[0].Qclass==req.Question[0].Qclass
+}
+
 func v2ParseReply(req,r *dns.Msg)([]byte,error){
 	if r==nil||!r.Response||r.Opcode!=dns.OpcodeQuery||r.Truncated||r.Rcode!=dns.RcodeSuccess||
 		len(r.Question)!=1||!strings.EqualFold(r.Question[0].Name,req.Question[0].Name)||

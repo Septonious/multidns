@@ -40,6 +40,7 @@ jobs:
        dist/REV3_RC2.md
        dist/REV3_RC3.md
        dist/REV3_RC4.md
+       dist/REV3_RC5.md
        dist/profile-rev3.json
       retention-days: 30
    - name: Packaged Rev3 UDP/53 resolver smoke
