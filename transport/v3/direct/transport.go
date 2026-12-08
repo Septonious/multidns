@@ -32,7 +32,7 @@ type Config struct {
 	// Target is the literal loopback UDP endpoint selected by the operator.
 	Target      netip.AddrPort
 	Allowed     []netip.Prefix
-	Users       map[uint16]Key
+	Users       map[UserID]Key
 	MaxPeers    int
 	MaxPayload  int
 	IdleTimeout time.Duration
@@ -63,12 +63,12 @@ func NewServer(config Config) (*Server, error) {
 			return nil, errors.New("use valid IPv4 or IPv6 source prefixes")
 		}
 	}
-	if len(config.Users) == 0 || len(config.Users) > 1024 {
-		return nil, errors.New("configure 1..1024 users")
+	if len(config.Users) == 0 || len(config.Users) > 10 {
+		return nil, errors.New("configure 1..10 users")
 	}
 	keys := make(map[Key]bool, len(config.Users))
 	for id, key := range config.Users {
-		if id == 0 || key == (Key{}) || keys[key] {
+		if !id.valid() || key == (Key{}) || keys[key] {
 			return nil, errors.New("users require nonzero IDs and distinct keys")
 		}
 		keys[key] = true
@@ -122,6 +122,7 @@ func tuneSocket(conn *net.UDPConn) error {
 // Serve owns listener and closes it on return. A session is pinned to the
 // source that opened it. A client creates a fresh session after a network move.
 func (s *Server) Serve(parent context.Context, listener *net.UDPConn) error {
+	if listener == nil { return errors.New("UDP listener is required") }
 	if !s.serving.CompareAndSwap(false, true) {
 		return errors.New("direct server is already running")
 	}
@@ -139,7 +140,7 @@ func (s *Server) Serve(parent context.Context, listener *net.UDPConn) error {
 		return err
 	}
 
-	verifiers := make(map[uint16]*authenticator, len(s.config.Users))
+	verifiers := make(map[UserID]*authenticator, len(s.config.Users))
 	for id, key := range s.config.Users {
 		a := newAuthenticator(key)
 		verifiers[id] = &a
@@ -250,6 +251,7 @@ func (r *relay) receive(id sessionID, peer *association) {
 				return
 			}
 			s.receiveErrors.Add(1)
+			time.Sleep(10 * time.Millisecond)
 			continue
 		}
 		if n > s.config.MaxPayload {
@@ -274,6 +276,9 @@ func (r *relay) receive(id sessionID, peer *association) {
 			continue
 		}
 		s.fromService.Add(uint64(n))
+		r.mu.Lock()
+		if r.peers[id] == peer { peer.lastSeen = time.Now() }
+		r.mu.Unlock()
 	}
 }
 
