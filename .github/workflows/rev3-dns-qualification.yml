@@ -1,0 +1,54 @@
+name: Rev3 DNS comparison
+on:
+  push:
+    branches: [transport-v3-dns]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  comparison:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [rev1, candidate]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Record and stage exact source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/candidate-source
+          if [ "${{ matrix.version }}" = rev1 ]; then
+            cp core/rev3_dns_qualification_test.go "$RUNNER_TEMP/rev3_dns_qualification_test.go"
+            git fetch --depth=1 origin deb255d2558a7530ad375f422971f9795a33c163
+            git checkout --detach FETCH_HEAD
+            cp "$RUNNER_TEMP/rev3_dns_qualification_test.go" core/
+          fi
+          git rev-parse HEAD > evidence/tested-source
+      - name: Controlled DNS forwarding comparison
+        shell: bash
+        env:
+          MULTIDNS_REV3_QUALIFY: '1'
+          MULTIDNS_REV3_BASELINE: ${{ matrix.version }}
+        run: |
+          set -o pipefail
+          go test -race -v -count=2 -timeout=300s -run '^TestRev3DNSForwarderQualification$' ./core | tee evidence/comparison.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rev3-dns-${{ matrix.version }}-${{ github.sha }}
+          path: evidence/
+  safety:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - run: go test -race -count=1 -timeout=180s ./...
+      - run: go vet ./...
