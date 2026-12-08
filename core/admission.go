@@ -10,11 +10,16 @@ import (
 var errPathBusy = errors.New("resolver has no spare capacity")
 
 type admission struct {
-	wake    chan struct{}
-	stream  uint32
-	bulk    bool
-	op      byte
-	started time.Time
+	wake       chan struct{}
+	stream     uint32
+	bulk       bool
+	op         byte
+	started    time.Time
+	foreground func() bool
+}
+
+func (a *admission) isBulk() bool {
+	return a.bulk && (a.foreground == nil || !a.foreground())
 }
 
 // Wake the selected waiter, not every pending request. Broadcasting here made
@@ -174,7 +179,11 @@ func (c *Client) acquireAnyPath(ctx context.Context, preferred []string, op byte
 	if len(streams) > 0 {
 		stream = streams[0]
 	}
-	a := &admission{wake: make(chan struct{}, 1), stream: stream, bulk: bulk, op: op, started: time.Now()}
+	return c.acquirePriorityPath(ctx, preferred, op, bulk, stream, nil)
+}
+
+func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op byte, bulk bool, stream uint32, foreground func() bool) (string, func(), error) {
+	a := &admission{wake: make(chan struct{}, 1), stream: stream, bulk: bulk, op: op, started: time.Now(), foreground: foreground}
 	c.adaptiveMu.Lock()
 	c.admissions = append(c.admissions, a)
 	if op == opWrite {
@@ -207,6 +216,7 @@ func (c *Client) acquireAnyPath(ctx context.Context, preferred []string, op byte
 			return "", nil, err
 		}
 		turn := c.nextAdmissionLocked() == a
+		bulk := a.isBulk()
 
 		chosen := ""
 		best := math.MaxFloat64
@@ -292,14 +302,15 @@ func (c *Client) nextAdmissionLocked() *admission {
 	checked := map[int]bool{}
 	ready := func(a *admission) bool {
 		class := int(a.op) * 2
-		if a.bulk {
+		bulk := a.isBulk()
+		if bulk {
 			class++
 		}
 		if !checked[class] {
 			checked[class] = true
 			for _, g := range c.groups {
 				for _, addr := range g.Resolvers {
-					if c.pathAvailableLocked(addr, a.op, a.bulk) {
+					if c.pathAvailableLocked(addr, a.op, bulk) {
 						available[class] = true
 						return true
 					}
@@ -315,7 +326,7 @@ func (c *Client) nextAdmissionLocked() *admission {
 			continue
 		}
 		score := 2 * c.flowFlight[flowKey{a.stream, a.op}]
-		if a.bulk && now.Sub(a.started) < 50*time.Millisecond {
+		if a.isBulk() && now.Sub(a.started) < 50*time.Millisecond {
 			score++
 		}
 		if chosen == nil || score < best {

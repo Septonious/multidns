@@ -60,17 +60,22 @@ func downloadCapacity(p Profile) int {
 }
 
 type frame struct {
-	wake    func() <-chan struct{} // local activity notification; never serialized
-	Bulk    bool                   // local scheduler hint; never serialized
-	Retry   bool                   // local diagnostic hint
-	XOR     bool                   // authenticated high bit in operation; no added bytes
-	Op      byte
-	Session uint64
-	Stream  uint32
-	Seq     uint32
-	Ack     uint32
-	Nonce   uint64
-	Data    []byte
+	wake       func() <-chan struct{} // local activity notification; never serialized
+	foreground func() bool           // local head-of-line promotion; never serialized
+	Bulk       bool                  // local scheduler hint; never serialized
+	Retry      bool                  // local diagnostic hint
+	XOR        bool                  // authenticated high bit in operation; no added bytes
+	Op         byte
+	Session    uint64
+	Stream     uint32
+	Seq        uint32
+	Ack        uint32
+	Nonce      uint64
+	Data       []byte
+}
+
+func (f frame) isBulk() bool {
+	return f.Bulk && (f.foreground == nil || !f.foreground())
 }
 
 func (f frame) pack(key string) []byte {

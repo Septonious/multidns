@@ -1,9 +1,15 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"io"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Septonious/multidns/transport/v4/wire"
 )
 
 func TestRev4SharedReceiveGuardModel(t *testing.T) {
@@ -161,5 +167,117 @@ func TestRev4OldNetworkFeedbackDoesNotRestoreDelay(t *testing.T) {
 	h := c.health[addr]
 	if h.InFlight != 0 || h.Replies != 0 || h.RTTMS != 0 || c.readGuard.samples != 0 {
 		t.Fatal("obsolete network feedback updated new controller", h)
+	}
+}
+
+func TestRev4QueuedHeadPromotion(t *testing.T) {
+	p := rev4TestProfile("127.0.0.1:53")
+	c, err := NewClient(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	addr := c.groupsSnapshot()[0].Resolvers[0]
+	c.adaptiveMu.Lock()
+	path := c.pathLocked(addr)
+	path.limit, path.rx.limit = 64, 32
+	c.readGuard.limit = 24
+	c.leasedReads, c.leasedData = 23, 23
+	c.adaptiveMu.Unlock()
+	var head atomic.Uint32
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	type result struct {
+		release func()
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, release, err := c.acquirePriorityPath(ctx, []string{addr}, opRead, true, 1, func() bool { return head.Load() == 1 })
+		done <- result{release, err}
+	}()
+	for {
+		c.adaptiveMu.Lock()
+		n := len(c.admissions)
+		c.adaptiveMu.Unlock()
+		if n == 1 {
+			break
+		}
+		select {
+		case got := <-done:
+			if got.release != nil {
+				got.release()
+			}
+			t.Fatal("future chunk consumed the foreground reserve", got.err)
+		case <-ctx.Done():
+			t.Fatal("admission was not queued")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	head.Store(1)
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatal("required head did not gain admission", got.err)
+		}
+		got.release()
+	case <-ctx.Done():
+		t.Fatal("head promotion stalled")
+	}
+	c.adaptiveMu.Lock()
+	defer c.adaptiveMu.Unlock()
+	if c.leasedReads != 23 || c.leasedData != 23 || len(c.admissions) != 0 {
+		t.Fatal("promotion created or lost a physical lease")
+	}
+}
+
+func TestRev4ReducedReceiveCapByteIntegrity(t *testing.T) {
+	s := rev4TestServer(t)
+	p := rev4TestProfile(testDNS(t, s), testDNS(t, s))
+	c, err := NewClient(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.adaptiveMu.Lock()
+	c.readGuard.limit = 24
+	c.adaptiveMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conn, err := c.DialContext(ctx, "tcp", echoTCP(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(18*time.Second))
+	payload := bytes.Repeat([]byte{9, 3, 5, 7}, 16384)
+	done := make(chan error, 1)
+	go func() {
+		n, err := conn.Write(payload)
+		if err == nil && n != len(payload) {
+			err = io.ErrShortWrite
+		}
+		done <- err
+	}()
+	out := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, out); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out, payload) {
+		t.Fatal("receive cap corrupted or lost stream data")
+	}
+}
+
+func TestRev4InvalidReplyClassification(t *testing.T) {
+	c := &Client{Profile: Profile{ProtocolVersion: 4}}
+	for _, err := range []error{wire.ErrReplay, wire.ErrPacket, errRev4Packet} {
+		c.recordFailure(fmt.Errorf("%w: %w", errInvalidReply, err))
+	}
+	got := c.invalidReplyStats()
+	if c.invalidReplies.Load() != 3 || got.Replay != 1 || got.Envelope != 1 || got.Other != 1 {
+		t.Fatal("incorrect invalid reply classification", got)
 	}
 }

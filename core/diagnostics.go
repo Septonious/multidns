@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 
+	"github.com/Septonious/multidns/transport/v4/wire"
 	"github.com/miekg/dns"
 )
 
@@ -36,6 +37,16 @@ func (c *Client) recordFailure(err error) {
 		c.dnsErrors.Add(1)
 	case "invalid":
 		c.invalidReplies.Add(1)
+		if c.Profile.ProtocolVersion == 4 {
+			switch {
+			case errors.Is(err, wire.ErrReplay):
+				c.replayReplies.Add(1)
+			case errors.Is(err, wire.ErrPacket):
+				c.invalidEnvelopes.Add(1)
+			default:
+				c.invalidDNS.Add(1)
+			}
+		}
 	default:
 		c.socketErrors.Add(1)
 	}
@@ -56,4 +67,15 @@ func failureSummary(err error) string {
 		return "Invalid authenticated reply"
 	}
 	return fmt.Sprint(err)
+}
+
+// These counts classify local reply rejection; they are not packet-loss rates.
+type invalidReplyStats struct {
+	Replay uint64 `json:"replay"`
+	Envelope uint64 `json:"envelope"`
+	Other uint64 `json:"dns_or_other"`
+}
+
+func (c *Client) invalidReplyStats() invalidReplyStats {
+	return invalidReplyStats{Replay: c.replayReplies.Load(), Envelope: c.invalidEnvelopes.Load(), Other: c.invalidDNS.Load()}
 }

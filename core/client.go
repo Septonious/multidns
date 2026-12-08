@@ -49,6 +49,7 @@ type Stats struct {
 }
 type Client struct {
 	readGuard               receiveGuard
+	replayReplies, invalidEnvelopes, invalidDNS atomic.Uint64
 	rev4Mu                  sync.Mutex
 	rev4                    *rev4ClientSession
 	rev4Starting            chan struct{}
@@ -208,7 +209,8 @@ func (c *Client) StatsJSON() string {
 		Queued       int               `json:"admission_queued"`
 		OldestMS     float64           `json:"oldest_admission_ms"`
 		ReceiveGuard receiveGuardStats `json:"receive_guard"`
-	}{c.Stats(), c.groupsSnapshot(), c.healthSnapshot(), spares, queued, oldestMS, guard})
+		InvalidDetail invalidReplyStats `json:"invalid_reply_detail"`
+	}{c.Stats(), c.groupsSnapshot(), c.healthSnapshot(), spares, queued, oldestMS, guard, c.invalidReplyStats()})
 	return string(b)
 }
 func freshNonce() uint64 {
@@ -231,7 +233,7 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 		e error
 	}
 	groups := c.groupsSnapshot()
-	targets := c.raceTargets(groups[group%len(groups)], f.Bulk)
+	targets := c.raceTargets(groups[group%len(groups)], f.isBulk())
 	hedgeDelay := time.Duration(0)
 	if c.Profile.Adaptive && f.Op != opRead && f.Op != opWrite {
 		targets, hedgeDelay = c.controlTargets(targets)
@@ -239,14 +241,14 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 	var primaryRelease func()
 	if c.Profile.Adaptive && (f.Op == opRead || f.Op == opWrite) {
 		var primary string
-		primary, primaryRelease, e = c.acquireAnyPath(ctx, targets, f.Op, f.Bulk, f.Stream)
+		primary, primaryRelease, e = c.acquirePriorityPath(ctx, targets, f.Op, f.Bulk, f.Stream, f.foreground)
 		if e != nil {
 			return frame{}, e
 		}
 		// A backup comes from the live pool at send time. Group shape must not
 		// decide whether an ordered stream can escape a lost primary packet.
 		targets = []string{primary, ""}
-		hedgeDelay = c.hedgeDelay(primary, f.Op, f.Bulk)
+		hedgeDelay = c.hedgeDelay(primary, f.Op, f.isBulk())
 	}
 	backupNow := make(chan struct{})
 	var startBackups sync.Once
@@ -332,7 +334,7 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 				results <- result{e: raceCtx.Err()}
 				return
 			}
-			if (f.Op == opWrite || f.Op == opRead) && f.Bulk {
+			if (f.Op == opWrite || f.Op == opRead) && f.isBulk() {
 				if err := c.paceData(raceCtx, addr, f.Op); err != nil {
 					results <- result{e: err}
 					return
@@ -379,7 +381,7 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 			if err == nil {
 				answer, err = c.parseRPC(r, f, request)
 				if err != nil {
-					err = fmt.Errorf("%w: %v", errInvalidReply, err)
+					err = fmt.Errorf("%w: %w", errInvalidReply, err)
 				}
 				if err == nil && (answer.Session != f.Session || answer.Stream != f.Stream || answer.Seq != f.Seq || answer.Nonce != f.Nonce || answer.Op != f.Op || len(answer.Data) == 0) {
 					err = fmt.Errorf("%w: mismatched response", errInvalidReply)
@@ -592,6 +594,7 @@ type Conn struct {
 	readMu, writeMu, deadlineMu sync.Mutex
 	readDeadline, writeDeadline time.Time
 	readSeq                     atomic.Uint32
+	headSeq                     atomic.Uint32 // next chunk required by ordered delivery
 	writeSeq                    uint32
 	reads                       chan readResult
 	buffer                      []byte
@@ -682,8 +685,15 @@ func (s *Conn) prefetch() {
 				defer stop()
 				requestCtx = limited
 			}
-			b, err := s.client.rpcACK(requestCtx, frame{Op: opRead, Stream: s.id, Seq: seq,
-				Bulk: s.traffic.Load() >= 4096 && seq != epoch, wake: s.activityChannel}, s.group(seq, opRead), s.readSeq.Load, seq != epoch)
+			f := frame{Op: opRead, Stream: s.id, Seq: seq,
+				Bulk: s.traffic.Load() >= 4096 && seq != epoch, wake: s.activityChannel}
+			if s.client.Profile.ProtocolVersion == 4 && f.Bulk {
+				// A queued speculative request may become the required head
+				// before admission. Promote it in place; do not duplicate or
+				// cancel a physical exchange that has already started.
+				f.foreground = func() bool { return s.headSeq.Load() == seq }
+			}
+			b, err := s.client.rpcACK(requestCtx, f, s.group(seq, opRead), s.readSeq.Load, seq != epoch)
 			if seq != epoch && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				err = errReadPending
 			}
@@ -736,6 +746,9 @@ func (s *Conn) prefetch() {
 			delete(pending, delivered)
 			delete(waiting, delivered)
 			delivered++
+			if s.client.Profile.ProtocolVersion == 4 {
+				s.headSeq.Store(delivered)
+			}
 			if result.e != nil {
 				return
 			}
