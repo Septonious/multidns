@@ -117,23 +117,26 @@ func parseRanges(input string) ([]interval, error) {
 	}
 	return merged, nil
 }
-func Scan(ctx context.Context, o ScanOptions, protector Protector, emit func(ScanResult)) error {
-	if o.Checks==nil{o.Checks=[]string{"NS","E2E"}}
- if err:=validateScanChecks(o); err!=nil{return err}
-	if o.Checks!=nil { ticker:=time.NewTicker(100*time.Millisecond);defer ticker.Stop();o.scanTicks=ticker.C }
-	ranges, e := parseRanges(o.Ranges)
-	if e != nil {
-		return e
-	}
-	if o.Workers < 1 || o.Workers > 256 {
-		return fmt.Errorf("workers must be 1..256")
-	}
-	if o.TimeoutMS < 100 || o.TimeoutMS > 30000 {
-		return fmt.Errorf("timeout must be 100..30000 ms")
-	}
-	if e = o.Profile.Validate(); e != nil {
-		return e
-	}
+// ValidateScan performs the same preflight as Scan without touching sockets
+// or modifying persisted results.
+func ValidateScan(o ScanOptions)error{
+ _,e:=prepareScan(&o)
+ return e
+}
+func prepareScan(o *ScanOptions)([]interval,error){
+ if o.Checks==nil{o.Checks=[]string{"NS","E2E"}}
+ if e:=validateScanChecks(*o);e!=nil{return nil,e}
+ if o.Workers<1||o.Workers>4{return nil,fmt.Errorf("workers must be 1..4")}
+ if o.TimeoutMS<100||o.TimeoutMS>30000{return nil,fmt.Errorf("timeout must be 100..30000 ms")}
+ if e:=o.Profile.Validate();e!=nil{return nil,e}
+ return parseRanges(o.Ranges)
+}
+func Scan(ctx context.Context,o ScanOptions,protector Protector,emit func(ScanResult))error{
+ ranges,e:=prepareScan(&o)
+ if e!=nil{return e}
+ ticker:=time.NewTicker(100*time.Millisecond)
+ defer ticker.Stop()
+ o.scanTicks=ticker.C
 	type job struct {
 		endpoint string
 		index    uint64

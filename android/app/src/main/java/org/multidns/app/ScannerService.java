@@ -139,7 +139,7 @@ public final class ScannerService extends Service {
   public int onStartCommand(Intent intent, int flags, int id) {
     if (intent == null) return START_NOT_STICKY;
     if ("STOP".equals(intent.getAction())) {
-      if (engine != null) engine.stopScan();
+      if (engine != null) engine.stop();
       return START_NOT_STICKY;
     }
     if (running) return START_NOT_STICKY;
@@ -151,6 +151,7 @@ public final class ScannerService extends Service {
     boolean resume = intent.getBooleanExtra("resume", false);
     android.content.SharedPreferences prefs = getSharedPreferences("scan-progress", 0);
     try {
+      Mobile.validateScan(options);
       JSONObject parsed = new JSONObject(options);
       String fingerprint =
           android.util.Base64.encodeToString(
@@ -227,7 +228,7 @@ public final class ScannerService extends Service {
 
   @Override
   public void onDestroy() {
-    if (engine != null) engine.stopScan();
+    if (engine != null) engine.stop();
     super.onDestroy();
   }
 

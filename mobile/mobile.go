@@ -100,6 +100,7 @@ func (e *Engine) Stop() {
 	e.stopped = true
 	cancel, c, l := e.startCancel, e.client, e.listener
 	latencyCancel := e.latencyCancel
+ scanCancel := e.scanCancel
 	e.startCancel, e.client, e.listener = nil, nil, nil
 	e.generation++
 	e.mu.Unlock()
@@ -109,6 +110,7 @@ func (e *Engine) Stop() {
 	if latencyCancel != nil {
 		latencyCancel()
 	}
+ if scanCancel!=nil{scanCancel()}
 	if l != nil {
 		l.Close()
 	}
@@ -148,7 +150,8 @@ func (e *Engine) Scan(options string, protector Protector, events Events) error 
 		return err
 	}
 	e.mu.Lock()
-	if e.scanCancel != nil {
+	if e.stopped{e.mu.Unlock();return context.Canceled}
+ if e.scanCancel != nil {
 		e.mu.Unlock()
 		return fmt.Errorf("scan already running")
 	}
@@ -178,7 +181,8 @@ func (e *Engine) TestLatency(profile string, events Events) error {
 		cancel()
 		return context.Canceled
 	}
-	e.latencyCancel = cancel
+	if e.latencyCancel!=nil{e.mu.Unlock();cancel();return fmt.Errorf("latency test already running")}
+ e.latencyCancel = cancel
 	e.mu.Unlock()
 	defer func() { cancel(); e.mu.Lock(); e.latencyCancel = nil; e.mu.Unlock() }()
 	c, err := core.NewClientContext(ctx, p, nil)
@@ -196,3 +200,14 @@ func (e *Engine) TestLatency(profile string, events Events) error {
 }
 
 func NormalizeResolver(endpoint string) (string, error) { return core.Endpoint(endpoint) }
+
+func ValidateScan(options string)error{
+ var o core.ScanOptions
+ if err:=json.Unmarshal([]byte(options),&o);err!=nil{return err}
+ return core.ValidateScan(o)
+}
+
+func InspectEndpointList(input string)string{
+ b,_:=json.Marshal(core.InspectEndpointList(input))
+ return string(b)
+}

@@ -21,7 +21,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion="2.0.0-rc4"
+const TransportVersion="2.0.0-rc5"
 const maxPacketRetries=1
 
 type Protector interface{Protect(fd int)bool}

@@ -381,3 +381,11 @@ func(m *Mux)QueueSnapshot(now time.Time)QueueSnapshot{
  }
  return q
 }
+
+// Sweep reclaims completed/reset streams and expires queued datagrams even
+// when the peer has stopped sending traffic. It performs no network I/O.
+func(m *Mux)Sweep(now time.Time){
+ m.mu.Lock()
+ defer m.mu.Unlock()
+ if !m.closed{m.cleanup(now)}
+}

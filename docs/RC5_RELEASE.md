@@ -1,0 +1,5 @@
+# RC5 stability revision
+
+Includes RC4 lifetime accounting, per-stream cancellation, destination socket diagnostics and neutral stale measurements. RC5 adds idle stream sweeps, protects session reaping against concurrent exchanges, rejects stale handshake records for reassigned slots, cancels scanner work on engine shutdown, and prevents overlapping manual latency tests. Scanner validation runs before replacing previous results. Offline list inventory counts unique explicit endpoints, duplicates and invalid entries without sending DNS queries. The existing live scanner bounds (100 explicit addresses, four workers, shared pacing) are unchanged; no high-volume public resolver scanning is enabled.
+
+No changes to transport format, physical traffic ceilings or admission thresholds. RC5 does not claim achievement of 1.5 Mbps upload or implement the proposed separate authorized bulk adapter. Source version 2.0.0-rc5. Update server and client together; the existing management helper and configuration remain valid.

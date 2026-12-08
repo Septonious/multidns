@@ -47,6 +47,7 @@ type v2ServerSession struct {
 	send *wire.Sender
 	receive *wire.Receiver
 	receiveLimit int
+ helloNonce [16]byte
 	created time.Time
 	last atomic.Int64
 	closed atomic.Bool
@@ -75,14 +76,20 @@ func newV2Server(domain,key string)*v2Server{
 		slots:make(chan struct{},256),streamSlots:make(chan struct{},v2MaxServerStreams)}
 }
 func(s *v2Server)prune(now time.Time){
-	var expired []*v2ServerSession
 	for slot,v:=range s.sessions{
-		if v.closed.Load()||now.Sub(time.Unix(0,v.last.Load()))>v2SessionIdle||now.Sub(v.created)>v2SessionLifetime||(now.Sub(time.Unix(0,v.last.Load()))>v2EmptySessionIdle&&len(v.slots)==0&&!v.mux.Pending()){
-			delete(s.sessions,slot);expired=append(expired,v)
-		}
+  // Do not reclaim an entry in the middle of an authenticated exchange.
+  // exchange never acquires the server table lock while holding v.mu.
+  if !v.mu.TryLock(){continue}
+  v.mux.Sweep(now)
+  age:=now.Sub(time.Unix(0,v.last.Load()))
+  if v.closed.Load()||now.Sub(v.created)>v2SessionLifetime||
+   (len(v.slots)==0&&(age>v2SessionIdle||age>v2EmptySessionIdle&&!v.mux.Pending())){
+   delete(s.sessions,slot)
+   v.close()
+  }
+  v.mu.Unlock()
 	}
 	for nonce,h:=range s.hellos{if !now.Before(h.expires){delete(s.hellos,nonce)}}
-	for _,v:=range expired{v.close()}
 }
 func(s *v2Server)cleanup(ctx context.Context){
 	t:=time.NewTicker(30*time.Second);defer t.Stop()
@@ -109,7 +116,7 @@ func(s *v2Server)hello(packet []byte,now time.Time)([]byte,error){
 	if s.ctx.Err()!=nil{return nil,net.ErrClosed}
 	s.prune(now)
 	if r,ok:=s.hellos[h.Nonce];ok{
-		if r.request!=digest||s.sessions[r.slot]==nil||s.sessions[r.slot].closed.Load(){return nil,session.ErrHandshake}
+		if r.request!=digest||s.sessions[r.slot]==nil||s.sessions[r.slot].closed.Load()||s.sessions[r.slot].helloNonce!=h.Nonce{return nil,session.ErrHandshake}
 		return r.welcome,nil
 	}
 	if len(s.sessions)>=v2MaxSessions||len(s.hellos)>=2048{
@@ -131,7 +138,7 @@ func(s *v2Server)hello(packet []byte,now time.Time)([]byte,error){
 		select{case s.streamSlots<-struct{}{}:return true;default:return false}
 	},func(){<-s.streamSlots},s.openStream,&s.account)
 	v:=&v2ServerSession{slots:make(chan struct{},16),mux:m,send:sender,receive:receiver,
-		receiveLimit:int(h.Receive),created:now}
+		receiveLimit:int(h.Receive),helloNonce:h.Nonce,created:now}
 	v.last.Store(now.UnixNano());s.sessions[slot]=v
 	s.hellos[h.Nonce]=v2HelloRecord{slot:slot,request:digest,welcome:w,expires:now.Add(181*time.Second)}
 	return w,nil

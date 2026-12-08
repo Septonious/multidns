@@ -1524,6 +1524,7 @@ public final class MainActivity extends Activity {
               .put("diagnostic_zone", diagnosticZone.getText().toString().trim())
               .put("checks", new JSONArray(Arrays.asList(selected)))
               .put("profile", profile());
+      Mobile.validateScan(options.toString());
       startManagedService(
           new Intent(this, ScannerService.class)
               .putExtra("options", options.toString())
@@ -1550,6 +1551,17 @@ public final class MainActivity extends Activity {
             "Authorized resolver IPs (one per line)",
             prefs.getString("ranges", ""),
             true);
+    button(settings, "Inspect list (offline)", () -> {
+      try {
+        JSONObject summary = new JSONObject(Mobile.inspectEndpointList(ranges.getText().toString()));
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Address inventory")
+            .setMessage(summary.optInt("entries") + " entries · " + summary.optInt("unique") + " unique\n"
+                + summary.optInt("duplicates") + " duplicates · " + summary.optInt("invalid") + " invalid\n\n"
+                + "No network requests sent. Live scans remain limited to 100 explicit authorized endpoints.")
+            .setPositiveButton("OK", null).show();
+      } catch (Exception e) { error(e.getMessage()); }
+    });
     LinearLayout scanAdvanced =
         fold(settings, "Scan options", "Use explicit authorized resolver IPs, up to 100. Detailed checks bypass this VPN.");
     workers = field(scanAdvanced, "DNS workers (1–4)", prefs.getString("workers", "4"), false);
