@@ -76,11 +76,17 @@ func fillSustained(b []byte,seq uint64,direction byte){
  binary.BigEndian.PutUint64(b,seq)
  for i:=8;i<len(b);i++{b[i]=byte(seq*31+uint64(i)*17)^direction}
 }
-func sustainedWrite(conn net.Conn,enabled bool,start,end time.Time,direction byte) sustainedResult {
+func sustainedWrite(conn net.Conn,enabled bool,start,end time.Time,direction byte,credit chan struct{}) sustainedResult {
  time.Sleep(time.Until(start))
  var out sustainedResult
+ timer:=time.NewTimer(max(0,time.Until(end)));defer timer.Stop()
  b:=make([]byte,sustainedRecordSize)
+ writeLoop:
  for seq:=uint64(0);enabled&&time.Now().Before(end);seq++{
+  if credit!=nil{
+   select{case credit<-struct{}{}:case <-timer.C:break writeLoop}
+   if !time.Now().Before(end){<-credit;break}
+  }
   fillSustained(b,seq,direction)
   if e:=rev3Send(conn,b);e!=nil{out.err=e;return out}
   out.total+=sustainedRecordSize
@@ -89,7 +95,7 @@ func sustainedWrite(conn net.Conn,enabled bool,start,end time.Time,direction byt
  out.err=cw.CloseWrite()
  return out
 }
-func sustainedRead(conn net.Conn,end time.Time,direction byte) sustainedResult{
+func sustainedRead(conn net.Conn,end time.Time,direction byte,credit chan struct{}) sustainedResult{
  var out sustainedResult
  b,want:=make([]byte,sustainedRecordSize),make([]byte,sustainedRecordSize)
  for seq:=uint64(0);;seq++{
@@ -100,6 +106,7 @@ func sustainedRead(conn net.Conn,end time.Time,direction byte) sustainedResult{
   if !bytes.Equal(b,want){out.err=fmt.Errorf("record %d failed integrity",seq);return out}
   out.total+=sustainedRecordSize
   if time.Now().Before(end){out.inWindow+=sustainedRecordSize}
+  if credit!=nil{<-credit}
  }
 }
 type sustainedPings struct{samples []time.Duration;failures int}
@@ -173,10 +180,19 @@ func TestRev3SustainedLocal(t *testing.T){
  }
  upW,upR,downW,downR:=make(chan sustainedResult,1),make(chan sustainedResult,1),make(chan sustainedResult,1),make(chan sustainedResult,1)
  pings:=make(chan sustainedPings,1)
- go func(){upW<-sustainedWrite(client,upload,start,end,1)}()
- go func(){upR<-sustainedRead(server,end,1)}()
- go func(){downW<-sustainedWrite(server,download,start,end,2)}()
- go func(){downR<-sustainedRead(client,end,2)}()
+ // Bound source backlog by records independently verified at the far sink.
+ // This is a separate workload, not a change to the original saturation test.
+ var upCredit,downCredit chan struct{}
+ if os.Getenv("MULTIDNS_BOUNDED_BACKLOG")=="1"{
+  records:=16
+  if fixture.network=="high-rtt"{records=128}
+  upCredit=make(chan struct{},records);downCredit=make(chan struct{},records)
+  t.Logf("bounded_source_outstanding_bytes=%d",records*sustainedRecordSize)
+ }
+ go func(){upW<-sustainedWrite(client,upload,start,end,1,upCredit)}()
+ go func(){upR<-sustainedRead(server,end,1,upCredit)}()
+ go func(){downW<-sustainedWrite(server,download,start,end,2,downCredit)}()
+ go func(){downR<-sustainedRead(client,end,2,downCredit)}()
  go func(){pings<-sustainedPing(ping,start,end)}()
  collect:=func(ch <-chan sustainedResult)sustainedResult{
   select{case v:=<-ch:return v;case <-ctx.Done():return sustainedResult{err:ctx.Err()}}

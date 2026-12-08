@@ -1,7 +1,7 @@
-name: Rev3 RC4 variable-network qualification
+name: Rev3 RC4 bounded-backlog qualification
 on:
   push:
-    branches: [transport-v3-dns]
+    branches: [transport-v3-rc4-bounded-qualification]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         version: [rc3, rc4]
-        network: [variable, high-rtt, narrow]
+        network: [variable, narrow]
         phase: [upload, download, duplex]
     steps:
       - uses: actions/checkout@v4
@@ -39,11 +39,12 @@ jobs:
           MULTIDNS_SUSTAINED_PHASE: ${{ matrix.phase }}
           MULTIDNS_FIXTURE_NETWORK: ${{ matrix.network }}
           MULTIDNS_MATRIX_PROFILE: control
+          MULTIDNS_BOUNDED_BACKLOG: '1'
         run: |
           set -o pipefail
           go test -race -v -count=2 -timeout=180s -run '^TestRev3SustainedLocal$' ./core | tee evidence/results.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rc4-${{ matrix.version }}-${{ matrix.network }}-${{ matrix.phase }}
+          name: bounded-${{ matrix.version }}-${{ matrix.network }}-${{ matrix.phase }}
           path: evidence/

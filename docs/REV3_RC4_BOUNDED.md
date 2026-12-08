@@ -1,0 +1,4 @@
+# RC4 bounded-backlog qualification
+Runtime sources are unchanged: RC4 1e4b137e6777d68fb6cd2abade10942e11b2f083; RC3 72a63f65d420ae1ee22644b7fef782409498e3be.
+Original unbounded saturation run 48035300603 failed 8/18 cells, including narrow downstream drains. Example: RC4 narrow download submitted 4,364,288 bytes but delivered 526,336 in the 15-second window and 1,761,280 by the 35-second drain deadline; no echo failure. This does not establish corruption or successful transfer of the full source. Keep that failure as a separate overload result.
+This companion run limits each source to 16 KiB outstanding, replenished only by independent sink verification of each record. It leaves network delay, congestion and physical caps unchanged and retains integrity and full drain assertions. This is a bounded workload, not a replacement or retroactive pass for the prior overload tests. All endpoints are loopback.
