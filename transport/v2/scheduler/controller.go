@@ -3,6 +3,7 @@ package scheduler
 import (
 	"fmt"
 	"math"
+ "net"
 	"slices"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ type Config struct {
 	QueueTarget time.Duration // operator queue protection bound, not an absolute RTT
  ExchangeTimeout time.Duration // explicit upper bound on one physical attempt
 	MeasuredStartup bool // Rev3 only; hard limits are unchanged
+ LocalReference bool // isolated benchmark experiment, never a production profile option
 	Paths []PathConfig
 }
 type path struct {
@@ -32,6 +34,7 @@ type path struct {
  lastIssueKind string
 	minRTT,srtt,variation,lastRTT time.Duration
  recentRTT rttHistory
+ lowLoadRTT rttHistory
  lastSuccess time.Time
  atFloorDelay,atFloorLoss uint64
  fallbackTransitions uint64
@@ -50,6 +53,7 @@ type Admission struct {
 	RTO time.Duration
 	generation uint64
  issuedAt time.Time
+ lowLoad bool
 	foreground bool
 }
 type Observation struct {
@@ -63,6 +67,8 @@ type PathSnapshot struct {
  TransportMode string `json:"transport_mode"`
  FallbackTransitions uint64 `json:"tcp_fallback_transitions"`
  OldDelayEvidence uint64 `json:"pre_reduction_delay_samples"`
+ ReferenceRTTMS float64 `json:"experimental_low_load_reference_ms"`
+ ReferenceSamples int `json:"experimental_low_load_samples"`
 	Reachable bool `json:"reachable"`
 	State string `json:"state"`
 	Status string `json:"status"`
@@ -145,7 +151,8 @@ func NewController(c Config)(*Controller,error){
 	for _,cfg:=range c.Paths{
 		if cfg.Endpoint==""||g.byID[cfg.Endpoint]!=nil||cfg.MTU<512||cfg.MTU>1232||
 			cfg.MaxFlight<1||cfg.MaxFlight>64||cfg.Transport!=""&&cfg.Transport!="auto"&&cfg.Transport!="udp"&&cfg.Transport!="tcp"{return nil,ErrInvalid}
-		network:=cfg.Transport;if network==""||network=="auto"{network="udp"}
+		if c.LocalReference{host,_,e:=net.SplitHostPort(cfg.Endpoint);if e!=nil||!net.ParseIP(host).IsLoopback(){return nil,ErrInvalid}}
+  network:=cfg.Transport;if network==""||network=="auto"{network="udp"}
 		p:=&path{config:cfg,network:network,rate:startPath(c.PathQPS)}
 		g.paths=append(g.paths,p);g.byID[cfg.Endpoint]=p
 		hard[cfg.Endpoint]=Limits{Interval:intervalFor(float64(c.PathQPS)),InFlight:cfg.MaxFlight,
@@ -190,6 +197,19 @@ func(p *path)rto()time.Duration{
 }
 // The Rev3 deadline includes observed tail latency, bounded by the
 // operator's exchange timeout. It does not relax admission or rate limits.
+// Collect only observations from admissions at the cold-start budget.
+// This experimental reference is not enabled for ordinary clients.
+func(c *Controller)lowLoad(p *path)bool{
+ if !c.config.LocalReference||p.flight!=0||p.rate>startPath(c.config.PathQPS){return false}
+ if c.rate<=startGlobal(c.config){return true}
+ sum:=0.0
+ for _,v:=range c.paths{sum+=v.rate}
+ return sum<=startGlobal(c.config)
+}
+func(c *Controller)delayReference(p *path)time.Duration{
+ if c.config.LocalReference&&p.lowLoadRTT.count>=4{return max(p.minRTT,p.lowLoadRTT.quantile(95))}
+ return p.minRTT
+}
 func(c *Controller)exchangeDeadline(p *path)time.Duration{
  if !c.config.MeasuredStartup{return p.rto()}
  if p.srtt==0{return c.config.ExchangeTimeout}
@@ -234,7 +254,7 @@ func(c *Controller)Try(now time.Time,foreground bool)(Admission,time.Time,error)
 			next=earliest(next,when);continue
 		}
 		a:=Admission{ID:id,Endpoint:p.config.Endpoint,Network:p.network,MTU:p.config.MTU,RTO:c.exchangeDeadline(p),
-			generation:c.generation,issuedAt:now,foreground:foreground}
+			generation:c.generation,issuedAt:now,lowLoad:c.lowLoad(p),foreground:foreground}
 		c.active[id]=a;p.flight++;p.queries++
 		p.next=now.Add(intervalFor(p.rate))
 		// Never accumulate burst credit while idle. Enforce both directional
@@ -266,6 +286,7 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 		p.lastRTT=o.RTT
   p.lastSuccess=now
   p.recentRTT.add(o.RTT)
+  if a.lowLoad&&p.consecutive==0{p.lowLoadRTT.add(o.RTT)}
 		wasDown:=p.consecutive>=3
 		p.consecutive=0;p.cooldown=time.Time{}
 		if wasDown{p.recoveries++}
@@ -274,10 +295,11 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 			d:=p.srtt-o.RTT;if d<0{d=-d}
 			p.variation=(3*p.variation+d)/4;p.srtt=(7*p.srtt+o.RTT)/8
 		}
-		bad:=p.srtt-p.minRTT>target||o.RTT-p.minRTT>2*target
+		reference:=c.delayReference(p)
+  bad:=p.srtt-reference>target||o.RTT-reference>2*target
   // Historical SRTT is still a hold on growth, but a newly arrived
   // below-target observation is not fresh evidence for another cut.
-  freshDelay:=o.RTT-p.minRTT>target
+  freshDelay:=o.RTT-reference>target
   if bad && c.config.MeasuredStartup { p.startupDone=true; p.startupGood=0 }
   if bad&&freshDelay{
    p.lastIssue=now;p.lastIssueKind="delay"
@@ -291,7 +313,7 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 				p.next=latest(p.next,now.Add(intervalFor(p.rate)))
 			}
 		}else if !bad&&(o.Useful||o.PathUseful){
-   fast:=c.config.MeasuredStartup&&!p.startupDone&&o.Useful&&o.RTT-p.minRTT<=target/2
+   fast:=c.config.MeasuredStartup&&!p.startupDone&&o.Useful&&o.RTT-reference<=target/2
    ceiling:=min(float64(c.config.PathQPS),16.0)
    if fast && p.rate<ceiling { p.startupGood++ }
    if fast && p.rate<ceiling && p.startupGood>=2 && now.Sub(p.lastTune)>=max(50*time.Millisecond,p.minRTT) {
@@ -321,7 +343,7 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
    // Only a question-matched DNS TC reply permits this compatibility
    // transition. The next physical attempt must take a new ordinary lease.
    p.network="tcp";p.fallbackTransitions++
-   p.minRTT=0;p.srtt=0;p.variation=0;p.recentRTT=rttHistory{};p.lastSuccess=time.Time{}
+   p.minRTT=0;p.srtt=0;p.variation=0;p.recentRTT=rttHistory{};p.lowLoadRTT=rttHistory{};p.lastSuccess=time.Time{}
   }
 	}
  c.updateShared(now,o)
@@ -371,7 +393,7 @@ func(c *Controller)NetworkChanged(){
 	for _,p:=range c.paths{
 		p.rate=startPath(c.config.PathQPS);p.minRTT=0;p.srtt=0;p.variation=0
 		p.lastSample=time.Time{};p.lastIssue=time.Time{};p.lastTune=time.Time{};p.lastRTT=0;p.lastIssueKind="";p.lastReduction=time.Time{}
-  p.recentRTT=rttHistory{};p.lastSuccess=time.Time{}
+  p.recentRTT=rttHistory{};p.lowLoadRTT=rttHistory{};p.lastSuccess=time.Time{}
 		p.cooldown=time.Time{};p.consecutive=0;p.network=p.config.Transport
   p.startupDone=false;p.startupGood=0
 		if p.network==""||p.network=="auto"{p.network="udp"}
@@ -400,7 +422,7 @@ func(c *Controller)Snapshot(now time.Time)ControllerSnapshot{
 		age:=int64(-1);if !p.lastSample.IsZero(){age=max(0,now.Sub(p.lastSample).Milliseconds())}
 		mode:=p.config.Transport;if mode==""{mode="auto"}
   successAge:=int64(-1);if !p.lastSuccess.IsZero(){successAge=max(0,now.Sub(p.lastSuccess).Milliseconds())}
-  out.Paths=append(out.Paths,PathSnapshot{RecentRTTMedianMS:ms(p.recentRTT.quantile(50)),RecentRTTP95MS:ms(p.recentRTT.quantile(95)),RecentRTTMinMS:ms(p.recentRTT.quantile(0)),RTTVariationMS:ms(p.variation),RTTObservations:p.recentRTT.count,RTOms:ms(c.exchangeDeadline(p)),AtFloorDelay:p.atFloorDelay,AtFloorLoss:p.atFloorLoss,SuccessAgeMS:successAge,Endpoint:p.config.Endpoint,Transport:p.network,TransportMode:mode,FallbackTransitions:p.fallbackTransitions,OldDelayEvidence:p.oldDelayEvidence,Reachable:reachable,State:state,Status:status,
+  out.Paths=append(out.Paths,PathSnapshot{RecentRTTMedianMS:ms(p.recentRTT.quantile(50)),RecentRTTP95MS:ms(p.recentRTT.quantile(95)),RecentRTTMinMS:ms(p.recentRTT.quantile(0)),RTTVariationMS:ms(p.variation),RTTObservations:p.recentRTT.count,RTOms:ms(c.exchangeDeadline(p)),AtFloorDelay:p.atFloorDelay,AtFloorLoss:p.atFloorLoss,SuccessAgeMS:successAge,Endpoint:p.config.Endpoint,Transport:p.network,TransportMode:mode,FallbackTransitions:p.fallbackTransitions,OldDelayEvidence:p.oldDelayEvidence,ReferenceRTTMS:ms(c.delayReference(p)),ReferenceSamples:p.lowLoadRTT.count,Reachable:reachable,State:state,Status:status,
 			RTTMS:float64(p.srtt)/float64(time.Millisecond),MinRTTMS:float64(p.minRTT)/float64(time.Millisecond),
 			QueueMS:float64(max(0,p.srtt-p.minRTT))/float64(time.Millisecond),Rate:p.rate,Capacity:p.window(c.config.QueueTarget),
 			InFlight:p.flight,MTU:p.config.MTU,Queries:p.queries,Replies:p.replies,Failures:p.failures,Abandoned:p.abandoned,SampleAgeMS:age,LastRTTMS:float64(p.lastRTT)/float64(time.Millisecond),
@@ -463,7 +485,7 @@ func(c *Controller)TryRace(now time.Time,foreground bool,exclude [2]string)([]Ad
 				if e!=nil{c.mu.Unlock();return nil,time.Time{},e}
 				out:=make([]Admission,2)
 				for j,p:=range []*path{a,b}{
-					ad:=Admission{ID:ids[j],Endpoint:p.config.Endpoint,Network:p.network,MTU:p.config.MTU,RTO:c.exchangeDeadline(p),generation:c.generation,issuedAt:now,foreground:foreground}
+					ad:=Admission{ID:ids[j],Endpoint:p.config.Endpoint,Network:p.network,MTU:p.config.MTU,RTO:c.exchangeDeadline(p),generation:c.generation,issuedAt:now,lowLoad:c.lowLoad(p),foreground:foreground}
 					out[j]=ad;c.active[ad.ID]=ad;p.flight++;p.queries++;p.next=now.Add(intervalFor(p.rate))
 				}
 				d:=max(2*intervalFor(c.rate),time.Duration(float64(time.Second)*float64(ca.Up+cb.Up)/float64(c.config.UpWireBPS)),time.Duration(float64(time.Second)*float64(ca.Down+cb.Down)/float64(c.config.DownWireBPS)))

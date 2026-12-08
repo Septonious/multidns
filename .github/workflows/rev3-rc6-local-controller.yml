@@ -1,0 +1,49 @@
+name: RC6 isolated controller experiment
+on:
+  push:
+    branches: [transport-v3-rc6-local-controller]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        reference: ['0','1']
+        network: [variable, queue, high-rtt]
+        phase: [upload, download, duplex]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Controlled local comparison
+        shell: bash
+        env:
+          MULTIDNS_SUSTAINED_SECONDS: '15'
+          MULTIDNS_SUSTAINED_PHASE: ${{ matrix.phase }}
+          MULTIDNS_FIXTURE_NETWORK: ${{ matrix.network }}
+          MULTIDNS_MATRIX_PROFILE: control
+          MULTIDNS_BOUNDED_BACKLOG: '1'
+          MULTIDNS_LOCAL_REFERENCE: ${{ matrix.reference }}
+        run: |
+          set -o pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/source
+          go test -race -v -count=2 -timeout=180s -run '^TestRev3SustainedLocal$' ./core | tee evidence/results.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc6-local-${{ matrix.reference }}-${{ matrix.network }}-${{ matrix.phase }}
+          path: evidence/
+  safety:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - run: go test -race -count=1 -timeout=180s ./...
+      - run: go vet ./...
