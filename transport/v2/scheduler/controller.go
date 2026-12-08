@@ -3,7 +3,7 @@ package scheduler
 import (
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 )
@@ -177,6 +177,13 @@ func(p *path)score()float64{
 	rtt:=p.srtt;if rtt==0{rtt=75*time.Millisecond}
 	return float64(rtt)+float64(p.flight)*float64(intervalFor(p.rate))
 }
+// Same stable ordering as RC5, without reflection or a heap-backed ready slice.
+func compareReadyPaths(a,b *path)int{
+ if a.lastSample.IsZero()!=b.lastSample.IsZero(){if a.lastSample.IsZero(){return -1};return 1}
+ x,y:=a.score(),b.score()
+ if x<y{return -1};if x>y{return 1}
+ return a.next.Compare(b.next)
+}
 func(p *path)rto()time.Duration{
 	if p.srtt==0{return 400*time.Millisecond}
 	return min(2*time.Second,max(150*time.Millisecond,2*p.srtt+4*p.variation))
@@ -207,7 +214,8 @@ func(c *Controller)Try(now time.Time,foreground bool)(Admission,time.Time,error)
 		capacity=max(1,capacity-max(1,capacity/4))
 	}
 	if len(c.active)>=capacity{return Admission{},time.Time{},ErrBusy}
-	ready:=make([]*path,0,len(c.paths))
+	var storage [100]*path
+	ready:=storage[:0]
 	var next time.Time
 	for _,p:=range c.paths{
 		w:=p.window(c.config.QueueTarget)
@@ -216,12 +224,7 @@ func(c *Controller)Try(now time.Time,foreground bool)(Admission,time.Time,error)
 		if now.Before(when){next=earliest(next,when);continue}
 		ready=append(ready,p)
 	}
-	sort.SliceStable(ready,func(i,j int)bool{
-		a,b:=ready[i],ready[j]
-		if a.lastSample.IsZero()!=b.lastSample.IsZero(){return a.lastSample.IsZero()}
-		if a.score()==b.score(){return a.next.Before(b.next)}
-		return a.score()<b.score()
-	})
+	slices.SortStableFunc(ready,compareReadyPaths)
 	for _,p:=range ready{
 		up:=360;if !foreground{up=240}
 		cost:=Cost{Up:up,Down:p.config.MTU+64}
@@ -378,7 +381,7 @@ func(c *Controller)Snapshot(now time.Time)ControllerSnapshot{
 	c.mu.Lock();defer c.mu.Unlock()
 	s:=c.gate.Snapshot()
 	out:=ControllerSnapshot{Rate:c.rate,MaximumQPS:c.config.MaxQPS,Capacity:c.window(),
-		InFlight:s.InFlight,UpInFlight:s.UpBytes,DownInFlight:s.DownBytes,SharedCuts:c.sharedCuts,PairFailures:c.pairFailures}
+		InFlight:s.InFlight,UpInFlight:s.UpBytes,DownInFlight:s.DownBytes,SharedCuts:c.sharedCuts,PairFailures:c.pairFailures,Paths:make([]PathSnapshot,0,len(c.paths))}
 	for _,p:=range c.paths{
   if p.rate<=1{out.PathsAtFloor++}
   if now.Before(p.cooldown){out.PathsInCooldown++}else{out.PathRateSum+=p.rate}
@@ -430,7 +433,8 @@ func(c *Controller)TryRace(now time.Time,foreground bool,exclude [2]string)([]Ad
 	if !foreground&&!c.lastForeground.IsZero()&&now.Sub(c.lastForeground)<150*time.Millisecond{
 		capacity=max(2,capacity-max(1,capacity/4))
 	}
-	var ready []*path
+	var storage [100]*path
+	ready:=storage[:0]
 	var next time.Time
 	for _,p:=range c.paths{
 		if p.flight>=p.window(c.config.QueueTarget){continue}
@@ -438,18 +442,15 @@ func(c *Controller)TryRace(now time.Time,foreground bool,exclude [2]string)([]Ad
 		if now.Before(when){next=earliest(next,when);continue}
 		ready=append(ready,p)
 	}
-	sort.SliceStable(ready,func(i,j int)bool{
-		a,b:=ready[i],ready[j]
-		if a.lastSample.IsZero()!=b.lastSample.IsZero(){return a.lastSample.IsZero()}
-		// During recovery, prefer observed responsive partners.
-		if exclude[0]!=""{
-			ha:=a.srtt>0&&a.consecutive==0
-			hb:=b.srtt>0&&b.consecutive==0
-			if ha!=hb{return ha}
-		}
-		if a.score()==b.score(){return a.next.Before(b.next)}
-		return a.score()<b.score()
-	})
+	slices.SortStableFunc(ready,func(a,b *path)int{
+  if a.lastSample.IsZero()!=b.lastSample.IsZero(){if a.lastSample.IsZero(){return -1};return 1}
+  if exclude[0]!=""{
+   ha:=a.srtt>0&&a.consecutive==0
+   hb:=b.srtt>0&&b.consecutive==0
+   if ha!=hb{if ha{return -1};return 1}
+  }
+  return compareReadyPaths(a,b)
+ })
 	if len(c.active)+2<=capacity{
 		for i,a:=range ready{
 			for _,b:=range ready[i+1:]{

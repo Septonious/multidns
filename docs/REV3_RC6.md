@@ -1,0 +1,5 @@
+# RC6 — runtime allocation and scheduler CPU efficiency
+
+Base 6164ffaa15f7661c12083eff15522cd867152fed. This release preserves all physical limits, congestion decisions, wire framing, authentication and UDP-first TCP compatibility. RTT quantiles use a cached, allocation-free sorted copy invalidated by the next observation; exact nearest-rank results are checked against the RC5 implementation. The scheduler uses bounded local storage for ready paths and typed stable sorting with identical tie ordering. Snapshots preallocate their path rows. These changes reduce allocation pressure, not congestion protection. No field throughput gain is claimed.
+
+Qualification includes full Go race/vet, numerical and ordering equivalence, microbenchmarks, packaged UDP53 integration and full Android build/lint/unit tests. A separate local-only controller experiment is not included in production behavior. Historical RC5 variable-latency limitations remain open until validated with representative authorized infrastructure.

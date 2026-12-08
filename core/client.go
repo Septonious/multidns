@@ -20,7 +20,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion="3.0.0-rc5"
+const TransportVersion="3.0.0-rc6"
 const legacyTransportVersion="2.0.0-rc9"
 const maxPacketRetries=1
 
