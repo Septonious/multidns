@@ -38,39 +38,9 @@ jobs:
         run: |
           set -o pipefail
           if [ "${{ matrix.version }}" = rev1 ]; then
-            pattern='^TestRev3DNSForwarderQualification
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: rev3-dns-${{ matrix.version }}-${{ github.sha }}
-          path: evidence/
-  safety:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.1'
-      - run: go test -race -count=1 -timeout=180s ./...
-      - run: go vet ./...
-
+            pattern='^TestRev3DNSForwarderQualification$'
           else
-            pattern='^TestRev3(DNSForwarderQualification|DNSRuntimeQualification)
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: rev3-dns-${{ matrix.version }}-${{ github.sha }}
-          path: evidence/
-  safety:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.1'
-      - run: go test -race -count=1 -timeout=180s ./...
-      - run: go vet ./...
-
+            pattern='^TestRev3(DNSForwarderQualification|DNSRuntimeQualification)$'
           fi
           go test -race -v -count=2 -timeout=300s -run "$pattern" ./core | tee evidence/comparison.log
       - uses: actions/upload-artifact@v4
