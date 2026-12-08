@@ -26,8 +26,6 @@ jobs:
       sudo ip netns exec multidns-v3-test ip link set lo up
       sudo ip netns exec multidns-v3-test ip link set lo mtu 1500
       sudo ip netns exec multidns-v3-test tc qdisc add dev lo root netem delay 15ms 3ms loss 0.1% rate 30mbit limit 128
-      sudo ip netns exec multidns-v3-test env MULTIDNS_V3_NETEM=1 "$RUNNER_TEMP/v3-network.test" -test.v -test.run '^TestNetworkQualification
-     run: echo "Development only; no APK or binary publication until integration and qualification are complete."
- -test.count=3 -test.timeout=180s
+      sudo ip netns exec multidns-v3-test env MULTIDNS_V3_NETEM=1 "$RUNNER_TEMP/v3-network.test" -test.v -test.run '^TestNetworkQualification$' -test.count=3 -test.timeout=180s
    - name: Development release gate
      run: echo "Development only; no APK or binary publication until integration and qualification are complete."
