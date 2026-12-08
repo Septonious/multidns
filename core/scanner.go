@@ -129,7 +129,16 @@ func prepareScan(o *ScanOptions)([]interval,error){
  if o.Workers<1||o.Workers>4{return nil,fmt.Errorf("workers must be 1..4")}
  if o.TimeoutMS<100||o.TimeoutMS>30000{return nil,fmt.Errorf("timeout must be 100..30000 ms")}
  if e:=o.Profile.Validate();e!=nil{return nil,e}
- return parseRanges(o.Ranges)
+ // Canonicalize explicit endpoints before merging. The distinct live limit
+ // remains enforced by validation; duplicates never generate extra probes.
+ unique:=map[string]struct{}{}
+ var endpoints []string
+ for _,raw:=range strings.FieldsFunc(o.Ranges,func(r rune)bool{return r==' '||r=='\t'||r=='\r'||r=='\n'||r==','}){
+  ep,e:=canonicalInventoryEndpoint(raw);if e!=nil{return nil,e}
+  if _,ok:=unique[ep];ok{continue}
+  unique[ep]=struct{}{};endpoints=append(endpoints,ep)
+ }
+ return parseRanges(strings.Join(endpoints,"\n"))
 }
 func Scan(ctx context.Context,o ScanOptions,protector Protector,emit func(ScanResult))error{
  ranges,e:=prepareScan(&o)

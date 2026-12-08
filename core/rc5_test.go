@@ -22,7 +22,11 @@ func TestScanPreflightKeepsLiveBounds(t *testing.T){
  o.Workers=1000
  if ValidateScan(o)==nil{t.Fatal("unbounded live workers")}
  o.Workers=4;o.Ranges=strings.Repeat("127.0.0.1\n",101)
- if ValidateScan(o)==nil{t.Fatal("unbounded live endpoints")}
+ if e:=ValidateScan(o);e!=nil{t.Fatal("duplicate list incorrectly rejected",e)}
+ var b strings.Builder
+ for i:=0;i<101;i++{fmt.Fprintf(&b,"192.0.2.%d\n",i)}
+ o.Ranges=b.String()
+ if ValidateScan(o)==nil{t.Fatal("unbounded unique live endpoints")}
 }
 func TestHelloReplayCannotReuseReassignedSlot(t *testing.T){
  p,s:=testProfile(t)

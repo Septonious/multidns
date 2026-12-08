@@ -1558,12 +1558,12 @@ public final class MainActivity extends Activity {
             .setTitle("Address inventory")
             .setMessage(summary.optInt("entries") + " entries · " + summary.optInt("unique") + " unique\n"
                 + summary.optInt("duplicates") + " duplicates · " + summary.optInt("invalid") + " invalid\n\n"
-                + "No network requests sent. Live scans remain limited to 100 explicit authorized endpoints.")
+                + "No network requests sent. Live scans remain limited to 100 unique explicit authorized endpoints.")
             .setPositiveButton("OK", null).show();
       } catch (Exception e) { error(e.getMessage()); }
     });
     LinearLayout scanAdvanced =
-        fold(settings, "Scan options", "Use explicit authorized resolver IPs, up to 100. Detailed checks bypass this VPN.");
+        fold(settings, "Scan options", "Use explicit authorized resolver IPs, up to 100 unique endpoints. Detailed checks bypass this VPN.");
     workers = field(scanAdvanced, "DNS workers (1–4)", prefs.getString("workers", "4"), false);
     timeout =
         field(

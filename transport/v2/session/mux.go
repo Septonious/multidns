@@ -203,11 +203,11 @@ func(m *Mux)Apply(payload []byte,now time.Time)(ApplyResult,error){
 		switch f.kind{
 		case dataFrame:
 			fresh,e:=s.acceptData(f.offset,f.data)
-			if e!=nil{return result,e}
+			if e!=nil{s.mux.account.protocolResets.Add(1);s.abortLocked(e);continue}
 			result.Data=result.Data||fresh
 		case ackFrame:
 			before, consumed:=s.txBase,s.peerConsumed
-			if e:=s.acceptAck(f);e!=nil{return result,e}
+			if e:=s.acceptAck(f);e!=nil{m.account.protocolResets.Add(1);s.abortLocked(e);continue}
 			result.Acked+=s.txBase-before
 			result.Consumed+=s.peerConsumed-consumed
  m.account.accepted.Add(s.txBase-before)
@@ -215,7 +215,7 @@ func(m *Mux)Apply(payload []byte,now time.Time)(ApplyResult,error){
 		case finFrame:
 			if f.offset<s.rxContig||f.offset>s.rxConsumed+window||
 				(s.rxFin&&s.rxFinal!=f.offset)||
-				(len(s.rxRanges)>0&&s.rxRanges[len(s.rxRanges)-1].end>f.offset){return result,ErrProtocol}
+				(len(s.rxRanges)>0&&s.rxRanges[len(s.rxRanges)-1].end>f.offset){m.account.protocolResets.Add(1);s.abortLocked(ErrProtocol);continue}
 			s.rxFin=true;s.rxFinal=f.offset;s.ackDirty=true;s.signal()
 		case creditFrame:
 			s.ackDirty=true;s.signal()

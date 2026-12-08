@@ -35,8 +35,13 @@ func validateScanChecks(o ScanOptions) error {
 	// The detailed diagnostics are for explicit, authorized resolver sets.
 	// Keep this independent of the legacy range scanner.
 	endpoints:=strings.FieldsFunc(o.Ranges,func(r rune)bool{return r==' '||r=='\t'||r=='\r'||r=='\n'||r==','})
-	if len(endpoints)>100 {return fmt.Errorf("detailed scan supports up to 100 explicit endpoints")}
-	for _,ep:=range endpoints {if _,err:=Endpoint(ep);err!=nil {return fmt.Errorf("detailed scan needs explicit IP endpoints: %w",err)}}
+	unique:=map[string]struct{}{}
+ for _,ep:=range endpoints {
+  normalized,err:=canonicalInventoryEndpoint(ep)
+  if err!=nil{return fmt.Errorf("detailed scan needs explicit IP endpoints: %w",err)}
+  unique[normalized]=struct{}{}
+  if len(unique)>100{return fmt.Errorf("detailed scan supports up to 100 unique explicit endpoints")}
+ }
 	if o.Workers>4 {return fmt.Errorf("detailed scan supports at most four workers")}
 	if o.DiagnosticZone!="" {
 		z:=strings.TrimSuffix(strings.ToLower(strings.TrimSpace(o.DiagnosticZone)),".")

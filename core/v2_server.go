@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+ "errors"
 	"fmt"
 	"io"
 	"log"
@@ -68,6 +69,7 @@ type v2Server struct {
 	slots,streamSlots chan struct{}
  account session.Accounting
  destinationTCPWritten,destinationTCPRead,destinationErrors atomic.Uint64
+ destinationDialErrors,destinationBridgeErrors,streamBridgeErrors,bridgeCancelled,bridgeCompleted atomic.Uint64
 }
 func newV2Server(domain,key string)*v2Server{
 	ctx,cancel:=context.WithCancel(context.Background())
@@ -103,7 +105,7 @@ func(s *v2Server)cleanup(ctx context.Context){
 			s.mu.Lock();s.prune(now);sessions,streams:=len(s.sessions),len(s.streamSlots);s.mu.Unlock()
  a:=s.account.Snapshot()
  if sessions>0||streams>0{
-  log.Printf("multidns health: sessions=%d streams=%d destination_tcp_written_bytes=%d destination_tcp_read_bytes=%d destination_errors=%d retired_without_cumulative_ack_bytes=%d",sessions,streams,s.destinationTCPWritten.Load(),s.destinationTCPRead.Load(),s.destinationErrors.Load(),a.RetiredUnacked)
+  log.Printf("multidns health: sessions=%d streams=%d destination_tcp_written_bytes=%d destination_tcp_read_bytes=%d destination_errors=%d retired_without_cumulative_ack_bytes=%d destination_dial_errors=%d destination_bridge_errors=%d stream_bridge_errors=%d bridge_cancelled=%d bridge_completed=%d protocol_stream_resets=%d",sessions,streams,s.destinationTCPWritten.Load(),s.destinationTCPRead.Load(),s.destinationErrors.Load(),a.RetiredUnacked,s.destinationDialErrors.Load(),s.destinationBridgeErrors.Load(),s.streamBridgeErrors.Load(),s.bridgeCancelled.Load(),s.bridgeCompleted.Load(),a.ProtocolResets)
  }
 		}
 	}
@@ -223,7 +225,7 @@ func(s *v2Server)openStream(st *session.Stream){
 	ctx,cancel:=context.WithTimeout(st.Context(),10*time.Second)
 	d:=net.Dialer{Timeout:10*time.Second}
 	dest,e:=d.DialContext(ctx,network,address);cancel()
-	if e!=nil{s.destinationErrors.Add(1);rejectV2Stream(st);return}
+	if e!=nil{if st.Context().Err()!=nil{s.bridgeCancelled.Add(1)}else{s.destinationDialErrors.Add(1);s.destinationErrors.Add(1)};rejectV2Stream(st);return}
 	defer dest.Close()
 	stop:=context.AfterFunc(st.Context(),func(){dest.Close()});defer stop()
 	_ = st.SetDeadline(time.Time{})
@@ -234,21 +236,55 @@ func(s *v2Server)openStream(st *session.Stream){
 		v2UDPBridge(dc,dest)
 		st.Abort();return
 	}
-	done:=make(chan error,2)
-	go func(){
-		_,e:=io.Copy(destinationWriter{dest,&s.destinationTCPWritten},st)
-		if e==nil{if cw,ok:=dest.(interface{CloseWrite()error});ok{e=cw.CloseWrite()}}
-		done<-e
-	}()
-	go func(){
-		_,e:=io.Copy(st,destinationReader{dest,&s.destinationTCPRead})
-		if e==nil{e=st.CloseWrite()}
-		done<-e
-	}()
-	for range 2 {
-		if e:=<-done;e!=nil{s.destinationErrors.Add(1);st.Abort();dest.Close()}
-	}
-	_ = st.Close()
+ s.bridgeTCP(st,dest)
+}
+
+// A destination-side error is explicitly tagged at the socket boundary.
+// EOF remains EOF so io.Copy can complete a normal half-close.
+type destinationIOError struct{err error}
+func(e destinationIOError)Error()string{return e.err.Error()}
+func(e destinationIOError)Unwrap()error{return e.err}
+
+func(s *v2Server)bridgeTCP(st *session.Stream,dest net.Conn){
+ stop:=context.AfterFunc(st.Context(),func(){dest.Close()})
+ defer stop()
+ defer dest.Close()
+ done:=make(chan error,2)
+ go func(){
+  _,e:=io.Copy(destinationWriter{dest,&s.destinationTCPWritten},st)
+  if e==nil{
+   if cw,ok:=dest.(interface{CloseWrite()error});ok{
+    if err:=cw.CloseWrite();err!=nil{e=destinationIOError{err}}
+   }
+  }
+  done<-e
+ }()
+ go func(){
+  _,e:=io.Copy(st,destinationReader{dest,&s.destinationTCPRead})
+  if e==nil{e=st.CloseWrite()}
+  done<-e
+ }()
+ failed:=false
+ for range 2{
+  e:=<-done
+  if e==nil||failed{continue}
+  failed=true
+  // Only the initiating failure is classified. Closing the other worker
+  // can cause a second error which is not an independent failure.
+  var d destinationIOError
+  switch{
+  case st.Context().Err()!=nil:
+   s.bridgeCancelled.Add(1)
+  case errors.As(e,&d):
+   s.destinationErrors.Add(1);s.destinationBridgeErrors.Add(1)
+  default:
+   s.streamBridgeErrors.Add(1)
+  }
+  st.Abort()
+  dest.Close()
+ }
+ if !failed{s.bridgeCompleted.Add(1)}
+ _=st.Close()
 }
 func v2UDPBridge(a,b net.Conn){
 	done:=make(chan struct{},2)
@@ -268,9 +304,9 @@ func v2UDPBridge(a,b net.Conn){
 
 type destinationWriter struct{w io.Writer; total *atomic.Uint64}
 func(w destinationWriter)Write(p []byte)(int,error){
- n,e:=w.w.Write(p);if n>0{w.total.Add(uint64(n))};return n,e
+ n,e:=w.w.Write(p);if n>0{w.total.Add(uint64(n))};if e!=nil{e=destinationIOError{e}}else if n!=len(p){e=destinationIOError{io.ErrShortWrite}};return n,e
 }
 type destinationReader struct{r io.Reader;total *atomic.Uint64}
 func(r destinationReader)Read(p []byte)(int,error){
- n,e:=r.r.Read(p);if n>0{r.total.Add(uint64(n))};return n,e
+ n,e:=r.r.Read(p);if n>0{r.total.Add(uint64(n))};if e!=nil&&e!=io.EOF{e=destinationIOError{e}};return n,e
 }
