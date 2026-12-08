@@ -21,7 +21,9 @@ func main() {
 	key := flag.String("key", "", "server private key PEM")
 	ca := flag.String("client-ca", "", "trusted client CA PEM")
 	limit := flag.Int("max-connections", 32, "concurrent connections, including handshakes")
+	idle := flag.Duration("idle-timeout", direct.DefaultIdleTimeout, "maximum time without successful writes in either direction")
 	flag.Parse()
+	if *idle <= 0 { log.Fatal("idle-timeout must be positive") }
 	host, _, err := net.SplitHostPort(*target)
 	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
 		log.Fatal("service must be a fixed literal loopback host:port")
@@ -33,7 +35,7 @@ func main() {
 		Certificates: []tls.Certificate{identity},
 		ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert,
 	}, *limit, func(ctx context.Context, conn *tls.Conn) error {
-		return server.BridgeFixed(ctx, conn, *target)
+		return server.BridgeFixedWithIdleTimeout(ctx, conn, *target, *idle)
 	})
 	if err != nil { log.Fatal(err) }
 	l, err := net.Listen("tcp", *listen)

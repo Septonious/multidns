@@ -8,6 +8,10 @@ The automated Go gate runs race tests, vet, and three loopback full-duplex quali
 
 ## Development-only release policy
 
-The branch no longer packages or publishes binaries or APKs on ordinary pushes. Version is 3.0.0-dev, not a release candidate. Keep packaging disabled until the intended application and adapter integration, actual managed-network qualification and device-level validation are complete. This branch is a fixed-service direct TLS implementation, not a replacement recursive-DNS data plane.
+The branch no longer packages or publishes binaries or APKs on ordinary pushes. Version is 3.0.0-dev, not a release candidate. Keep packaging disabled until the standalone application integration, actual managed-network qualification and device-level validation are complete. This branch is a fixed-service direct TLS implementation, not a replacement recursive-DNS data plane.
 
 The fixed-service qualification suite tests four concurrent 2 MiB transfers, download/upload/idle/download transitions, destination-computed SHA-256 receipts, exact download bytes, application echo samples with a 30 ms service-side delay, resource reclamation, shutdown of stalled service sockets, and refusal of TLS configuration overrides. The delay is a fixture service delay, not a measured network RTT. The tests do not emulate cellular packet loss or prove Internet latency. The server separates intentional cancellation from handler failures. 
+
+## Scope and next gate
+
+ITOM integration is explicitly deferred to the future ITOM merge; it is not a standalone release prerequisite. Direct fixed-service bridges now default to a 60-second inactivity deadline, configurable with -idle-timeout. An idle expiry is classified independently of destination failures and shutdown cancellation. Successful socket writes renew the shared bidirectional deadline. The new network qualification uses Linux netem inside a fresh isolated namespace, with real TCP, synthetic latency/jitter/loss/rate limits and no external network targets. It is not a cellular field test. All packaging remains disabled. No recursive-DNS data carrier or general VPN is implemented by these changes.

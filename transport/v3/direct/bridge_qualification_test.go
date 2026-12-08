@@ -257,10 +257,10 @@ func TestFixedBridgeTransitions(t *testing.T) {
 	if got.ToService < uint64(4*len(data)) || got.FromService < uint64(8*len(data)) {
 		t.Fatal("socket counters missing", got)
 	}
-	if got.Failed != 0 || got.Cancelled != 0 {
+	if got.Failed != 0 || got.Cancelled != 0 || got.IdleExpired != 0 {
 		t.Fatal("unexpected bridge termination", got)
 	}
-	if got.Accepted != got.Rejected+got.Completed+got.Failed+got.Cancelled {
+	if got.Accepted != got.Rejected+got.Completed+got.Failed+got.Cancelled+got.IdleExpired {
 		t.Fatal("connection accounting mismatch", got)
 	}
 	stop()
@@ -301,4 +301,31 @@ func TestAuthenticationConfigurationCannotDowngrade(t *testing.T) {
 	if _, err := Dial(context.Background(), "127.0.0.1:1", client, nil); err == nil {
 		t.Fatal("TLS downgrade accepted")
 	}
+}
+
+func TestStalledBridgeExpiresWithoutStoppingActiveStream(t *testing.T) {
+	target, _ := startService(t, []byte{1})
+	var server atomic.Pointer[Server]
+	ep, cfg, s, _ := fixture(t, 4, func(ctx context.Context, c *tls.Conn) error {
+		return server.Load().BridgeFixedWithIdleTimeout(ctx, c, target, 350*time.Millisecond)
+	})
+	server.Store(s)
+	stalled := dialFixture(t, ep, cfg, 'S')
+	ping := dialFixture(t, ep, cfg, 'P')
+	defer ping.Close()
+	for i := 0; i < 12; i++ {
+		if _, err := ping.Write([]byte{7}); err != nil { t.Fatal(err) }
+		var b [1]byte
+		if _, err := io.ReadFull(ping, b[:]); err != nil || b[0] != 7 { t.Fatal("active stream interrupted", err) }
+		time.Sleep(20*time.Millisecond)
+	}
+	_ = stalled.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := stalled.Read(make([]byte,1)); err == nil { t.Fatal("idle stream still open") }
+	deadline := time.Now().Add(time.Second)
+	for s.Snapshot().IdleExpired == 0 && time.Now().Before(deadline) { time.Sleep(5*time.Millisecond) }
+	got := s.Snapshot()
+	if got.IdleExpired != 1 || got.Active != 1 || got.Failed != 0 { t.Fatal("incorrect expiry accounting", got) }
+	if err := ping.CloseWrite(); err != nil { t.Fatal(err) }
+	if _, err := io.Copy(io.Discard,ping); err != nil { t.Fatal(err) }
+	waitInactive(t,s)
 }

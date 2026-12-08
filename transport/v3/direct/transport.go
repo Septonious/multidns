@@ -17,6 +17,10 @@ import (
 const ALPN = "multidns-direct/3"
 const Version = "3.0.0-dev"
 
+const DefaultIdleTimeout = 60 * time.Second
+
+var ErrIdleTimeout = errors.New("direct stream idle timeout")
+
 type Snapshot struct {
 	Accepted uint64
 	Rejected uint64
@@ -24,6 +28,7 @@ type Snapshot struct {
 	Completed uint64
 	Failed uint64
 	Cancelled uint64
+	IdleExpired uint64
 	Active int64
 	ToService uint64
 	FromService uint64
@@ -34,6 +39,7 @@ type Server struct {
 	slots chan struct{}
 	handler func(context.Context, *tls.Conn) error
 	accepted, rejected, authenticated, completed, failed, cancelled atomic.Uint64
+	idleExpired atomic.Uint64
 	active atomic.Int64
 	toService, fromService atomic.Uint64
 }
@@ -60,7 +66,7 @@ func (s *Server) Snapshot() Snapshot {
 	return Snapshot{
 		Accepted: s.accepted.Load(), Rejected: s.rejected.Load(),
 		Authenticated: s.authenticated.Load(), Completed: s.completed.Load(),
-		Failed: s.failed.Load(), Cancelled: s.cancelled.Load(), Active: s.active.Load(),
+		Failed: s.failed.Load(), Cancelled: s.cancelled.Load(), IdleExpired: s.idleExpired.Load(), Active: s.active.Load(),
 		ToService: s.toService.Load(), FromService: s.fromService.Load(),
 	}
 }
@@ -114,6 +120,8 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 				s.completed.Add(1)
 			case ctx.Err() != nil:
 				s.cancelled.Add(1)
+			case errors.Is(err, ErrIdleTimeout):
+				s.idleExpired.Add(1)
 			default:
 				s.failed.Add(1)
 			}
@@ -154,10 +162,14 @@ func Dial(ctx context.Context, endpoint string, config *tls.Config, dialer *net.
 type countedWriter struct {
 	writer io.Writer
 	counter *atomic.Uint64
+	progress func()
 }
 func (w countedWriter) Write(p []byte) (int,error) {
 	n, err := w.writer.Write(p)
-	if n > 0 { w.counter.Add(uint64(n)) }
+	if n > 0 {
+		w.counter.Add(uint64(n))
+		w.progress()
+	}
 	return n,err
 }
 
@@ -165,6 +177,13 @@ func (w countedWriter) Write(p []byte) (int,error) {
 // The client never supplies a destination. Counters are socket-write receipts,
 // not proof that the destination application processed the bytes.
 func (s *Server) BridgeFixed(ctx context.Context, conn *tls.Conn, target string) error {
+	return s.BridgeFixedWithIdleTimeout(ctx, conn, target, DefaultIdleTimeout)
+}
+
+// BridgeFixedWithIdleTimeout bounds the time without successful socket writes.
+// This also bounds stalls during a half-close; it is not an application receipt.
+func (s *Server) BridgeFixedWithIdleTimeout(ctx context.Context, conn *tls.Conn, target string, idle time.Duration) error {
+	if idle <= 0 { return errors.New("positive idle timeout required") }
 	host, _, err := net.SplitHostPort(target)
 	if err != nil { return err }
 	ip := net.ParseIP(host)
@@ -175,15 +194,43 @@ func (s *Server) BridgeFixed(ctx context.Context, conn *tls.Conn, target string)
 	raw, err := dialer.DialContext(ctx, "tcp", target)
 	if err != nil { return err }
 	defer raw.Close()
-	return bridge(ctx, conn, raw, &s.toService, &s.fromService)
+	return bridge(ctx, conn, raw, &s.toService, &s.fromService, idle)
 }
 
-func bridge(ctx context.Context, a, b net.Conn, to, from *atomic.Uint64) error {
+func bridge(parent context.Context, a, b net.Conn, to, from *atomic.Uint64, idle time.Duration) error {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
 	stop := context.AfterFunc(ctx, func() { _ = a.Close(); _ = b.Close() })
 	defer stop()
+	start := time.Now()
+	var last atomic.Int64
+	progress := func() {
+		now := time.Since(start).Nanoseconds()
+		for old := last.Load(); now > old; old = last.Load() {
+			if last.CompareAndSwap(old, now) { break }
+		}
+	}
+	watchDone := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		timer := time.NewTimer(idle)
+		defer timer.Stop()
+		for {
+			select {
+			case <-finished: return
+			case <-ctx.Done(): return
+			case <-timer.C:
+				remaining := idle - (time.Since(start) - time.Duration(last.Load()))
+				if remaining <= 0 { cancel(ErrIdleTimeout); return }
+				timer.Reset(remaining)
+			}
+		}
+	}()
+	defer func() { close(finished); <-watchDone }()
 	done := make(chan error, 2)
 	copyHalf := func(dst, src net.Conn, counter *atomic.Uint64) {
-		_, err := io.Copy(countedWriter{dst, counter}, src)
+		_, err := io.Copy(countedWriter{dst, counter, progress}, src)
 		if err == nil {
 			if half, ok := dst.(interface{ CloseWrite() error }); ok {
 				err = half.CloseWrite()
@@ -196,6 +243,7 @@ func bridge(ctx context.Context, a, b net.Conn, to, from *atomic.Uint64) error {
 	first := <-done
 	if first != nil { _ = a.Close(); _ = b.Close() }
 	second := <-done
+	if cause := context.Cause(ctx); cause != nil { return cause }
 	if first != nil { return first }
 	return second
 }
