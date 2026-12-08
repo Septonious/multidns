@@ -1,0 +1,41 @@
+name: Export pinned Rev4 integration source
+on:
+  push:
+    branches: [integration/itom-rc11-source]
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+          cache: false
+      - name: Export immutable source and verified module downloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=b0afcfbe22953c3f8b9602148890e670aa2d686c
+          mkdir -p "$RUNNER_TEMP/rc11-source" "$RUNNER_TEMP/export" "$RUNNER_TEMP/modcache"
+          git archive "$base" core transport go.mod go.sum | tar xf - -C "$RUNNER_TEMP/rc11-source"
+          cd "$RUNNER_TEMP/rc11-source"
+          export GOMODCACHE="$RUNNER_TEMP/modcache"
+          go mod download
+          go mod verify
+          go test -mod=readonly ./transport/...
+          git_hash="$base"
+          printf '%s\n' "$git_hash" > "$RUNNER_TEMP/export/SOURCE_COMMIT"
+          tar czf "$RUNNER_TEMP/export/rc11-source.tar.gz" .
+          tar czf "$RUNNER_TEMP/export/rc11-modcache.tar.gz" -C "$GOMODCACHE" cache/download
+          cd "$RUNNER_TEMP/export"
+          sha256sum rc11-source.tar.gz rc11-modcache.tar.gz SOURCE_COMMIT > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rc11-offline-integration-source
+          path: ${{ runner.temp }}/export/
+          if-no-files-found: error
