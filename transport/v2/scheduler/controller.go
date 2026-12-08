@@ -21,6 +21,7 @@ type Config struct {
 	QueueTarget time.Duration // operator queue protection bound, not an absolute RTT
  ExchangeTimeout time.Duration // explicit upper bound on one physical attempt
 	MeasuredStartup bool // Rev3 only; hard limits are unchanged
+ RoundFeedback bool // experimental; selected only by isolated qualification
 	Paths []PathConfig
 }
 type path struct {
@@ -32,6 +33,7 @@ type path struct {
  lastIssueKind string
 	minRTT,srtt,variation,lastRTT time.Duration
  recentRTT rttHistory
+ round delayRounds
  lastSuccess time.Time
  atFloorDelay,atFloorLoss uint64
 	consecutive int
@@ -47,6 +49,7 @@ type Admission struct {
 	RTO time.Duration
 	generation uint64
 	foreground bool
+ issuedAt time.Time
 }
 type Observation struct {
 	Success,Useful,PathUseful,Truncated,Skipped,Abandoned bool
@@ -77,6 +80,10 @@ type PathSnapshot struct {
  RecentRTTMinMS float64 `json:"recent_rtt_min_ms"`
  RTTVariationMS float64 `json:"rtt_variation_ms"`
  RTTObservations int `json:"recent_rtt_samples"`
+ FeedbackReferenceMS float64 `json:"feedback_reference_ms"`
+ FeedbackMarginMS float64 `json:"feedback_margin_ms"`
+ FeedbackRounds uint64 `json:"feedback_rounds"`
+ FeedbackReferenceSamples int `json:"feedback_reference_samples"`
  RTOms float64 `json:"exchange_timeout_ms"`
  AtFloorDelay uint64 `json:"delay_events_at_rate_floor"`
  AtFloorLoss uint64 `json:"loss_events_at_rate_floor"`
@@ -157,11 +164,15 @@ func(p *path)window(target time.Duration)int{
 	w:=int(math.Ceil(p.rate*(base+target/2).Seconds()))
 	return min(p.config.MaxFlight,max(1,w))
 }
+func(c *Controller)pathWindow(p *path)int{
+ if c.config.RoundFeedback&&!p.round.ready(){return 1}
+ return p.window(c.config.QueueTarget)
+}
 func(c *Controller)window()int{
 	n:=0
 	var maxRTT time.Duration
 	for _,p:=range c.paths{
-		n+=p.window(c.config.QueueTarget);maxRTT=max(maxRTT,p.minRTT)
+		n+=c.pathWindow(p);maxRTT=max(maxRTT,p.minRTT)
 	}
 	maxRTT=max(maxRTT,75*time.Millisecond)
 	return min(c.config.MaxFlight,n,max(2,int(math.Ceil(c.rate*(maxRTT+c.config.QueueTarget/2).Seconds()))))
@@ -203,7 +214,7 @@ func(c *Controller)Try(now time.Time,foreground bool)(Admission,time.Time,error)
 	ready:=make([]*path,0,len(c.paths))
 	var next time.Time
 	for _,p:=range c.paths{
-		w:=p.window(c.config.QueueTarget)
+		w:=c.pathWindow(p)
 		if p.flight>=w{continue}
 		when:=latest(p.next,p.cooldown)
 		if now.Before(when){next=earliest(next,when);continue}
@@ -224,7 +235,7 @@ func(c *Controller)Try(now time.Time,foreground bool)(Admission,time.Time,error)
 			next=earliest(next,when);continue
 		}
 		a:=Admission{ID:id,Endpoint:p.config.Endpoint,Network:p.network,MTU:p.config.MTU,RTO:c.exchangeDeadline(p),
-			generation:c.generation,foreground:foreground}
+			generation:c.generation,foreground:foreground,issuedAt:now}
 		c.active[id]=a;p.flight++;p.queries++
 		p.next=now.Add(intervalFor(p.rate))
 		// Never accumulate burst credit while idle. Enforce both directional
@@ -264,7 +275,28 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 			d:=p.srtt-o.RTT;if d<0{d=-d}
 			p.variation=(3*p.variation+d)/4;p.srtt=(7*p.srtt+o.RTT)/8
 		}
-		bad:=p.srtt-p.minRTT>target||o.RTT-p.minRTT>2*target
+		if c.config.RoundFeedback {
+   decision:=p.round.observe(a.issuedAt,now,o.RTT,o.Useful||o.PathUseful,target)
+   switch decision {
+   case roundPressure:
+    p.startupDone=true
+    p.lastIssue=now;p.lastIssueKind="delay"
+    prior:=p.rate
+    p.rate=max(1,p.rate*0.75)
+    if p.rate<prior{p.delayCuts++;p.next=latest(p.next,now.Add(intervalFor(p.rate)))}else{p.atFloorDelay++}
+    p.lastTune=now
+   case roundHealthy:
+    if now.Sub(p.lastTune)>=p.round.reference.quantile(50){
+     p.rate=min(float64(c.config.PathQPS),p.rate+max(1,p.rate*0.15));p.lastTune=now
+    }
+   }
+   // Global increases must also be supported by a completed healthy
+   // round. Loss and correlated delay still retain the original protection.
+   o.Useful=decision==roundHealthy&&o.Useful
+   c.updateShared(now,o)
+   return nil
+  }
+  bad:=p.srtt-p.minRTT>target||o.RTT-p.minRTT>2*target
   // Historical SRTT is still a hold on growth, but a newly arrived
   // below-target observation is not fresh evidence for another cut.
   freshDelay:=o.RTT-p.minRTT>target
@@ -291,6 +323,7 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
   }
 	}else{
 		p.consecutive++;p.lastIssue=now;p.lastIssueKind="loss"
+  if c.config.RoundFeedback{p.round.invalidate(now)}
   p.startupDone=true;p.startupGood=0
 		if now.Sub(p.lastTune)>=100*time.Millisecond||p.consecutive==1{
 			prior:=p.rate
@@ -306,7 +339,7 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 		// A confirmed truncated UDP response permits TCP compatibility
 		// fallback. The path's hard caps and loss cooldown stay in force.
 		if o.Truncated&&p.network=="udp"&&p.config.Transport!="udp"{
-			p.network="tcp";p.minRTT=0;p.srtt=0;p.variation=0;p.recentRTT=rttHistory{};p.lastSuccess=time.Time{}
+			p.network="tcp";p.minRTT=0;p.srtt=0;p.variation=0;p.recentRTT=rttHistory{};p.lastSuccess=time.Time{};p.round=delayRounds{}
 		}
 	}
  c.updateShared(now,o)
@@ -356,7 +389,7 @@ func(c *Controller)NetworkChanged(){
 	for _,p:=range c.paths{
 		p.rate=startPath(c.config.PathQPS);p.minRTT=0;p.srtt=0;p.variation=0
 		p.lastSample=time.Time{};p.lastIssue=time.Time{};p.lastTune=time.Time{};p.lastRTT=0;p.lastIssueKind=""
-  p.recentRTT=rttHistory{};p.lastSuccess=time.Time{}
+  p.recentRTT=rttHistory{};p.lastSuccess=time.Time{};p.round=delayRounds{}
 		p.cooldown=time.Time{};p.consecutive=0;p.network=p.config.Transport
   p.startupDone=false;p.startupGood=0
 		if p.network==""{p.network="udp"}
@@ -384,9 +417,9 @@ func(c *Controller)Snapshot(now time.Time)ControllerSnapshot{
   if state=="green"&&p.flight>0{status="Active"}
 		age:=int64(-1);if !p.lastSample.IsZero(){age=max(0,now.Sub(p.lastSample).Milliseconds())}
 		successAge:=int64(-1);if !p.lastSuccess.IsZero(){successAge=max(0,now.Sub(p.lastSuccess).Milliseconds())}
-  out.Paths=append(out.Paths,PathSnapshot{RecentRTTMedianMS:ms(p.recentRTT.quantile(50)),RecentRTTP95MS:ms(p.recentRTT.quantile(95)),RecentRTTMinMS:ms(p.recentRTT.quantile(0)),RTTVariationMS:ms(p.variation),RTTObservations:p.recentRTT.count,RTOms:ms(c.exchangeDeadline(p)),AtFloorDelay:p.atFloorDelay,AtFloorLoss:p.atFloorLoss,SuccessAgeMS:successAge,Endpoint:p.config.Endpoint,Transport:p.network,Reachable:reachable,State:state,Status:status,
+  out.Paths=append(out.Paths,PathSnapshot{FeedbackReferenceMS:ms(p.round.reference.quantile(50)),FeedbackMarginMS:ms(p.round.margin(c.config.QueueTarget)),FeedbackRounds:p.round.decisions,FeedbackReferenceSamples:p.round.reference.count,RecentRTTMedianMS:ms(p.recentRTT.quantile(50)),RecentRTTP95MS:ms(p.recentRTT.quantile(95)),RecentRTTMinMS:ms(p.recentRTT.quantile(0)),RTTVariationMS:ms(p.variation),RTTObservations:p.recentRTT.count,RTOms:ms(c.exchangeDeadline(p)),AtFloorDelay:p.atFloorDelay,AtFloorLoss:p.atFloorLoss,SuccessAgeMS:successAge,Endpoint:p.config.Endpoint,Transport:p.network,Reachable:reachable,State:state,Status:status,
 			RTTMS:float64(p.srtt)/float64(time.Millisecond),MinRTTMS:float64(p.minRTT)/float64(time.Millisecond),
-			QueueMS:float64(max(0,p.srtt-p.minRTT))/float64(time.Millisecond),Rate:p.rate,Capacity:p.window(c.config.QueueTarget),
+			QueueMS:float64(max(0,p.srtt-p.minRTT))/float64(time.Millisecond),Rate:p.rate,Capacity:c.pathWindow(p),
 			InFlight:p.flight,MTU:p.config.MTU,Queries:p.queries,Replies:p.replies,Failures:p.failures,Abandoned:p.abandoned,SampleAgeMS:age,LastRTTMS:float64(p.lastRTT)/float64(time.Millisecond),
 			LossCuts:p.lossCuts,DelayCuts:p.delayCuts,Recoveries:p.recoveries,UpWire:p.upWire,DownWire:p.downWire})
 	}
@@ -420,7 +453,7 @@ func(c *Controller)TryRace(now time.Time,foreground bool,exclude [2]string)([]Ad
 	var ready []*path
 	var next time.Time
 	for _,p:=range c.paths{
-		if p.flight>=p.window(c.config.QueueTarget){continue}
+		if p.flight>=c.pathWindow(p){continue}
 		when:=latest(p.next,p.cooldown)
 		if now.Before(when){next=earliest(next,when);continue}
 		ready=append(ready,p)
@@ -449,7 +482,7 @@ func(c *Controller)TryRace(now time.Time,foreground bool,exclude [2]string)([]Ad
 				if e!=nil{c.mu.Unlock();return nil,time.Time{},e}
 				out:=make([]Admission,2)
 				for j,p:=range []*path{a,b}{
-					ad:=Admission{ID:ids[j],Endpoint:p.config.Endpoint,Network:p.network,MTU:p.config.MTU,RTO:c.exchangeDeadline(p),generation:c.generation,foreground:foreground}
+					ad:=Admission{ID:ids[j],Endpoint:p.config.Endpoint,Network:p.network,MTU:p.config.MTU,RTO:c.exchangeDeadline(p),generation:c.generation,foreground:foreground,issuedAt:now}
 					out[j]=ad;c.active[ad.ID]=ad;p.flight++;p.queries++;p.next=now.Add(intervalFor(p.rate))
 				}
 				d:=max(2*intervalFor(c.rate),time.Duration(float64(time.Second)*float64(ca.Up+cb.Up)/float64(c.config.UpWireBPS)),time.Duration(float64(time.Second)*float64(ca.Down+cb.Down)/float64(c.config.DownWireBPS)))

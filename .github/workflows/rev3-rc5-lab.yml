@@ -1,0 +1,49 @@
+name: Rev3 RC5 controller lab
+on:
+  push:
+    branches: [transport-v3-rc5-controller-lab]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  safety:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - run: go test -race -count=1 -timeout=180s ./...
+      - run: go vet ./...
+  comparison:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        feedback: ['0','1']
+        network: [variable, high-rtt, narrow, queued]
+        phase: [upload, download, duplex]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Controlled local comparison
+        shell: bash
+        env:
+          MULTIDNS_SUSTAINED_SECONDS: '15'
+          MULTIDNS_SUSTAINED_PHASE: ${{ matrix.phase }}
+          MULTIDNS_FIXTURE_NETWORK: ${{ matrix.network }}
+          MULTIDNS_MATRIX_PROFILE: control
+          MULTIDNS_BOUNDED_BACKLOG: '1'
+          MULTIDNS_ROUND_FEEDBACK: ${{ matrix.feedback }}
+        run: |
+          set -o pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/source
+          go test -race -v -count=2 -timeout=180s -run '^TestRev3SustainedLocal$' ./core | tee evidence/results.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc5-lab-${{ matrix.feedback }}-${{ matrix.network }}-${{ matrix.phase }}
+          path: evidence/

@@ -98,8 +98,15 @@ func NewClient(p Profile,protector Protector)(*Client,error){
  return NewClientContext(context.Background(),p,protector)
 }
 func NewClientContext(parent context.Context,p Profile,protector Protector)(*Client,error){
+ return newClientContext(parent,p,protector,false)
+}
+// Alternate feedback can only be selected by the isolated qualification.
+func newClientContext(parent context.Context,p Profile,protector Protector,roundFeedback bool)(*Client,error){
  if e:=p.Validate();e!=nil{return nil,e}
- cfg:=scheduler.Config{MaxQPS:p.MaxQPS,PathQPS:p.PathQPS,MaxFlight:p.MaxFlight,UpWireBPS:p.UpWireBPS,DownWireBPS:p.DownWireBPS,QueueTarget:time.Duration(p.LatencyTargetMS)*time.Millisecond,ExchangeTimeout:time.Duration(p.TimeoutMS)*time.Millisecond,MeasuredStartup:p.ProtocolVersion==3}
+ if roundFeedback{
+  for _,ep:=range p.ResolverPool(){host,_,e:=net.SplitHostPort(ep);if e!=nil||!net.ParseIP(host).IsLoopback(){return nil,fmt.Errorf("experimental feedback requires loopback paths")}}
+ }
+ cfg:=scheduler.Config{MaxQPS:p.MaxQPS,PathQPS:p.PathQPS,MaxFlight:p.MaxFlight,UpWireBPS:p.UpWireBPS,DownWireBPS:p.DownWireBPS,QueueTarget:time.Duration(p.LatencyTargetMS)*time.Millisecond,ExchangeTimeout:time.Duration(p.TimeoutMS)*time.Millisecond,MeasuredStartup:p.ProtocolVersion==3,RoundFeedback:roundFeedback&&p.ProtocolVersion==3}
  for _,ep:=range p.ResolverPool(){
   settings:=p.ResolverSettings[ep];mtu:=settings.MTU;if mtu==0{mtu=1232}
   cfg.Paths=append(cfg.Paths,scheduler.PathConfig{Endpoint:ep,MTU:mtu,Transport:settings.Transport,MaxFlight:min(32,p.MaxFlight)})

@@ -1,0 +1,7 @@
+# RC5 controller laboratory checkpoint
+
+Base RC4 1e4b137e6777d68fb6cd2abade10942e11b2f083. Production admission configuration and normal application path unchanged. Alternative feedback selectable only by the Go loopback fixture; the internal constructor rejects non-loopback paths. It is not a field release.
+
+This experiment calibrates a short RTT reference with at most one exchange outstanding per path. It derives its tolerance from the measured median and interquartile spread, capped by the operator's excess-delay policy. Three adverse samples in four fresh exchanges establish persistent pressure; isolated outliers do not repeat cuts. A healthy round with useful progress may allow bounded additive growth. Loss backoff, shared congestion feedback, hard rate/flight/wire admission and authenticated packet accounting remain. A decision invalidates earlier in-flight observations; network and carrier changes clear reference and rounds. Continuous loaded measurements cannot raise the reference. No assumption that a lasting mobile delay step is necessarily harmless.
+
+The paired local comparison retains bounded independent receiver-credit workloads, high RTT, variable delay, narrow budgets, and a new finite shared service queue that actually adds delay and drops under load. Run both feedback choices twice per direction. Compare throughput, interactive RTT, integrity, actual physical counts, service wait/drops and congestion behavior; reject results which simply shift congestion into queues. No external traffic or higher budgets.
