@@ -9,7 +9,7 @@ import (
 
 // Inventory mode performs ordinary DNS NS/A health checks only. Detailed
 // carrier diagnostics are independently validated as explicit endpoints.
-const maxInventoryAddresses = 8192
+const maxInventoryAddresses = 1048576
 
 func isNSInventory(o ScanOptions) bool {
  return len(o.Checks)==1 && o.Checks[0]=="NS"
@@ -28,7 +28,9 @@ func normalizedInventoryToken(raw string)(string,error){
   if p.Addr().Is4In6(){return "",fmt.Errorf("use native IPv4 CIDR instead of a mapped prefix")}
   return p.Masked().String(),nil
  }
- return canonicalInventoryEndpoint(raw)
+ ep,e:=canonicalInventoryEndpoint(raw)
+ if e!=nil{return "",e}
+ return ep,nil
 }
 
 func addressCount(r interval)*big.Int{

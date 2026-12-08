@@ -211,3 +211,10 @@ func InspectEndpointList(input string)string{
  b,_:=json.Marshal(core.InspectEndpointList(input))
  return string(b)
 }
+
+func ScanTotal(options string)(int64,error){
+ var o core.ScanOptions
+ if err:=json.Unmarshal([]byte(options),&o);err!=nil{return 0,err}
+ n,e:=core.ScanTotal(o)
+ return int64(n),e
+}

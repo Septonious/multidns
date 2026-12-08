@@ -88,7 +88,7 @@ func parseRanges(input string) ([]interval, error) {
 		if hi.Is4In6() {
 			hi = hi.Unmap()
 		}
-		if lo.BitLen() != hi.BitLen() || lo.Compare(hi) > 0 {
+		if !lo.IsValid() || !hi.IsValid() || lo.Zone()!="" || hi.Zone()!="" || lo.BitLen() != hi.BitLen() || lo.Compare(hi) > 0 {
 			return nil, fmt.Errorf("invalid range %s", s)
 		}
 		out = append(out, interval{lo, hi, port})
@@ -129,7 +129,11 @@ func prepareScan(o *ScanOptions)([]interval,error){
  if o.Workers<1||o.Workers>4{return nil,fmt.Errorf("workers must be 1..4")}
  if o.TimeoutMS<100||o.TimeoutMS>30000{return nil,fmt.Errorf("timeout must be 100..30000 ms")}
  if e:=o.Profile.Validate();e!=nil{return nil,e}
- if isNSInventory(*o){return inventoryScanRanges(o.Ranges)}
+ if isNSInventory(*o){
+  ranges,e:=inventoryScanRanges(o.Ranges);if e!=nil{return nil,e}
+  if o.ResumeAt>scanCount(ranges){return nil,fmt.Errorf("resume index outside inventory")}
+  return ranges,nil
+ }
  // Canonicalize explicit endpoints before merging. The distinct live limit
  // remains enforced by validation; duplicates never generate extra probes.
  unique:=map[string]struct{}{}
@@ -139,8 +143,21 @@ func prepareScan(o *ScanOptions)([]interval,error){
   if _,ok:=unique[ep];ok{continue}
   unique[ep]=struct{}{};endpoints=append(endpoints,ep)
  }
- return parseRanges(strings.Join(endpoints,"\n"))
+ ranges,e:=parseRanges(strings.Join(endpoints,"\n"));if e!=nil{return nil,e}
+ if o.ResumeAt>scanCount(ranges){return nil,fmt.Errorf("resume index outside inventory")}
+ return ranges,nil
 }
+func scanCount(ranges []interval)uint64{
+ var n uint64
+ for _,r:=range ranges{n+=addressCount(r).Uint64()}
+ return n
+}
+
+// ScanTotal performs the exact live preflight without opening sockets.
+func ScanTotal(o ScanOptions)(uint64,error){
+ ranges,e:=prepareScan(&o);if e!=nil{return 0,e};return scanCount(ranges),nil
+}
+
 func Scan(ctx context.Context,o ScanOptions,protector Protector,emit func(ScanResult))error{
  ranges,e:=prepareScan(&o)
  if e!=nil{return e}
@@ -153,6 +170,7 @@ func Scan(ctx context.Context,o ScanOptions,protector Protector,emit func(ScanRe
 	}
 	jobs := make(chan job, o.Workers)
 	var wg sync.WaitGroup
+ var emitMu sync.Mutex
 	for i := 0; i < o.Workers; i++ {
 		wg.Add(1)
 		go func() {
@@ -163,9 +181,9 @@ func Scan(ctx context.Context,o ScanOptions,protector Protector,emit func(ScanRe
 				}
 				r := scanOne(ctx, o, target.endpoint, protector)
 				r.Index = target.index
-				if ctx.Err() == nil {
-					emit(r)
-				}
+				emitMu.Lock()
+    if ctx.Err()==nil&&emit!=nil{emit(r)}
+    emitMu.Unlock()
 			}
 		}()
 	}
@@ -173,7 +191,8 @@ func Scan(ctx context.Context,o ScanOptions,protector Protector,emit func(ScanRe
 loop:
 	for _, r := range ranges {
 		for addr := r.lo; ; addr = addr.Next() {
-			if index < o.ResumeAt {
+			if ctx.Err()!=nil{break loop}
+   if index < o.ResumeAt {
 				index++
 				if addr == r.hi {
 					break

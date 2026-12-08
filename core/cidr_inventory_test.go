@@ -22,7 +22,15 @@ func TestCIDRInventoryPreflight(t *testing.T){
  o.Ranges="198.18.0.0/19"
  if e:=ValidateScan(o);e!=nil{t.Fatal(e)}
  o.Ranges="198.18.0.0/16"
+ if n,e:=ScanTotal(o);e!=nil||n!=65536{t.Fatal(n,e)}
+ o.Ranges="198.0.0.0/8"
  if e:=ValidateScan(o);e==nil{t.Fatal("inventory exceeds budget")}
+ o.Ranges="198.18.0.0/16";o.ResumeAt=65537
+ if e:=ValidateScan(o);e==nil{t.Fatal("resume outside scope")}
+ o.ResumeAt=65535
+ ctx,cancel:=context.WithCancel(context.Background());cancel()
+ if e:=Scan(ctx,o,nil,func(r ScanResult){t.Error("canceled scan emitted")});e!=context.Canceled{t.Fatal(e)}
+ o.ResumeAt=0
  o.Ranges="192.0.2.0/24";o.Checks=[]string{"NS","E2E"}
  if e:=ValidateScan(o);e==nil{t.Fatal("detailed diagnostics accepted CIDR")}
 }
