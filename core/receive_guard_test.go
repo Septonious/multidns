@@ -111,3 +111,17 @@ func TestRev4IdleSessionKeepalive(t *testing.T) {
 	server.rev4.mu.Unlock()
 	if got!=v {t.Fatal("idle keepalive did not preserve session identity")}
 }
+
+func TestRev4OldNetworkFeedbackDoesNotRestoreDelay(t *testing.T) {
+ p:=rev4TestProfile("127.0.0.1:53")
+ c,e:=NewClient(p,nil);if e!=nil{t.Fatal(e)};defer c.Close()
+ addr:=c.groupsSnapshot()[0].Resolvers[0]
+ generation:=c.networkChanges.Load()
+ c.recordStart(addr)
+ c.ResetSockets()
+ c.recordTransportSuccess(addr,pathReply{network:"udp",generation:generation})
+ c.recordEnd(addr,500*time.Millisecond,768,opRead,nil,false,generation)
+ c.adaptiveMu.Lock();defer c.adaptiveMu.Unlock()
+ h:=c.health[addr]
+ if h.InFlight!=0||h.Replies!=0||h.RTTMS!=0||c.readGuard.samples!=0{t.Fatal("obsolete network feedback updated new controller",h)}
+}

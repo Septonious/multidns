@@ -467,7 +467,7 @@ func (c *Client) testLatency(ctx context.Context, emit func(ResolverHealth), ski
 					path := c.pathLocked(addr)
 					path.lastSuccess, path.failureSince = time.Now(), time.Time{}
 					path.probeFailures = 0
-					if c.Profile.ProtocolVersion == 4 && h.RTTMS > 0 && (path.probeFloor == 0 || h.RTTMS < path.probeFloor) {
+					if c.Profile.ProtocolVersion == 4 && h.RTTMS > 0 && (path.probeFloor == 0 || h.RTTMS < path.probeFloor || c.leasedReads <= 2 && c.leasedData <= 2) {
 						path.probeFloor = h.RTTMS
 					}
 				}

@@ -38,9 +38,11 @@ func (c *Client) observeReceiveDelayLocked(p *pathState, elapsed time.Duration, 
 	// wait. Discount it conservatively; tiny WAITs and canceled work never
 	// enter this estimator. Prefer an independent authenticated probe floor.
 	base := p.probeFloor
-	for _, v := range []float64{p.minRTT, p.rx.minimum} {
-		if v > 0 && (base == 0 || v < base) {
-			base = v
+	if base == 0 {
+		for _, v := range []float64{p.minRTT, p.rx.minimum} {
+			if v > 0 && (base == 0 || v < base) {
+				base = v
+			}
 		}
 	}
 	if base <= 0 {
