@@ -114,7 +114,7 @@ type Receiver struct {
 func NewReceiver(c Context) (*Receiver, error) {
 	a, err := makeAEAD(c)
 	if err != nil { return nil, err }
-	return &Receiver{slot:c.Slot,prefix:c.NoncePrefix,aead:a},nil
+	return &Receiver{slot:c.Slot,identity:c.Identity,prefix:c.NoncePrefix,aead:a},nil
 }
 
 // Open authenticates the complete envelope before changing replay state.
