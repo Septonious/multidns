@@ -1,7 +1,5 @@
 name: V3 direct carrier qualification
 on:
- push:
-  branches: [transport-v3]
  workflow_dispatch:
 permissions:
  contents: read
