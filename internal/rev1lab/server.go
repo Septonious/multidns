@@ -360,6 +360,7 @@ func (st *serverStream) open(data []byte) {
 		c, e = net.DialTimeout(network, target, 10*time.Second)
 	}
 	st.mu.Lock()
+ if st.closed{if c!=nil{c.Close()};st.err=net.ErrClosed;close(st.ready);st.mu.Unlock();return}
 	st.conn = c
 	st.network = network
 	st.err = e

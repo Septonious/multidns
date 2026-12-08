@@ -2,6 +2,8 @@ package core
 
 import (
  "context"
+ "crypto/sha256"
+ "encoding/binary"
  "encoding/json"
  "fmt"
  "net"
@@ -96,14 +98,39 @@ func(c *Client)rev1LabExchange(ctx context.Context,ep,_ string,plain []byte)([]b
  c.replies.Add(1);c.logicalDelivered.Add(1)
  return data,nil
 }
+type rc9PendingReply struct{digest [32]byte; done chan struct{}; packet []byte; err error}
 func(v *v2ServerSession)exchangeRev1Lab(req *dns.Msg,packet []byte,now time.Time)([]byte,error){
  if v.closed.Load()||now.Sub(v.created)>v2SessionLifetime||now.Sub(time.Unix(0,v.last.Load()))>v2SessionIdle{return nil,errV2DNS}
- plain,e:=v.receive.Open(packet);if e!=nil{return nil,e}
+ seq:=binary.BigEndian.Uint32(packetBinding(packet,true));digest:=sha256.Sum256(packet)
+ v.mu.Lock()
+ cached:=&v.cache[seq%v2ReplayCache]
+ if cached.valid&&cached.seq==seq{
+  if cached.request!=digest{v.mu.Unlock();return nil,errV2DNS}
+  b:=cached.packet;v.mu.Unlock();return b,nil
+ }
+ if p:=v.labPending[seq];p!=nil{
+  if p.digest!=digest{v.mu.Unlock();return nil,errV2DNS}
+  v.mu.Unlock();<-p.done;return p.packet,p.err
+ }
+ plain,e:=v.receive.Open(packet);if e!=nil{v.mu.Unlock();return nil,e}
+ if v.labPending==nil{v.labPending=map[uint32]*rc9PendingReply{}}
+ pending:=&rc9PendingReply{digest:digest,done:make(chan struct{})};v.labPending[seq]=pending
+ v.last.Store(now.UnixNano());v.mu.Unlock()
  room:=v2ReplyCapacity(req,v2DNSLimit(req),v2MaxTXT,v.receiveLimit)-wire.V3Overhead
- if room<1{return nil,errV2DNS}
- v.last.Store(now.UnixNano())
- data,e:=v.lab.Handle(uint64(v.identity.Session),plain,room);if e!=nil{return nil,e}
- return v.send.SealBound(data,packetBinding(packet,true))
+ var reply []byte
+ if room<1{e=errV2DNS}else{
+  var data []byte
+  data,e=v.lab.Handle(uint64(v.identity.Session),plain,room)
+  if e==nil{reply,e=v.send.SealBound(data,packetBinding(packet,true))}
+ }
+ v.mu.Lock()
+ if e==nil{
+  cached=&v.cache[seq%v2ReplayCache]
+  if !cached.valid||cached.seq<seq{*cached=v2CachedReply{valid:true,seq:seq,request:digest,packet:reply}}
+ }
+ pending.packet,pending.err=reply,e
+ delete(v.labPending,seq);close(pending.done);v.mu.Unlock()
+ return reply,e
 }
 func(c *Client)rev1LabStats()Stats{
  s:=c.lab.Stats()

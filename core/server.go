@@ -15,9 +15,9 @@ type Server struct {
 }
 
 func NewServer(domain,key string)(*Server,error){
- if domain==RC9LabDomain{return nil,fmt.Errorf("RC9 lab requires Rev3 credentials")}
  p:=Profile{Domain:domain,Key:key,Groups:[]Group{{Resolvers:[]string{"127.0.0.1"}}}}
  if e:=p.Validate();e!=nil{return nil,e}
+ if p.Domain==RC9LabDomain{return nil,fmt.Errorf("RC9 lab requires Rev3 credentials")}
  return &Server{Domain:p.Domain,Key:p.Key,v2:newV2Server(p.Domain,p.Key)},nil
 }
 

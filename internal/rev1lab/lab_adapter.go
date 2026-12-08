@@ -6,7 +6,6 @@ import (
  "fmt"
  "net"
  "strings"
- "time"
 
  "github.com/miekg/dns"
 )
@@ -44,16 +43,17 @@ func (c *Client)exchangeLabDNS(ctx context.Context,m *dns.Msg,addr,network strin
 
 // A session-scoped historical engine. The caller owns authenticated session
 // lifetime. No legacy DNS authentication is accepted by the external server.
-type LabServer struct{ engine *Server; cancel context.CancelFunc }
+type LabServer struct{ engine *Server; ctx context.Context; cancel context.CancelFunc }
 func NewLabServer(ctx context.Context,download int)(*LabServer,error){
  if download<32||download>chunkSize{return nil,fmt.Errorf("invalid RC9 download size")}
  s,e:=NewServer(LabDomain,"local-memory-codec-only");if e!=nil{return nil,e}
  s.lab=true;s.readSize=download
  ctx,cancel:=context.WithCancel(ctx);go s.Cleanup(ctx)
- return &LabServer{s,cancel},nil
+ return &LabServer{s,ctx,cancel},nil
 }
 func(s *LabServer)Close(){s.cancel()}
 func(s *LabServer)Handle(sessionID uint64,b []byte,replyRoom int)([]byte,error){
+ if s.ctx.Err()!=nil{return nil,net.ErrClosed}
  if len(b)<LabRequestHeader||len(b)>4096||sessionID==0{return nil,fmt.Errorf("invalid RC9 request")}
  f:=frame{Op:b[0],Session:sessionID,Stream:binary.BigEndian.Uint32(b[1:5]),Seq:binary.BigEndian.Uint32(b[5:9]),Ack:binary.BigEndian.Uint32(b[9:13]),Data:b[13:]}
  if f.Op!=opProbe&&(f.Op<opOpen||f.Op>opFlush||f.Stream==0){return nil,fmt.Errorf("invalid RC9 operation")}

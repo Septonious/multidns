@@ -48,6 +48,7 @@ type v2ServerSession struct {
 	slots chan struct{}
 	mux *session.Mux
  lab *rev1lab.LabServer
+ labPending map[uint32]*rc9PendingReply
 	send *wire.Sender
 	receive *wire.Receiver
 	receiveLimit int
