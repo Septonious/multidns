@@ -714,7 +714,7 @@ public final class MainActivity extends Activity {
     try {
       return new JSONObject(
           "{\"name\":\"My"
-              + " server\",\"domain\":\"\",\"client_id\":\"phone\",\"key\":\"\",\"groups\":[],\"rules\":[],\"default_action\":\"tunnel\",\"mode\":\"stripe\",\"app_mode\":\"all\",\"apps\":[],\"window\":8,\"timeout_ms\":1500,\"adaptive\":true,\"automatic_groups\":false,\"group_size\":2,\"group_count\":5}");
+              + " server\",\"domain\":\"\",\"protocol_version\":4,\"client_id\":\"\",\"key\":\"\",\"groups\":[],\"rules\":[],\"default_action\":\"tunnel\",\"mode\":\"stripe\",\"app_mode\":\"all\",\"apps\":[],\"window\":8,\"timeout_ms\":1500,\"adaptive\":true,\"automatic_groups\":false,\"group_size\":2,\"group_count\":5}");
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
@@ -731,11 +731,19 @@ public final class MainActivity extends Activity {
     heading(index >= 0 ? "Edit server" : "Add server", "");
     LinearLayout identity = section(page, "Server", "");
     JSONObject original = index >= 0 ? profiles.optJSONObject(index) : empty();
+    Spinner revision = new Spinner(this);
+    revision.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+        new String[] {"Rev4 · authenticated encryption", "Historical V1 · control only"}));
+    revision.setSelection(original.optInt("protocol_version", 1) == 4 ? 0 : 1);
+    text(identity, "Protocol");
+    Ui.styleSpinner(revision);
+    identity.addView(revision);
     EditText name = field(identity, "Server name", original.optString("name"), false),
         domain = field(identity, "Delegated tunnel domain", original.optString("domain"), false),
-        client = field(identity, "Client ID", original.optString("client_id", "phone"), false),
-        key = field(identity, "Server authentication key", original.optString("key"), false);
+        client = field(identity, "User ID (UID)", original.optString("client_id", ""), false),
+        key = field(identity, "User authentication key", original.optString("key"), false);
     key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+    text(identity, "Rev4 requires an eight-digit UID and 32 hexadecimal characters from the server.").setTextColor(Ui.MUTED);
     LinearLayout paths =
         section(page, "Resolver groups", "All resolvers carry data. Groups define data backups.");
     text(paths, "One group per line; separate members with commas.").setTextColor(Ui.MUTED);
@@ -780,14 +788,13 @@ public final class MainActivity extends Activity {
     LinearLayout tuning = fold(page, "Transport settings", "");
     text(tuning, "Transport adapts automatically to each resolver.").setTextColor(Ui.ACCENT);
     CheckBox xor = new CheckBox(this);
-    xor.setText("XOR obfuscation · zero added bytes (updated server required)");
+    xor.setText("Legacy V1 XOR obfuscation (not used by Rev4)");
     xor.setChecked(original.optString("obfuscation").equals("xor"));
     Ui.styleCheck(xor);
     tuning.addView(xor);
     text(
             tuning,
-            "HTTPS already uses TLS. XOR masks payloads; it does not provide secure encryption."
-                + " Authentication remains enabled.")
+            "Rev4 uses authenticated encryption. XOR is only a historical V1 option.")
         .setTextColor(Ui.MUTED);
     EditText loadedLimit =
         field(
@@ -887,13 +894,14 @@ public final class MainActivity extends Activity {
             JSONObject p = new JSONObject(original.toString());
             p.put("name", name.getText().toString().trim());
             p.put("domain", domain.getText().toString().trim());
+            p.put("protocol_version", revision.getSelectedItemPosition() == 0 ? 4 : 1);
             p.put("client_id", client.getText().toString().trim());
             p.put("key", key.getText().toString());
             p.put("mode", mode.getSelectedItemPosition() == 1 ? "affinity" : "stripe");
             p.put("window", 8);
             p.put("adaptive", true);
             p.remove("resolver_settings");
-            p.put("obfuscation", xor.isChecked() ? "xor" : "none");
+            p.put("obfuscation", revision.getSelectedItemPosition() == 1 && xor.isChecked() ? "xor" : "none");
             p.put("loaded_rtt_limit_ms", Integer.parseInt(loadedLimit.getText().toString()));
             p.put("latency_target_ms", Integer.parseInt(latencyBudget.getText().toString()));
             p.put("timeout_ms", Integer.parseInt(exchangeTimeout.getText().toString()));

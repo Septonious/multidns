@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Install from a trusted, unpacked matching Linux artifact. No network download
+# or unrelated system DNS/firewall modifications are performed.
+set -Eeuo pipefail
+umask 077
+[[ $EUID == 0 ]] || { echo "Run with sudo." >&2; exit 1; }
+domain=${1:?Usage: install-rev4 DOMAIN LISTEN [UID]}
+listen=${2:?Specify an explicit server listen address}
+uid=${3:-10000001}
+[[ "$domain" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$ && "$listen" =~ ^[0-9a-fA-F.:\[\]]+$ && "$uid" =~ ^[1-9][0-9]{7}$ ]] || { echo "Invalid domain, listen address or UID." >&2; exit 1; }
+case "$(uname -m)" in x86_64) arch=amd64;; aarch64) arch=arm64;; *) echo "Unsupported architecture" >&2; exit 1;; esac
+bundle="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+server="$bundle/multidns-server-linux-$arch"
+unit=multidns.service
+bin=/usr/local/bin/multidns-server
+command -v openssl >/dev/null
+command -v readelf >/dev/null
+command -v flock >/dev/null
+(cd "$bundle" && sha256sum --strict -c SHA256SUMS)
+[[ "$("$server" -version)" == "4.0.0-rc10" ]] || { echo "Not the matching RC10 server" >&2; exit 1; }
+exec 9>/run/lock/multidns-update.lock
+flock -n 9 || { echo "Another MultiDNS update is running" >&2; exit 1; }
+backup=$(mktemp -d "/root/multidns-backup-$(date +%Y%m%d-%H%M%S).XXXXXX")
+paths=(/etc/multidns /etc/default/multidns /etc/systemd/system/multidns.service /etc/systemd/system/multidns.service.d /usr/local/bin/multidns /usr/local/bin/multidns-server /usr/local/bin/multidns-server.previous /usr/local/bin/multidns-client /usr/local/bin/multidns-scanner /var/lib/multidns /var/cache/multidns /var/log/multidns /opt/multidns)
+was_active=0
+was_enabled=0
+systemctl is-active --quiet "$unit" && was_active=1
+systemctl is-enabled --quiet "$unit" && was_enabled=1
+for path in "${paths[@]}"; do
+ if [[ -e "$path" || -L "$path" ]]; then cp -a --parents -- "$path" "$backup/"; fi
+done
+key=$(openssl rand -hex 16)
+rollback() {
+ rc=$?
+ trap - ERR
+ set +e
+ echo "Installation failed; restoring previous MultiDNS configuration from $backup" >&2
+ systemctl disable --now "$unit" >/dev/null 2>&1
+ for path in "${paths[@]}"; do
+  rm -rf -- "$path"
+  if [[ -e "$backup$path" || -L "$backup$path" ]]; then
+   mkdir -p -- "$(dirname -- "$path")"
+   cp -a -- "$backup$path" "$path"
+  fi
+ done
+ systemctl daemon-reload
+ if [[ "$was_enabled" == 1 ]]; then systemctl enable "$unit"; fi
+ if [[ "$was_active" == 1 ]]; then systemctl start "$unit"; fi
+ exit "$rc"
+}
+trap rollback ERR
+systemctl disable --now "$unit" 2>/dev/null || true
+for path in "${paths[@]}"; do rm -rf -- "$path"; done
+install -m 755 "$server" "$bin"
+install -m 755 "$bundle/multidns" /usr/local/bin/multidns
+install -d -m 700 /etc/multidns
+printf 'MULTIDNS_DOMAIN=%s\nMULTIDNS_LISTEN=%s\nMULTIDNS_USERS_JSON=\x27{"%s":"%s"}\x27\n' "$domain" "$listen" "$uid" "$key" > /etc/multidns/server.env
+chmod 600 /etc/multidns/server.env
+install -m 644 "$bundle/multidns.service" /etc/systemd/system/multidns.service
+install -m 644 "$bundle/SOURCE_COMMIT" /etc/multidns/source-commit
+systemctl daemon-reload
+systemctl enable --now "$unit"
+pid=$(systemctl show -p MainPID --value "$unit")
+[[ "$pid" =~ ^[1-9][0-9]*$ ]]
+for _ in {1..5}; do
+ sleep 1
+ systemctl is-active --quiet "$unit"
+ [[ "$(systemctl show -p MainPID --value "$unit")" == "$pid" ]]
+done
+trap - ERR
+printf '\nMultiDNS Rev4 RC10 installed.\nDomain: %s\nListen: %s\nUID: %s\nKey: %s\nBackup: %s\n' "$domain" "$listen" "$uid" "$key" "$backup"
+echo "Keep the key private. Verify an authenticated client probe before field testing."

@@ -199,3 +199,9 @@ func(s *Server) pruneRev4(now time.Time){
   delete(s.streams,k)
  }
 }
+
+func(s *Server) closeRev4(){
+ state:=s.rev4;state.mu.Lock();defer state.mu.Unlock();state.closed=true
+ for _,v:=range state.sessions{v.mu.Lock();v.closed=true;v.mu.Unlock()}
+ clear(state.sessions)
+}

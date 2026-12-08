@@ -88,6 +88,7 @@ func (p *Profile) Validate() error {
 		if _, e := identity.ParseUserID(p.ClientID); e != nil { return fmt.Errorf("Rev4 requires an eight-digit user ID (UID)") }
 		if _, e := identity.ParseCredential(p.Key); e != nil { return fmt.Errorf("Rev4 requires a nonzero 32-character hexadecimal credential") }
 		if p.Obfuscation == "xor" { return fmt.Errorf("Rev4 uses authenticated encryption, not XOR") }
+		if uploadCapacity(*p) < 32 || downloadCapacity(*p) < 32 { return fmt.Errorf("domain does not leave enough Rev4 payload space") }
 	}
 	if p.Obfuscation != "" && p.Obfuscation != "none" && p.Obfuscation != "xor" {
 		return fmt.Errorf("obfuscation must be none or xor")

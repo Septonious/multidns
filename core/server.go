@@ -38,6 +38,7 @@ type serverStream struct {
 }
 type Server struct {
 	rev4 *rev4ServerState
+	closed bool
 	Domain, Key string
 	mu          sync.Mutex
 	streams     map[streamKey]*serverStream
@@ -112,6 +113,7 @@ func (s *Server) handle(f frame) []byte {
 	}
 	k := streamKey{f.Session, f.Stream}
 	s.mu.Lock()
+	if s.closed { s.mu.Unlock(); return []byte{statusError} }
 	st := s.streams[k]
 	if st == nil && f.Op == opOpen {
 		if len(s.streams) >= maxStreams {
@@ -450,7 +452,9 @@ func (s *Server) Cleanup(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			if s.rev4 != nil { s.closeRev4() }
 			s.mu.Lock()
+			s.closed = true
 			for _, st := range s.streams {
 				st.mu.Lock()
 				if st.conn != nil {

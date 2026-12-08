@@ -54,12 +54,16 @@ func main() {
 		_ = socket.SetReadBuffer(1 << 20)
 		_ = socket.SetWriteBuffer(1 << 20)
 	}
+	defer packet.Close()
+	listener, e := net.Listen("tcp", *addr)
+	if e != nil { log.Fatal(e) }
+	defer listener.Close()
 	udp := &dns.Server{PacketConn: packet, Handler: s, UDPSize: 4096}
-	tcp := &dns.Server{Addr: *addr, Net: "tcp", Handler: s, MaxTCPQueries: -1,
+	tcp := &dns.Server{Listener: listener, Handler: s, MaxTCPQueries: -1,
 		IdleTimeout: func() time.Duration { return 30 * time.Second }}
 	go func() { <-ctx.Done(); udp.Shutdown(); tcp.Shutdown() }()
 	go func() {
-		if e := tcp.ListenAndServe(); e != nil {
+		if e := tcp.ActivateAndServe(); e != nil {
 			log.Print(e)
 			cancel()
 		}

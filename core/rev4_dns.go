@@ -11,7 +11,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion = "3.0.0-rc10"
+const TransportVersion = "4.0.0-rc10"
 const rev4RPCHeader = 13
 const rev4HelloLabel = "h4"
 const rev4DataLabel = "r4"

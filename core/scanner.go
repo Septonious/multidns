@@ -195,6 +195,7 @@ func scanOne(ctx context.Context, o ScanOptions, endpoint string, protector Prot
 		h := c.measure(probeCtx, endpoint)
 		if !h.Healthy { e = fmt.Errorf("authenticated resolver probe failed") }
 		result.RTTMS = int64(h.RTTMS)
+		result.Transport = h.Transport
 	} else {
 		e = c.Probe(probeCtx)
 		result.RTTMS = time.Since(start).Milliseconds()
