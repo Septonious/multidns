@@ -7,7 +7,8 @@ umask 077
 domain=${1:?Usage: install-rev4 DOMAIN LISTEN [UID]}
 listen=${2:?Specify an explicit server listen address}
 uid=${3:-10000001}
-[[ "$domain" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$ && "$listen" =~ ^[0-9a-fA-F.:\[\]]+$ && "$uid" =~ ^[1-9][0-9]{7}$ ]] || { echo "Invalid domain, listen address or UID." >&2; exit 1; }
+listen_re='^([0-9.]+|\[[0-9a-fA-F:]+\]):[0-9]+$'
+[[ "$domain" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$ && "$listen" =~ $listen_re && "$uid" =~ ^[1-9][0-9]{7}$ ]] || { echo "Invalid domain, listen address or UID." >&2; exit 1; }
 case "$(uname -m)" in x86_64) arch=amd64;; aarch64) arch=arm64;; *) echo "Unsupported architecture" >&2; exit 1;; esac
 bundle="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 server="$bundle/multidns-server-linux-$arch"

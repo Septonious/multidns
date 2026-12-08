@@ -1,4 +1,4 @@
-name: Rev4 preparation qualification
+name: Rev4 RC10 qualification
 on:
   push:
     branches: [transport-rev4]
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: rev4-preparation-${{ github.ref }}
+  group: rev4-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   test:
@@ -18,8 +18,10 @@ jobs:
           go-version: '1.27.1'
       - run: go version && go mod verify
       - run: go test -mod=readonly -race -count=1 -timeout=180s ./transport/...
+      - run: go test -mod=readonly -race -count=3 -timeout=180s ./core -run '^TestRev4'
       - run: go test -mod=readonly -race -count=1 -timeout=300s -p=1 ./...
       - run: go vet -mod=readonly ./...
+      - run: bash -n deploy/multidns deploy/install-rev4 scripts/test-management.sh
   linux:
     needs: test
     runs-on: ubuntu-24.04
@@ -31,15 +33,23 @@ jobs:
       - run: |
           rm -rf dist
           bash scripts/build-binaries.sh
-          install -m 755 deploy/multidns dist/multidns
+          install -m 755 deploy/multidns deploy/install-rev4 dist/
+          install -m 644 deploy/multidns.service dist/
           git rev-parse HEAD > dist/SOURCE_COMMIT
           go version > dist/GO_VERSION
-          printf 'Preparation only; historical 0.3.5 runtime, not RC10.\n' > dist/STATUS
-          cp docs/REV4_AUTH_FOUNDATION.md docs/REV4_RC10_PLAN.md dist/
-          (cd dist && sha256sum multidns* SOURCE_COMMIT GO_VERSION STATUS REV4*.md > SHA256SUMS && sha256sum -c SHA256SUMS)
+          printf 'Rev4 RC10 field candidate; physical qualification pending.\n' > dist/STATUS
+          cp docs/REV4_RC10.md docs/REV4_RC10_PLAN.md dist/
+          (cd dist && sha256sum multidns* install-rev4 SOURCE_COMMIT GO_VERSION STATUS REV4*.md > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Test management selection
+        run: sudo bash scripts/test-management.sh dist/multidns-server-linux-amd64 dist/multidns-client-linux-amd64 dist/multidns-server-linux-arm64
+      - name: Packaged authenticated local UDP/53 smoke
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends dnsmasq-base
+          sudo unshare --net bash -c 'ip link set lo up; exec python3 "$1" "$2"' _ "$PWD/scripts/rev4-package-smoke.py" "$PWD/dist"
       - uses: actions/upload-artifact@v4
         with:
-          name: rev4-preparation-linux-${{ github.sha }}
+          name: multidns-rev4-rc10-linux-${{ github.sha }}
           path: dist/
           if-no-files-found: error
   android:
@@ -54,6 +64,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
+          cache-dependency-path: android/**/*.gradle*
       - name: Install Android SDK packages
         shell: bash
         run: |
@@ -61,18 +73,41 @@ jobs:
           sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
           test -x "$sdkmanager"
           "$sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.0.13004108'
-      - run: bash scripts/build-android.sh
-      - run: cd android && ./gradlew --no-daemon testDebugUnitTest
+      - run: ANDROID_PACKAGE_ONLY=1 bash scripts/build-android.sh
+      - name: Android lint and unit tests
+        shell: bash
+        run: |
+          cd android
+          for task in lintDebug testDebugUnitTest; do
+            for attempt in 1 2 3; do
+              if ./gradlew --no-daemon "$task" --stacktrace > "$RUNNER_TEMP/$task-$attempt.log" 2>&1; then
+                cat "$RUNNER_TEMP/$task-$attempt.log"
+                break
+              fi
+              cat "$RUNNER_TEMP/$task-$attempt.log"
+              if ! grep -Eq 'Could not GET|Could not download|Could not resolve all files|Received status code (429|502|503|504)|MavenArtifactFetcher' "$RUNNER_TEMP/$task-$attempt.log"; then exit 1; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep $((attempt * 15))
+            done
+          done
       - run: |
-          mkdir -p rev4-preparation-android
-          cp android/app/build/outputs/apk/debug/app-debug.apk rev4-preparation-android/multidns-debug.apk
-          git rev-parse HEAD > rev4-preparation-android/SOURCE_COMMIT
-          go version > rev4-preparation-android/GO_VERSION
-          printf 'Preparation only; historical 0.3.5 runtime, not RC10.\n' > rev4-preparation-android/STATUS
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs rev4-preparation-android/multidns-debug.apk > rev4-preparation-android/SIGNATURE.txt
-          (cd rev4-preparation-android && sha256sum multidns-debug.apk SOURCE_COMMIT GO_VERSION STATUS SIGNATURE.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+          mkdir -p rev4-rc10-android
+          cp android/app/build/outputs/apk/debug/app-debug.apk rev4-rc10-android/multidns-4.0.0-rc10-debug.apk
+          git rev-parse HEAD > rev4-rc10-android/SOURCE_COMMIT
+          go version > rev4-rc10-android/GO_VERSION
+          printf 'Rev4 RC10 field candidate; physical qualification pending.\n' > rev4-rc10-android/STATUS
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs rev4-rc10-android/multidns-4.0.0-rc10-debug.apk > rev4-rc10-android/SIGNATURE.txt
+          (cd rev4-rc10-android && sha256sum multidns-4.0.0-rc10-debug.apk SOURCE_COMMIT GO_VERSION STATUS SIGNATURE.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: rev4-preparation-android-${{ github.sha }}
-          path: rev4-preparation-android/
+          name: multidns-rev4-rc10-android-${{ github.sha }}
+          path: rev4-rc10-android/
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rev4-rc10-android-test-evidence-${{ github.sha }}
+          path: |
+            android/app/build/reports/lint-results-debug.html
+            android/app/build/reports/tests/testDebugUnitTest/
+            android/app/build/test-results/testDebugUnitTest/
