@@ -1,0 +1,40 @@
+name: RC9 historical Rev1 comparison
+on:
+  push:
+    branches: [transport-v3-rc9-qualification]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        engine: [rev1-reference, rev1-auth, rev3]
+        profile: [control, high]
+        phase: [upload, download, duplex]
+        exclude:
+          - engine: rev1-reference
+            profile: high
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Compile exact comparison
+        run: |
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/source
+          go test -race -c -o "$RUNNER_TEMP/rc9.test" ./core
+      - name: Run in isolated loopback namespace
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo unshare --net bash -c 'ip link set lo up; exec env MULTIDNS_RC9_ENGINE="$2" MULTIDNS_MATRIX_PROFILE="$3" MULTIDNS_SUSTAINED_PHASE="$4" MULTIDNS_SUSTAINED_SECONDS=15 MULTIDNS_BOUNDED_BACKLOG=1 "$1" -test.v -test.count=2 -test.timeout=200s -test.run=^TestRC9HistoricalComparison$' _ "$RUNNER_TEMP/rc9.test" "${{ matrix.engine }}" "${{ matrix.profile }}" "${{ matrix.phase }}" | tee evidence/results.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc9-${{ matrix.engine }}-${{ matrix.profile }}-${{ matrix.phase }}
+          path: evidence/
