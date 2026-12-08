@@ -20,7 +20,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion="3.0.0-rc1"
+const TransportVersion="3.0.0-rc2"
 const legacyTransportVersion="2.0.0-rc9"
 const maxPacketRetries=1
 
@@ -99,7 +99,7 @@ func NewClient(p Profile,protector Protector)(*Client,error){
 }
 func NewClientContext(parent context.Context,p Profile,protector Protector)(*Client,error){
  if e:=p.Validate();e!=nil{return nil,e}
- cfg:=scheduler.Config{MaxQPS:p.MaxQPS,PathQPS:p.PathQPS,MaxFlight:p.MaxFlight,UpWireBPS:p.UpWireBPS,DownWireBPS:p.DownWireBPS,QueueTarget:time.Duration(p.LatencyTargetMS)*time.Millisecond}
+ cfg:=scheduler.Config{MaxQPS:p.MaxQPS,PathQPS:p.PathQPS,MaxFlight:p.MaxFlight,UpWireBPS:p.UpWireBPS,DownWireBPS:p.DownWireBPS,QueueTarget:time.Duration(p.LatencyTargetMS)*time.Millisecond,MeasuredStartup:p.ProtocolVersion==3}
  for _,ep:=range p.ResolverPool(){
   settings:=p.ResolverSettings[ep];mtu:=settings.MTU;if mtu==0{mtu=1232}
   cfg.Paths=append(cfg.Paths,scheduler.PathConfig{Endpoint:ep,MTU:mtu,Transport:settings.Transport,MaxFlight:min(32,p.MaxFlight)})

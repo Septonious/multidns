@@ -9,5 +9,9 @@ for arch in amd64 arm64; do
 done
 install -m 0755 deploy/multidns dist/multidns
 cp docs/SERVER_MANAGEMENT.md dist/SERVER_MANAGEMENT.md
+if [ -f docs/REV3_RC1.md ]; then cp docs/REV3_RC1.md dist/; fi
+if [ -f docs/REV3_RC2.md ]; then cp docs/REV3_RC2.md dist/; fi
+if [ -f examples/profile-rev3.json ]; then cp examples/profile-rev3.json dist/; fi
+git rev-parse HEAD > dist/SOURCE_COMMIT
 cd dist
-sha256sum multidns multidns-* > SHA256SUMS
+sha256sum multidns multidns-* SOURCE_COMMIT > SHA256SUMS

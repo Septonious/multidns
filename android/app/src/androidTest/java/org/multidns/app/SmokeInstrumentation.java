@@ -31,8 +31,9 @@ public final class SmokeInstrumentation extends Instrumentation {
           new JSONObject()
               .put("name", "Atmoslink")
               .put("domain", "t.test")
-              .put("key", "device-smoke-test-key-not-production")
-              .put("client_id", "emulator")
+              .put("key", "00112233445566778899aabbccddeeff")
+              .put("client_id", "12345678")
+              .put("protocol_version", 3)
               .put(
                   "groups",
                   new JSONArray()
@@ -76,7 +77,7 @@ public final class SmokeInstrumentation extends Instrumentation {
           }
           SystemClock.sleep(1200);
           JSONObject stats = new JSONObject(TunnelService.stats);
-          if (stats.optLong("uploaded") < 16384 || stats.optLong("downloaded") < 16384)
+          if (!stats.optString("transport_version").startsWith("3.") || stats.optLong("uploaded") < 16384 || stats.optLong("downloaded") < 16384)
             throw new AssertionError("Transfer bypassed DNS transport: " + stats);
         }
         tapButton("Disconnect");

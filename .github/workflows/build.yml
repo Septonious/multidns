@@ -35,7 +35,19 @@ jobs:
        dist/multidns
        dist/SERVER_MANAGEMENT.md
        dist/SHA256SUMS
+       dist/SOURCE_COMMIT
+       dist/REV3_RC1.md
+       dist/REV3_RC2.md
+       dist/profile-rev3.json
       retention-days: 30
+   - name: Packaged Rev3 UDP/53 resolver smoke
+     if: github.ref_name == 'transport-v3-dns'
+     shell: bash
+     run: |
+      sudo apt-get update -qq
+      sudo apt-get install -y --no-install-recommends dnsmasq-base
+      (cd dist && sha256sum -c SHA256SUMS)
+      sudo unshare --net bash -c 'ip link set lo up; exec python3 "$1" "$2"' _ "$PWD/scripts/rev3-package-smoke.py" "$PWD/dist"
  android:
   needs: test
   runs-on: ubuntu-24.04
@@ -48,6 +60,8 @@ jobs:
      with:
       distribution: temurin
       java-version: '17'
+      cache: gradle
+      cache-dependency-path: android/**/*.gradle*
    - name: Install Android SDK packages
      shell: bash
      run: |
@@ -56,16 +70,34 @@ jobs:
       test -x "$sdkmanager"
       "$sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.0.13004108'
    - run: ANDROID_PACKAGE_ONLY=1 bash scripts/build-android.sh
+   - name: Verify APK signature and provenance
+     shell: bash
+     run: |
+      mkdir -p dist/android-package
+      cp android/app/build/outputs/apk/debug/app-debug.apk dist/android-package/multidns-debug.apk
+      git rev-parse HEAD > dist/android-package/SOURCE_COMMIT
+      "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs dist/android-package/multidns-debug.apk | tee dist/android-package/SIGNATURE.txt
+      (cd dist/android-package && sha256sum multidns-debug.apk SOURCE_COMMIT > SHA256SUMS)
    - uses: actions/upload-artifact@v4
      with:
       name: multidns-android-debug-apk-${{ github.sha }}-attempt-${{ github.run_attempt }}
-      path: android/app/build/outputs/apk/debug/app-debug.apk
+      path: dist/android-package/
       if-no-files-found: error
       retention-days: 30
-   - name: Android lint
+   - name: Android lint (retry transient dependency errors)
+     shell: bash
      run: |
       cd android
-      ./gradlew --no-daemon lintDebug
+      for attempt in 1 2 3; do
+        if ./gradlew --no-daemon lintDebug > "$RUNNER_TEMP/lint-$attempt.log" 2>&1; then
+          cat "$RUNNER_TEMP/lint-$attempt.log"
+          exit 0
+        fi
+        cat "$RUNNER_TEMP/lint-$attempt.log"
+        if ! grep -Eq 'Could not GET|Could not download|Could not resolve all files|Received status code (429|502|503|504)' "$RUNNER_TEMP/lint-$attempt.log"; then exit 1; fi
+        if [ "$attempt" = 3 ]; then exit 1; fi
+        sleep $((attempt * 15))
+      done
    - name: Android unit tests (retry transient dependency errors)
      shell: bash
      run: |

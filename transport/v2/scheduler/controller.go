@@ -19,6 +19,7 @@ type Config struct {
 	MaxFlight int
 	UpWireBPS,DownWireBPS int
 	QueueTarget time.Duration
+	MeasuredStartup bool // Rev3 only; hard limits are unchanged
 	Paths []PathConfig
 }
 type path struct {
@@ -30,6 +31,8 @@ type path struct {
  lastIssueKind string
 	minRTT,srtt,variation,lastRTT time.Duration
 	consecutive int
+	startupGood int
+	startupDone bool
 	queries,replies,failures,lossCuts,delayCuts,recoveries,abandoned uint64
 	upWire,downWire uint64
 }
@@ -98,6 +101,8 @@ type Controller struct {
  lastSharedCut time.Time
 	generation uint64
 	sharedCuts uint64
+	startupGood int
+	startupDone bool
 	failedPairs map[[2]string]time.Time
 	pairFailures uint64
 }
@@ -235,17 +240,27 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
   // Historical SRTT is still a hold on growth, but a newly arrived
   // below-target observation is not fresh evidence for another cut.
   freshDelay:=o.RTT-p.minRTT>target
+  if bad && c.config.MeasuredStartup { p.startupDone=true; p.startupGood=0 }
   if bad&&freshDelay{
    p.lastIssue=now;p.lastIssueKind="delay"
    if now.Sub(p.lastTune)>=100*time.Millisecond{
 				p.rate=max(1,p.rate*0.75);p.delayCuts++;p.lastTune=now
 				p.next=latest(p.next,now.Add(intervalFor(p.rate)))
 			}
-		}else if !bad&&(o.Useful||o.PathUseful)&&now.Sub(p.lastTune)>=200*time.Millisecond{
-			p.rate=min(float64(c.config.PathQPS),p.rate+max(1,p.rate*0.15));p.lastTune=now
-		}
+		}else if !bad&&(o.Useful||o.PathUseful){
+   fast:=c.config.MeasuredStartup&&!p.startupDone&&o.Useful&&o.RTT-p.minRTT<=target/2
+   ceiling:=min(float64(c.config.PathQPS),16.0)
+   if fast && p.rate<ceiling { p.startupGood++ }
+   if fast && p.rate<ceiling && p.startupGood>=2 && now.Sub(p.lastTune)>=max(50*time.Millisecond,p.minRTT) {
+    p.rate=min(ceiling,p.rate*2);p.lastTune=now;p.startupGood=0
+   }else if now.Sub(p.lastTune)>=200*time.Millisecond{
+    p.rate=min(float64(c.config.PathQPS),p.rate+max(1,p.rate*0.15));p.lastTune=now
+   }
+   if p.rate>=ceiling{p.startupDone=true;p.startupGood=0}
+  }
 	}else{
 		p.consecutive++;p.lastIssue=now;p.lastIssueKind="loss"
+  p.startupDone=true;p.startupGood=0
 		if now.Sub(p.lastTune)>=100*time.Millisecond||p.consecutive==1{
 			p.rate=max(1,p.rate*0.65);p.lossCuts++;p.lastTune=now
 			p.next=latest(p.next,now.Add(intervalFor(p.rate)))
@@ -280,11 +295,20 @@ func(c *Controller)updateShared(now time.Time,o Observation){
  }
  correlated:=func(n int)bool{return n>0&&(len(c.paths)==1||recent>=2&&n*2>=recent&&n>=2)}
  shared:=correlated(bad)
+ if shared { c.startupDone=true;c.startupGood=0 }
  if shared&&correlated(fresh)&&now.Sub(c.lastTune)>=200*time.Millisecond{
   c.rate=max(1,c.rate*0.7);c.sharedCuts++;c.lastTune=now;c.lastSharedCut=now
   c.next=latest(c.next,now.Add(intervalFor(c.rate)))
- }else if !shared&&o.Success&&o.Useful&&now.Sub(c.lastTune)>=200*time.Millisecond{
-  c.rate=min(float64(c.config.MaxQPS),c.rate+max(2,c.rate*0.15));c.lastTune=now
+ }else if !shared&&o.Success&&o.Useful{
+  ceiling:=min(float64(c.config.MaxQPS),64.0)
+  fast:=c.config.MeasuredStartup&&!c.startupDone&&c.rate<ceiling
+  if fast{c.startupGood++}
+  if fast&&c.startupGood>=3&&now.Sub(c.lastTune)>=100*time.Millisecond{
+   c.rate=min(ceiling,c.rate*2);c.lastTune=now;c.startupGood=0
+  }else if now.Sub(c.lastTune)>=200*time.Millisecond{
+   c.rate=min(float64(c.config.MaxQPS),c.rate+max(2,c.rate*0.15));c.lastTune=now
+  }
+  if c.rate>=ceiling{c.startupDone=true;c.startupGood=0}
  }
 }
 
@@ -293,10 +317,12 @@ func(c *Controller)updateShared(now time.Time,o Observation){
 func(c *Controller)NetworkChanged(){
 	c.mu.Lock();defer c.mu.Unlock()
 	c.generation++;c.rate=startGlobal(c.config);c.lastTune=time.Time{};c.lastSharedCut=time.Time{}
+ c.startupDone=false;c.startupGood=0
 	for _,p:=range c.paths{
 		p.rate=startPath(c.config.PathQPS);p.minRTT=0;p.srtt=0;p.variation=0
 		p.lastSample=time.Time{};p.lastIssue=time.Time{};p.lastTune=time.Time{};p.lastRTT=0;p.lastIssueKind=""
 		p.cooldown=time.Time{};p.consecutive=0;p.network=p.config.Transport
+  p.startupDone=false;p.startupGood=0
 		if p.network==""{p.network="udp"}
 	}
 }
