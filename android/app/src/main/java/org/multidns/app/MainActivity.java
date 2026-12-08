@@ -1026,7 +1026,7 @@ public final class MainActivity extends Activity {
     }
 
     void set(String state, String label, String timing, String sub) {
-      int color = state.equals("green") ? Ui.GREEN : state.equals("red") ? Ui.RED : Ui.YELLOW;
+      int color = state.equals("green") ? Ui.GREEN : state.equals("red") ? Ui.RED : state.equals("neutral") ? Ui.MUTED : Ui.YELLOW;
       if (lastColor != color) {
         box.setBackground(Ui.shape(MainActivity.this, Ui.SURFACE, 12, color));
         status.setBackground(Ui.shape(MainActivity.this, Ui.tint(color), 8, 0));
@@ -1132,10 +1132,11 @@ public final class MainActivity extends Activity {
             row.optString("state", "yellow"),
             row.optString("status", "Not sampled"),
             rtt > 0 ? String.format(Locale.ROOT, "%.0f ms", rtt) : "—",
-            row.optInt("streams")
-                + (row.optInt("streams") == 1 ? " stream" : " streams")
-                + "  ·  "
-                + row.optString("transport", "udp").toUpperCase(Locale.ROOT));
+            row.optInt("in_flight")
+                + " active requests · "
+                + row.optString("transport", "udp").toUpperCase(Locale.ROOT)
+                + (row.optLong("sample_age_ms", -1) >= 3000
+                    ? " · " + (row.optLong("sample_age_ms") / 1000) + "s ago" : ""));
       }
     } catch (JSONException ignored) {
     }

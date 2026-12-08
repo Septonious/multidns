@@ -61,7 +61,7 @@ func(d *DatagramConn)Write(p []byte)(int,error){
 			if s.dgNext>=maxOffset{m.mu.Unlock();return 0,ErrFrame}
 			s.dgNext++
 			s.dgTx=append(s.dgTx,outDatagram{seq:s.dgNext,data:append([]byte(nil),p...),at:now})
-			s.dgTxBytes+=len(p);s.signal();m.mu.Unlock();return len(p),nil
+			s.dgTxBytes+=len(p);m.account.datagramSubmitted.Add(uint64(len(p)));s.signal();m.mu.Unlock();return len(p),nil
 		}
 		ch,deadline:=s.changed,s.writeDeadline;m.mu.Unlock()
 		if e:=waitFor(m.ctx,ch,deadline);e!=nil{return 0,e}
@@ -78,7 +78,7 @@ func(s *Stream)expireDatagrams(now time.Time){
 		}
 	}
 	for len(s.dgTx)>0&&now.Sub(s.dgTx[0].at)>datagramLifetime{
-		s.dgTxBytes-=len(s.dgTx[0].data);s.dgTx[0]=outDatagram{};s.dgTx=s.dgTx[1:];s.signal()
+		s.mux.account.datagramExpired.Add(uint64(len(s.dgTx[0].data)));s.dgTxBytes-=len(s.dgTx[0].data);s.dgTx[0]=outDatagram{};s.dgTx=s.dgTx[1:];s.signal()
 	}
 }
 func(s *Stream)acceptDatagram(f frame,now time.Time)bool{
@@ -129,7 +129,7 @@ func(s *Stream)buildDatagram(room int,now time.Time)([]byte,bool){
 	if len(b)>room{return nil,false}
 	d.offset+=n
 	if d.offset==len(d.data){
-		s.dgTxBytes-=len(d.data);s.dgTx[0]=outDatagram{};s.dgTx=s.dgTx[1:];s.signal()
+		s.mux.account.datagramFramed.Add(uint64(len(d.data)));s.dgTxBytes-=len(d.data);s.dgTx[0]=outDatagram{};s.dgTx=s.dgTx[1:];s.signal()
 	}
 	return b,last
 }

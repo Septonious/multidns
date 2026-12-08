@@ -21,7 +21,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion="2.0.0-rc3"
+const TransportVersion="2.0.0-rc4"
 const maxPacketRetries=1
 
 type Protector interface{Protect(fd int)bool}
@@ -45,6 +45,7 @@ type Stats struct {
  ConsumedBytes uint64 `json:"peer_consumed_bytes"`
  AbandonedAttempts uint64 `json:"abandoned_attempts"`
  Queue session.QueueSnapshot `json:"stream_queue"`
+ Accounting session.AccountingSnapshot `json:"lifetime_accounting"`
 }
 
 type Client struct {
@@ -65,6 +66,7 @@ type Client struct {
  names map[string]nameEntry
  proxies sync.Map
  diagnostics atomic.Bool
+ account session.Accounting
  queries,replies,logicalSent,logicalDelivered,duplicates,packetRetries,failedPackets,networkChanges,uploaded,downloaded,acked,consumed,abandoned atomic.Uint64
 }
 
@@ -128,7 +130,7 @@ func(c *Client)Close(){
 func(c *Client)Stats()Stats{
  c.mu.Lock();s:=c.active;c.mu.Unlock()
  n:=0;var q session.QueueSnapshot;if s!=nil{n=s.mux.Streams();q=s.mux.QueueSnapshot(time.Now())}
- return Stats{TransportVersion:TransportVersion,SessionSeconds:time.Since(c.started).Seconds(),Queries:c.queries.Load(),Replies:c.replies.Load(),LogicalPackets:c.logicalSent.Load(),LogicalDelivered:c.logicalDelivered.Load(),DuplicateReplies:c.duplicates.Load(),PacketRetries:c.packetRetries.Load(),FailedPackets:c.failedPackets.Load(),NetworkChanges:c.networkChanges.Load(),Uploaded:c.uploaded.Load(),Downloaded:c.downloaded.Load(),Streams:n,UploadPayloadBytes:c.uploadSize,RaceWidth:c.raceWidth(),AckedBytes:c.acked.Load(),ConsumedBytes:c.consumed.Load(),AbandonedAttempts:c.abandoned.Load(),Queue:q}
+ return Stats{TransportVersion:TransportVersion,SessionSeconds:time.Since(c.started).Seconds(),Queries:c.queries.Load(),Replies:c.replies.Load(),LogicalPackets:c.logicalSent.Load(),LogicalDelivered:c.logicalDelivered.Load(),DuplicateReplies:c.duplicates.Load(),PacketRetries:c.packetRetries.Load(),FailedPackets:c.failedPackets.Load(),NetworkChanges:c.networkChanges.Load(),Uploaded:c.uploaded.Load(),Downloaded:c.downloaded.Load(),Streams:n,UploadPayloadBytes:c.uploadSize,RaceWidth:c.raceWidth(),AckedBytes:c.acked.Load(),ConsumedBytes:c.consumed.Load(),AbandonedAttempts:c.abandoned.Load(),Queue:q,Accounting:c.account.Snapshot()}
 }
 func(c *Client)StatsJSON()string{
  b,_:=json.Marshal(struct{Stats;scheduler.ControllerSnapshot;Groups []Group `json:"groups"`}{c.Stats(),c.controller.Snapshot(time.Now()),c.Profile.Groups})
@@ -240,7 +242,7 @@ func(c *Client)getSession(ctx context.Context)(*clientSession,error){
   if e==nil{
    sender,err:=wire.NewSender(keys.Send);if err!=nil{e=err}else{
     receiver,err:=wire.NewReceiver(keys.Receive);if err!=nil{e=err}else{
-     s=&clientSession{mux:session.NewMux(c.ctx,false,nil,nil,nil),send:sender,receive:receiver,ready:make(chan struct{}),created:time.Now()}
+     s=&clientSession{mux:session.NewMuxWithAccounting(c.ctx,false,nil,nil,nil,&c.account),send:sender,receive:receiver,ready:make(chan struct{}),created:time.Now()}
     }
    }
   }

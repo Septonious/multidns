@@ -13,6 +13,6 @@ func TestStaleSampleStatus(t *testing.T){
  a,_,e:=c.Try(now,true);if e!=nil{t.Fatal(e)}
  if e=c.Complete(a.ID,now.Add(50*time.Millisecond),Observation{Success:true,RTT:50*time.Millisecond});e!=nil{t.Fatal(e)}
  for _,p:=range c.Snapshot(now.Add(5*time.Second)).Paths{
-  if p.Endpoint==a.Endpoint&&(p.Status!="Sample stale"||!p.Reachable||p.SampleAgeMS!=4950||p.LastRTTMS!=50){t.Fatal(p)}
+  if p.Endpoint==a.Endpoint&&(p.State!="neutral"||p.Status!="Sample stale"||!p.Reachable||p.SampleAgeMS!=4950||p.LastRTTMS!=50){t.Fatal(p)}
  }
 }

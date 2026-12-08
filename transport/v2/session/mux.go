@@ -50,12 +50,18 @@ type Mux struct {
 	pending []frame
 	cursor, controlCursor, smallRun int
 	wake chan struct{}
+	account *Accounting
 }
 
 func NewMux(parent context.Context,server bool,allow func()bool,release func(),onStream func(*Stream))*Mux{
-	ctx,cancel:=context.WithCancel(parent)
-	m:=&Mux{ctx:ctx,cancel:cancel,server:server,allow:allow,release:release,onStream:onStream,
-		streams:make(map[uint32]*Stream),terminal:make(map[uint32]terminal),wake:make(chan struct{},1)}
+	return NewMuxWithAccounting(parent,server,allow,release,onStream,nil)
+}
+
+func NewMuxWithAccounting(parent context.Context,server bool,allow func()bool,release func(),onStream func(*Stream),account *Accounting)*Mux{
+ if account==nil{account=&Accounting{}}
+ ctx,cancel:=context.WithCancel(parent)
+ m:=&Mux{ctx:ctx,cancel:cancel,server:server,allow:allow,release:release,onStream:onStream,
+		streams:make(map[uint32]*Stream),terminal:make(map[uint32]terminal),wake:make(chan struct{},1),account:account}
 	go func(){<-ctx.Done();m.Close()}()
 	return m
 }
@@ -67,7 +73,9 @@ func(m *Mux)markSeen(id uint32){m.seen[id/8]|=1<<(id%8)}
 func(m *Mux)newStream(id uint32)*Stream{
 	if len(m.streams)>=maxLiveStreams{return nil}
 	if m.server&&m.allow!=nil&&!m.allow(){return nil}
-	s:=&Stream{mux:m,id:id,changed:make(chan struct{}),tx:make([]byte,window),rx:make([]byte,window)}
+	ctx,cancel:=context.WithCancel(m.ctx)
+ s:=&Stream{mux:m,id:id,ctx:ctx,cancel:cancel,changed:make(chan struct{}),tx:make([]byte,window),rx:make([]byte,window)}
+ m.account.opened.Add(1)
 	m.streams[id]=s;m.order=append(m.order,id);m.markSeen(id)
 	return s
 }
@@ -85,6 +93,11 @@ func(m *Mux)Open()(*Stream,error){
 func(m *Mux)remove(s *Stream,graceful bool){
 	if m.streams[s.id]!=s{return}
 	delete(m.streams,s.id)
+ s.cancel()
+ m.account.retired.Add(1)
+ if !graceful{m.account.aborted.Add(1)}
+ m.account.retiredUnacked.Add(s.txEnd-s.txBase)
+ m.account.datagramRetired.Add(uint64(s.dgTxBytes))
 	for i,id:=range m.order{if id==s.id{m.order=append(m.order[:i],m.order[i+1:]...);break}}
 	m.terminal[s.id]=terminal{offset:s.rxFinal,graceful:graceful}
 	m.terminalOrder=append(m.terminalOrder,s.id)
@@ -180,7 +193,7 @@ func(m *Mux)Apply(payload []byte,now time.Time)(ApplyResult,error){
 			opened=append(opened,s)
 		}
 		if f.kind==resetFrame {
-			s.err=ErrReset;m.queue(frame{kind:resetAckFrame,id:f.id});m.remove(s,false);continue
+			s.err=ErrReset;m.account.remoteResets.Add(1);m.queue(frame{kind:resetAckFrame,id:f.id});m.remove(s,false);continue
 		}
 		if f.kind==resetAckFrame{
 			if s.err!=nil {m.remove(s,false)}
@@ -197,6 +210,8 @@ func(m *Mux)Apply(payload []byte,now time.Time)(ApplyResult,error){
 			if e:=s.acceptAck(f);e!=nil{return result,e}
 			result.Acked+=s.txBase-before
 			result.Consumed+=s.peerConsumed-consumed
+ m.account.accepted.Add(s.txBase-before)
+ m.account.consumed.Add(s.peerConsumed-consumed)
 		case finFrame:
 			if f.offset<s.rxContig||f.offset>s.rxConsumed+window||
 				(s.rxFin&&s.rxFinal!=f.offset)||
@@ -215,6 +230,8 @@ func(m *Mux)Apply(payload []byte,now time.Time)(ApplyResult,error){
 // receive credit. ACK means buffered acceptance, not destination write.
 type Stream struct {
 	mux *Mux
+ ctx context.Context
+ cancel context.CancelFunc
 	id uint32
 	changed chan struct{}
 	err error
@@ -240,10 +257,10 @@ type Stream struct {
 
 func(s *Stream)signal(){close(s.changed);s.changed=make(chan struct{});s.mux.notify()}
 func(s *Stream)ID()uint32{return s.id}
-func(s *Stream)Context()context.Context{return s.mux.ctx}
+func(s *Stream)Context()context.Context{return s.ctx}
 func(s *Stream)abortLocked(err error){
 	if s.retired||s.err!=nil{return}
-	s.err=err;s.resetAt=time.Now();s.resetDue=time.Time{};s.signal()
+	s.err=err;s.cancel();s.mux.account.localResets.Add(1);s.resetAt=time.Now();s.resetDue=time.Time{};s.signal()
 }
 func(s *Stream)Abort(){s.mux.mu.Lock();defer s.mux.mu.Unlock();s.abortLocked(net.ErrClosed)}
 func waitFor(ctx context.Context,wake <-chan struct{},deadline time.Time)error{
@@ -292,7 +309,7 @@ func(s *Stream)Write(p []byte)(int,error){
 		if free>0{
 			n:=min(free,len(p)-written)
 			if uint64(n)>maxOffset-s.txEnd{s.abortLocked(ErrProtocol);m.mu.Unlock();return written,ErrProtocol}
-			ringPut(s.tx,s.txEnd,p[written:written+n]);s.txEnd+=uint64(n);written+=n;s.signal();m.mu.Unlock();continue
+			ringPut(s.tx,s.txEnd,p[written:written+n]);s.txEnd+=uint64(n);m.account.submitted.Add(uint64(n));written+=n;s.signal();m.mu.Unlock();continue
 		}
 		ch,d:=s.changed,s.writeDeadline;m.mu.Unlock()
 		if e:=waitFor(m.ctx,ch,d);e!=nil{return written,e}
@@ -341,12 +358,16 @@ type QueueSnapshot struct {
  CreditBlockedStreams int `json:"credit_blocked_streams"`
  AwaitingAckStreams int `json:"awaiting_ack_streams"`
  ExpiredRanges int `json:"expired_ranges"`
+ AbortingStreams int `json:"aborting_streams"`
+ DatagramPendingBytes uint64 `json:"datagram_pending_bytes"`
 }
 func(m *Mux)QueueSnapshot(now time.Time)QueueSnapshot{
  m.mu.Lock();defer m.mu.Unlock()
  var q QueueSnapshot
  for _,s:=range m.streams{
-  if s.err!=nil||s.retired{continue}
+  if s.retired{continue}
+  if s.err!=nil{q.AbortingStreams++}
+  q.DatagramPendingBytes+=uint64(s.dgTxBytes)
   q.PendingBytes+=s.txEnd-s.txBase
   q.UnsentBytes+=s.txEnd-s.txNext
   q.ReadableBytes+=s.rxContig-s.rxConsumed

@@ -27,6 +27,7 @@ type path struct {
 	rate float64
 	flight int
 	next,cooldown,lastTune,lastSample,lastIssue time.Time
+ lastIssueKind string
 	minRTT,srtt,variation,lastRTT time.Duration
 	consecutive int
 	queries,replies,failures,lossCuts,delayCuts,recoveries,abandoned uint64
@@ -231,7 +232,7 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 		}
 		bad:=p.srtt-p.minRTT>target||o.RTT-p.minRTT>2*target
 		if bad{
-			p.lastIssue=now
+			p.lastIssue=now;p.lastIssueKind="delay"
 			if now.Sub(p.lastTune)>=100*time.Millisecond{
 				p.rate=max(1,p.rate*0.75);p.delayCuts++;p.lastTune=now
 				p.next=latest(p.next,now.Add(intervalFor(p.rate)))
@@ -240,7 +241,7 @@ func(c *Controller)Complete(id uint64,now time.Time,o Observation)error{
 			p.rate=min(float64(c.config.PathQPS),p.rate+max(1,p.rate*0.15));p.lastTune=now
 		}
 	}else{
-		p.consecutive++;p.lastIssue=now
+		p.consecutive++;p.lastIssue=now;p.lastIssueKind="loss"
 		if now.Sub(p.lastTune)>=100*time.Millisecond||p.consecutive==1{
 			p.rate=max(1,p.rate*0.65);p.lossCuts++;p.lastTune=now
 			p.next=latest(p.next,now.Add(intervalFor(p.rate)))
@@ -278,7 +279,7 @@ func(c *Controller)NetworkChanged(){
 	c.generation++;c.rate=startGlobal(c.config);c.lastTune=time.Time{}
 	for _,p:=range c.paths{
 		p.rate=startPath(c.config.PathQPS);p.minRTT=0;p.srtt=0;p.variation=0
-		p.lastSample=time.Time{};p.lastIssue=time.Time{};p.lastTune=time.Time{};p.lastRTT=0
+		p.lastSample=time.Time{};p.lastIssue=time.Time{};p.lastTune=time.Time{};p.lastRTT=0;p.lastIssueKind=""
 		p.cooldown=time.Time{};p.consecutive=0;p.network=p.config.Transport
 		if p.network==""{p.network="udp"}
 	}
@@ -292,7 +293,13 @@ func(c *Controller)Snapshot(now time.Time)ControllerSnapshot{
 		state,status:="yellow","Not sampled";reachable:=p.srtt>0&&p.consecutive<3
 		if p.lastSample.IsZero()&&p.flight>0{status="Probing"}else if !p.lastSample.IsZero()&&!reachable{status="No authenticated reply"}
 		if reachable{state,status="green","Ready"}
-		if p.consecutive>=3||now.Before(p.cooldown){state,status="red","Cooldown"}else if reachable&&now.Sub(p.lastSample)>3*time.Second&&p.flight==0{state,status="yellow","Sample stale"}else if reachable&&!p.lastIssue.IsZero()&&now.Sub(p.lastIssue)<time.Second{state,status="yellow","Recent congestion"}
+		if now.Before(p.cooldown){state,status="red","Cooldown"}else if p.consecutive>=3{
+   state,status="yellow","Awaiting sample"
+  }else if reachable&&now.Sub(p.lastSample)>3*time.Second&&p.flight==0{
+   state,status="neutral","Sample stale"
+  }else if reachable&&!p.lastIssue.IsZero()&&now.Sub(p.lastIssue)<time.Second{
+   state="yellow";status="Recent delay";if p.lastIssueKind=="loss"{status="Recent loss"}
+  }
 		if state=="green"&&p.flight>0{status="Active"}
 		age:=int64(-1);if !p.lastSample.IsZero(){age=max(0,now.Sub(p.lastSample).Milliseconds())}
 		out.Paths=append(out.Paths,PathSnapshot{Endpoint:p.config.Endpoint,Transport:p.network,Reachable:reachable,State:state,Status:status,
