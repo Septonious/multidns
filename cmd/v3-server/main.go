@@ -2,56 +2,88 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
+	"encoding/json"
+	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Septonious/multidns/transport/v3/direct"
 )
 
-func main() {
-	listen := flag.String("listen", "127.0.0.1:8443", "direct TLS listen address")
-	target := flag.String("service", "", "fixed loopback TCP application service")
-	cert := flag.String("cert", "", "server certificate PEM")
-	key := flag.String("key", "", "server private key PEM")
-	ca := flag.String("client-ca", "", "trusted client CA PEM")
-	limit := flag.Int("max-connections", 32, "concurrent connections, including handshakes")
-	idle := flag.Duration("idle-timeout", direct.DefaultIdleTimeout, "maximum time without successful writes in either direction")
-	flag.Parse()
-	if *idle <= 0 { log.Fatal("idle-timeout must be positive") }
-	host, _, err := net.SplitHostPort(*target)
-	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
-		log.Fatal("service must be a fixed literal loopback host:port")
+func loadUsers(path string) (map[direct.UserID]direct.Key, error) {
+	f, err := os.Open(path)
+	if err != nil { return nil, errors.New("cannot open private user credential file") }
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 4096 {
+		return nil, errors.New("credential file must be a private regular file (0600 or stricter), at most 4096 bytes")
 	}
-	identity, roots, err := direct.LoadCertificates(*cert, *key, *ca)
+	var entries map[string]string
+	d := json.NewDecoder(io.LimitReader(f, 4097))
+	if err := d.Decode(&entries); err != nil { return nil, errors.New("invalid user credential JSON") }
+	if err := d.Decode(new(any)); err != io.EOF { return nil, errors.New("unexpected trailing credential file content") }
+	users := make(map[direct.UserID]direct.Key, len(entries))
+	for id, value := range entries {
+		uid, err := direct.ParseUserID(id)
+		if err != nil { return nil, err }
+		key, err := direct.ParseKey(value)
+		if err != nil { return nil, err }
+		users[uid] = key
+	}
+	return users, nil
+}
+
+func main() {
+	listen := flag.String("listen", "127.0.0.1:8443", "UDP listen endpoint")
+	service := flag.String("service", "", "fixed literal loopback UDP service")
+	allow := flag.String("allow", "127.0.0.0/8,::1/128", "comma-separated permitted source CIDRs")
+	keys := flag.String("users", "", "private JSON file mapping user IDs to hex credentials")
+	limit := flag.Int("max-peers", 32, "maximum simultaneous associations")
+	payload := flag.Int("max-payload", direct.DefaultPayloadSize, "application datagram limit")
+	idle := flag.Duration("idle-timeout", direct.DefaultIdleTimeout, "association inactivity limit")
+	flag.Parse()
+	target, err := netip.ParseAddrPort(*service)
+	if err != nil { log.Fatal("invalid fixed service endpoint") }
+	var prefixes []netip.Prefix
+	for _, v := range strings.Split(*allow, ",") {
+		p, err := netip.ParsePrefix(strings.TrimSpace(v))
+		if err != nil { log.Fatal("invalid source CIDR") }
+		prefixes = append(prefixes, p.Masked())
+	}
+	users, err := loadUsers(*keys)
 	if err != nil { log.Fatal(err) }
-	var server *direct.Server
-	server, err = direct.NewServer(&tls.Config{
-		Certificates: []tls.Certificate{identity},
-		ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert,
-	}, *limit, func(ctx context.Context, conn *tls.Conn) error {
-		return server.BridgeFixedWithIdleTimeout(ctx, conn, *target, *idle)
-	})
+	s, err := direct.NewServer(direct.Config{Target:target, Allowed:prefixes, Users:users, MaxPeers:*limit, MaxPayload:*payload, IdleTimeout:*idle})
 	if err != nil { log.Fatal(err) }
-	l, err := net.Listen("tcp", *listen)
-	if err != nil { log.Fatal(err) }
+	addr, err := netip.ParseAddrPort(*listen)
+	if err != nil { log.Fatal("invalid listen endpoint") }
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	// A process restart discards replay history. Quarantine before accepting
+	// packets so previously accepted timestamps expire on synchronized clocks.
+	// This is not a substitute for persistent replay state if clocks roll back.
+	log.Print("UDP startup replay quarantine: 31 seconds")
+	timer := time.NewTimer(31*time.Second)
+	defer timer.Stop()
+	select { case <-ctx.Done(): return; case <-timer.C: }
+	conn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(addr))
+	if err != nil { log.Fatal(err) }
 	go func() {
-		ticker := time.NewTicker(30*time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done(): return
-			case <-ticker.C: log.Printf("direct health: %+v", server.Snapshot())
-			}
-		}
+		t := time.NewTicker(30*time.Second); defer t.Stop()
+		for { select {
+		case <-ctx.Done(): return
+		case <-t.C: b,_:=json.Marshal(s.Snapshot()); log.Print(string(b))
+		} }
 	}()
-	log.Printf("MultiDNS direct %s at %s", direct.Version, l.Addr())
-	if err := server.Serve(ctx, l); err != nil { log.Fatal(err) }
+	fmt.Printf("MultiDNS direct UDP %s ready\n", direct.Version)
+	if err := s.Serve(ctx, conn); err != nil { log.Fatal(err) }
+	b,_:=json.Marshal(s.Snapshot()); fmt.Println(string(b))
 }
