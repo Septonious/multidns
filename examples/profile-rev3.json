@@ -1,0 +1,13 @@
+{
+ "name":"Authorized Rev3 server",
+ "domain":"t.example.com",
+ "protocol_version":3,
+ "client_id":"12345678",
+ "key":"REPLACE_WITH_32_HEX_DIGITS",
+ "timeout_ms":2000,
+ "groups":[{"name":"Authorized resolvers","resolvers":["192.0.2.53"]}],
+ "default_action":"tunnel",
+ "app_mode":"all",
+ "apps":[],
+ "rules":[]
+}

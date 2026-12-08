@@ -20,7 +20,8 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion="2.0.0-rc9"
+const TransportVersion="3.0.0-rc1"
+const legacyTransportVersion="2.0.0-rc9"
 const maxPacketRetries=1
 
 type Protector interface{Protect(fd int)bool}
@@ -107,6 +108,7 @@ func NewClientContext(parent context.Context,p Profile,protector Protector)(*Cli
  ctx,cancel:=context.WithCancel(parent)
  c:=&Client{Profile:p,ctx:ctx,cancel:cancel,controller:controller,started:time.Now(),uploadSize:v2UploadCapacity(p.Domain),
   sockets:map[string]*dnsSocket{},names:map[string]nameEntry{},dialer:&net.Dialer{Timeout:10*time.Second}}
+ if p.ProtocolVersion==3{c.uploadSize=v3UploadCapacity(p.Domain)}
  c.dialer.Control = protectSocket(protector)
  c.diagnostics.Store(true)
  return c,nil
@@ -123,7 +125,8 @@ func(c *Client)Close(){
 func(c *Client)Stats()Stats{
  c.mu.Lock();s:=c.active;c.mu.Unlock()
  n:=0;var q session.QueueSnapshot;if s!=nil{n=s.mux.Streams();q=s.mux.QueueSnapshot(time.Now())}
- return Stats{TransportVersion:TransportVersion,SessionSeconds:time.Since(c.started).Seconds(),Queries:c.queries.Load(),Replies:c.replies.Load(),LogicalPackets:c.logicalSent.Load(),LogicalDelivered:c.logicalDelivered.Load(),DuplicateReplies:c.duplicates.Load(),PacketRetries:c.packetRetries.Load(),FailedPackets:c.failedPackets.Load(),NetworkChanges:c.networkChanges.Load(),Uploaded:c.uploaded.Load(),Downloaded:c.downloaded.Load(),Streams:n,UploadPayloadBytes:c.uploadSize,RaceWidth:c.raceWidth(),AckedBytes:c.acked.Load(),ConsumedBytes:c.consumed.Load(),AbandonedAttempts:c.abandoned.Load(),Queue:q,Accounting:c.account.Snapshot()}
+ version:=legacyTransportVersion;if c.Profile.ProtocolVersion==3{version=TransportVersion}
+ return Stats{TransportVersion:version,SessionSeconds:time.Since(c.started).Seconds(),Queries:c.queries.Load(),Replies:c.replies.Load(),LogicalPackets:c.logicalSent.Load(),LogicalDelivered:c.logicalDelivered.Load(),DuplicateReplies:c.duplicates.Load(),PacketRetries:c.packetRetries.Load(),FailedPackets:c.failedPackets.Load(),NetworkChanges:c.networkChanges.Load(),Uploaded:c.uploaded.Load(),Downloaded:c.downloaded.Load(),Streams:n,UploadPayloadBytes:c.uploadSize,RaceWidth:c.raceWidth(),AckedBytes:c.acked.Load(),ConsumedBytes:c.consumed.Load(),AbandonedAttempts:c.abandoned.Load(),Queue:q,Accounting:c.account.Snapshot()}
 }
 func(c *Client)StatsJSON()string{
  b,_:=json.Marshal(struct{Stats;scheduler.ControllerSnapshot;Groups []Group `json:"groups"`}{c.Stats(),c.controller.Snapshot(time.Now()),c.Profile.Groups})
@@ -183,17 +186,17 @@ func pairMTU(as []scheduler.Admission)int{
 // The first authenticated welcome wins; late physical attempts are drained
 // independently and never cause a second session or a logical retry.
 func(c *Client)handshake(ctx context.Context)(session.Keys,error){
- hello,e:=session.NewHello(c.Profile.Key,c.Profile.Domain,session.MaxReceive,time.Now());if e!=nil{return session.Keys{},e}
+ label,packet,accept,e:=clientHello(c.Profile,time.Now());if e!=nil{return session.Keys{},e}
  var failed [2]string
  for retry:=0;retry<=maxPacketRetries;retry++{
   as,e:=c.acquire(ctx,true,failed);if e!=nil{return session.Keys{},e}
-  q,e:=v2Query(v2HelloLabel,hello.Packet[:],c.Profile.Domain,pairMTU(as))
+  q,e:=v2Query(label,packet,c.Profile.Domain,pairMTU(as))
   if e!=nil{for _,a:=range as{_ = c.controller.Complete(a.ID,time.Now(),scheduler.Observation{})};return session.Keys{},e}
   w:=&packetWork{query:q};out:=make(chan attemptResult,len(as));c.launch(w,as,out)
   for i:=0;i<len(as);i++{
    select{
    case r:=<-out:
-    keys,err:=session.AcceptWelcome(c.Profile.Key,c.Profile.Domain,hello,r.packet)
+    keys,err:=accept(r.packet)
     ok:=r.err==nil&&err==nil
     c.finish(r,ok,false)
     if ok{
@@ -204,7 +207,7 @@ func(c *Client)handshake(ctx context.Context)(session.Keys,error){
     }
    case <-ctx.Done():
     remaining:=len(as)-i
-    go func(){for range remaining{late:=<-out;_,e:=session.AcceptWelcome(c.Profile.Key,c.Profile.Domain,hello,late.packet);c.finish(late,late.err==nil&&e==nil,false)}}()
+    go func(){for range remaining{late:=<-out;_,e:=accept(late.packet);c.finish(late,late.err==nil&&e==nil,false)}}()
     return session.Keys{},ctx.Err()
    case <-c.ctx.Done():
     remaining:=len(as)-i
@@ -215,7 +218,7 @@ func(c *Client)handshake(ctx context.Context)(session.Keys,error){
   failed=w.pair
   if failed[1]!=""{c.controller.PairFailed(time.Now(),failed[0],failed[1])}
  }
- return session.Keys{},fmt.Errorf("v2 authentication failed on all admitted paths")
+ return session.Keys{},fmt.Errorf("authentication failed on all admitted paths")
 }
 func(c *Client)getSession(ctx context.Context)(*clientSession,error){
  for{
@@ -267,7 +270,8 @@ func(c *Client)newWork(s *clientSession,as []scheduler.Admission,foreground,prob
  plaintext:=payload
  if txt<v2MaxTXT{plaintext=v2LimitPrefix(payload,base64.RawStdEncoding.DecodedLen(txt))}
  packet,e:=s.send.Seal(plaintext);if e!=nil{return nil,e}
- q,e:=v2Query(v2DataLabel,packet,c.Profile.Domain,mtu);if e!=nil{return nil,e}
+ label:=v2DataLabel;if c.Profile.ProtocolVersion==3{label=v3DataLabel}
+ q,e:=v2Query(label,packet,c.Profile.Domain,mtu);if e!=nil{return nil,e}
  return &packetWork{query:q,packet:packet,payload:payload,foreground:foreground||len(payload)>0,probe:probe,created:now,mtu:mtu,txtLimit:txt},nil
 }
 
@@ -299,7 +303,7 @@ func(c *Client)run(s *clientSession){
   }
   success,useful:=false,false
   if r.err==nil{
-   plain,e:=s.receive.OpenBound(r.packet,w.packet[2:6])
+   plain,e:=s.receive.OpenBound(r.packet,packetBinding(w.packet,c.Profile.ProtocolVersion==3))
    if e==nil{
     applied,e:=s.mux.Apply(plain,now)
     if e==nil{
@@ -469,9 +473,7 @@ func(c *Client)Diagnostic(ctx context.Context,ep string)ResolverHealth{
  settings:=c.Profile.ResolverSettings[ep]
  if settings.Transport=="tcp"{h.Transport="tcp"}
  mtu:=settings.MTU;if mtu==0{mtu=1232}
- request,e:=session.DiagnosticRequest(c.Profile.Key,c.Profile.Domain,time.Now())
- if e!=nil{h.Error=e.Error();return h}
- q,e:=v2Query(v2DiagnosticLabel,request.Packet[:],c.Profile.Domain,mtu)
+ q,verify,e:=diagnosticQuery(c.Profile,mtu,time.Now())
  if e!=nil{h.Error=e.Error();return h}
  ctx,cancel:=context.WithTimeout(ctx,time.Duration(c.Profile.TimeoutMS)*time.Millisecond)
  defer cancel()
@@ -480,7 +482,7 @@ func(c *Client)Diagnostic(ctx context.Context,ep string)ResolverHealth{
  if e==nil{
   var reply []byte
   reply,e=v2ParseReply(q,r)
-  if e==nil&&!session.VerifyDiagnostic(c.Profile.Key,c.Profile.Domain,request,reply){e=session.ErrHandshake}
+  if e==nil&&!verify(reply){e=session.ErrHandshake}
  }
  if e!=nil{h.Error=e.Error();return h}
  h.Healthy=true;h.RTTMS=float64(time.Since(start))/float64(time.Millisecond)

@@ -182,7 +182,7 @@ func prepareScanTargets(ctx context.Context, o *ScanOptions, input io.Reader) ([
 		return nil, err
 	}
 	o.Profile = Profile{
-		Domain: o.Profile.Domain, Key: o.Profile.Key,
+		Domain: o.Profile.Domain, Key: o.Profile.Key, ClientID:o.Profile.ClientID, ProtocolVersion:o.Profile.ProtocolVersion,
 		Groups: []Group{{Resolvers: []string{"127.0.0.1"}}},
 	}
 	if err := o.Profile.Validate(); err != nil {

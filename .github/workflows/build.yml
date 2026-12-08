@@ -1,7 +1,7 @@
 name: Prototype builds
 on:
  push:
-  branches: [main, transport-v2, transport-v2-integration]
+  branches: [main, transport-v2, transport-v2-integration, transport-v3-dns]
  workflow_dispatch:
 concurrency:
  group: prototype-${{ github.ref }}

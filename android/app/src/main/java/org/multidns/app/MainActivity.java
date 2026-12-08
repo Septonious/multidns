@@ -712,7 +712,7 @@ public final class MainActivity extends Activity {
     try {
       return new JSONObject(
           "{\"name\":\"My"
-              + " server\",\"domain\":\"\",\"client_id\":\"phone\",\"key\":\"\",\"groups\":[],\"rules\":[],\"default_action\":\"tunnel\",\"app_mode\":\"all\",\"apps\":[],\"timeout_ms\":2000}");
+              + " server\",\"domain\":\"\",\"client_id\":\"\",\"protocol_version\":3,\"key\":\"\",\"groups\":[],\"rules\":[],\"default_action\":\"tunnel\",\"app_mode\":\"all\",\"apps\":[],\"timeout_ms\":2000}");
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
@@ -731,9 +731,14 @@ public final class MainActivity extends Activity {
     JSONObject original = index >= 0 ? profiles.optJSONObject(index) : empty();
     EditText name = field(identity, "Server name", original.optString("name"), false),
         domain = field(identity, "Delegated tunnel domain", original.optString("domain"), false),
-        client = field(identity, "Client ID", original.optString("client_id", "phone"), false),
+        client = field(identity, "User / client ID", original.optString("client_id", ""), false),
         key = field(identity, "Server authentication key", original.optString("key"), false);
     key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+    CheckBox rev3 = new CheckBox(this);
+    rev3.setText("Rev3 identity (8-digit user ID, 32 hex credential)");
+    rev3.setChecked(original.optInt("protocol_version", 2) == 3);
+    Ui.styleCheck(rev3);
+    identity.addView(rev3);
     LinearLayout paths =
         section(page, "Resolver groups", "All configured resolvers share one adaptive scheduler.");
     text(paths, "One group per line; separate members with commas.").setTextColor(Ui.MUTED);
@@ -832,6 +837,7 @@ public final class MainActivity extends Activity {
             p.put("name", name.getText().toString().trim());
             p.put("domain", domain.getText().toString().trim());
             p.put("client_id", client.getText().toString().trim());
+            p.put("protocol_version", rev3.isChecked() ? 3 : 2);
             p.put("key", key.getText().toString());
             for (String obsolete : new String[] {"mode", "window", "adaptive", "obfuscation", "loaded_rtt_limit_ms", "automatic_groups", "group_size", "group_count"}) p.remove(obsolete);
             p.put("latency_target_ms", Integer.parseInt(latencyBudget.getText().toString()));
@@ -1507,7 +1513,9 @@ public final class MainActivity extends Activity {
       JSONObject server = profile();
       JSONObject identity = new JSONObject()
           .put("domain", server.getString("domain"))
-          .put("key", server.getString("key"));
+          .put("key", server.getString("key"))
+          .put("client_id", server.optString("client_id", ""))
+          .put("protocol_version", server.optInt("protocol_version", 2));
       JSONObject options = new JSONObject()
           .put("workers", Integer.parseInt(workers.getText().toString().trim()))
           .put("timeout_ms", Integer.parseInt(timeout.getText().toString().trim()))

@@ -37,7 +37,42 @@ jobs:
           MULTIDNS_REV3_BASELINE: ${{ matrix.version }}
         run: |
           set -o pipefail
-          go test -race -v -count=2 -timeout=300s -run '^TestRev3DNSForwarderQualification$' ./core | tee evidence/comparison.log
+          if [ "${{ matrix.version }}" = rev1 ]; then
+            pattern='^TestRev3DNSForwarderQualification
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rev3-dns-${{ matrix.version }}-${{ github.sha }}
+          path: evidence/
+  safety:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - run: go test -race -count=1 -timeout=180s ./...
+      - run: go vet ./...
+
+          else
+            pattern='^TestRev3(DNSForwarderQualification|DNSRuntimeQualification)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rev3-dns-${{ matrix.version }}-${{ github.sha }}
+          path: evidence/
+  safety:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - run: go test -race -count=1 -timeout=180s ./...
+      - run: go vet ./...
+
+          fi
+          go test -race -v -count=2 -timeout=300s -run "$pattern" ./core | tee evidence/comparison.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

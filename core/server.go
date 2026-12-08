@@ -7,7 +7,7 @@ import (
  "github.com/miekg/dns"
 )
 
-// Server accepts only protocol v2. The former wire format is not negotiated.
+// A server instance accepts exactly one configured protocol. No downgrade.
 type Server struct {
  Domain,Key string
  v2 *v2Server
@@ -20,7 +20,10 @@ func NewServer(domain,key string)(*Server,error){
 }
 
 func(s *Server)ServeDNS(w dns.ResponseWriter,m *dns.Msg){
- if kind:=v2Kind(m);kind!=""{s.v2.serve(w,m,kind);return}
+ if kind:=v2Kind(m);kind!=""{
+  rev3:=kind==v3DataLabel||kind==v3HelloLabel||kind==v3DiagnosticLabel
+  if rev3==(s.v2.users!=nil){s.v2.serve(w,m,kind);return}
+ }
  r:=new(dns.Msg);r.SetRcode(m,dns.RcodeRefused);_ = w.WriteMsg(r)
 }
 

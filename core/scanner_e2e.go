@@ -67,11 +67,7 @@ func scanE2E(ctx context.Context, o ScanOptions, endpoint string, protector Prot
 }
 
 func probeScanEndpoint(ctx context.Context, p Profile, dialer *net.Dialer, timeout time.Duration, network, endpoint string) (time.Duration, bool, error) {
-	request, err := session.DiagnosticRequest(p.Key, p.Domain, time.Now())
-	if err != nil {
-		return 0, false, err
-	}
-	q, err := v2Query(v2DiagnosticLabel, request.Packet[:], p.Domain, 1232)
+	q, verify, err := diagnosticQuery(p,1232,time.Now())
 	if err != nil {
 		return 0, false, err
 	}
@@ -80,7 +76,7 @@ func probeScanEndpoint(ctx context.Context, p Profile, dialer *net.Dialer, timeo
 		return 0, false, err
 	}
 	payload, err := v2ParseReply(q, reply)
-	if err == nil && !session.VerifyDiagnostic(p.Key, p.Domain, request, payload) {
+	if err == nil && !verify(payload) {
 		err = session.ErrHandshake
 	}
 	return rtt, true, err

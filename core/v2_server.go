@@ -17,6 +17,7 @@ import (
 
 	"github.com/Septonious/multidns/transport/v2/session"
 	"github.com/Septonious/multidns/transport/v2/wire"
+	"github.com/Septonious/multidns/transport/v3/identity"
 	"github.com/miekg/dns"
 )
 
@@ -49,6 +50,7 @@ type v2ServerSession struct {
 	receive *wire.Receiver
 	receiveLimit int
  helloNonce [16]byte
+ identity identity.Header
 	created time.Time
 	last atomic.Int64
 	closed atomic.Bool
@@ -59,6 +61,7 @@ func(s *v2ServerSession)close(){
 }
 type v2Server struct {
 	domain,key string
+ users map[identity.UserID]identity.Credential
 	ctx context.Context
 	cancel context.CancelFunc
 	mu sync.Mutex
@@ -113,14 +116,18 @@ func(s *v2Server)cleanup(ctx context.Context){
 func(s *v2Server)hello(packet []byte,now time.Time)([]byte,error){
 	h,e:=session.ParseHello(s.key,s.domain,packet,now)
 	if e!=nil{return nil,e}
-	digest:=sha256.Sum256(packet)
+	return s.acceptHello(packet,now,h.Nonce,identity.Header{},h.Receive,func(slot uint16)([]byte,session.Keys,error){return session.NewWelcome(s.key,s.domain,h,slot)})
+}
+func(s *v2Server)acceptHello(packet []byte,now time.Time,nonce [16]byte,id identity.Header,receive uint16,welcome func(uint16)([]byte,session.Keys,error))([]byte,error){
+ digest:=sha256.Sum256(packet)
 	s.mu.Lock();defer s.mu.Unlock()
 	if s.ctx.Err()!=nil{return nil,net.ErrClosed}
 	s.prune(now)
-	if r,ok:=s.hellos[h.Nonce];ok{
-		if r.request!=digest||s.sessions[r.slot]==nil||s.sessions[r.slot].closed.Load()||s.sessions[r.slot].helloNonce!=h.Nonce{return nil,session.ErrHandshake}
+	if r,ok:=s.hellos[nonce];ok{
+		if r.request!=digest||s.sessions[r.slot]==nil||s.sessions[r.slot].closed.Load()||s.sessions[r.slot].helloNonce!=nonce||s.sessions[r.slot].identity!=id{return nil,session.ErrHandshake}
 		return r.welcome,nil
 	}
+	if id.Valid(){for _,v:=range s.sessions{if v.identity==id{return nil,session.ErrHandshake}}}
 	if len(s.sessions)>=v2MaxSessions||len(s.hellos)>=2048{
  if now.Sub(s.lastAdmissionLog)>=10*time.Second{
   log.Printf("multidns session admission refused: sessions=%d/%d handshakes=%d streams=%d",len(s.sessions),v2MaxSessions,len(s.hellos),len(s.streamSlots));s.lastAdmissionLog=now
@@ -133,22 +140,28 @@ func(s *v2Server)hello(packet []byte,now time.Time)([]byte,error){
 		if s.sessions[s.nextSlot]==nil{slot=s.nextSlot;break}
 	}
 	if slot==0{return nil,session.ErrStreamLimit}
-	w,keys,e:=session.NewWelcome(s.key,s.domain,h,slot);if e!=nil{return nil,e}
+	w,keys,e:=welcome(slot);if e!=nil{return nil,e}
 	sender,e:=wire.NewSender(keys.Send);if e!=nil{return nil,e}
 	receiver,e:=wire.NewReceiver(keys.Receive);if e!=nil{return nil,e}
 	m:=session.NewMuxWithAccounting(s.ctx,true,func()bool{
 		select{case s.streamSlots<-struct{}{}:return true;default:return false}
 	},func(){<-s.streamSlots},s.openStream,&s.account)
 	v:=&v2ServerSession{slots:make(chan struct{},16),mux:m,send:sender,receive:receiver,
-		receiveLimit:int(h.Receive),helloNonce:h.Nonce,created:now}
+		receiveLimit:int(receive),helloNonce:nonce,identity:id,created:now}
 	v.last.Store(now.UnixNano());s.sessions[slot]=v
-	s.hellos[h.Nonce]=v2HelloRecord{slot:slot,request:digest,welcome:w,expires:now.Add(181*time.Second)}
+	s.hellos[nonce]=v2HelloRecord{slot:slot,request:digest,welcome:w,expires:now.Add(181*time.Second)}
 	return w,nil
 }
 func(s *v2Server)exchange(req *dns.Msg,packet []byte,now time.Time)([]byte,error){
-	if len(packet)<wire.Overhead{return nil,errV2DNS}
-	slot:=binary.BigEndian.Uint16(packet[:2]);seq:=binary.BigEndian.Uint32(packet[2:6])
-	s.mu.Lock();v:=s.sessions[slot];s.mu.Unlock()
+	rev3:=s.users!=nil
+ overhead:=wire.Overhead;if rev3{overhead=wire.V3Overhead}
+ if len(packet)<overhead{return nil,errV2DNS}
+ seq:=binary.BigEndian.Uint32(packetBinding(packet,rev3))
+ var v *v2ServerSession
+ if rev3{
+  id,e:=identity.ParseHeader(packet[:identity.HeaderSize]);if e!=nil{return nil,errV2DNS}
+  s.mu.Lock();for _,candidate:=range s.sessions{if candidate.identity==id{v=candidate;break}};s.mu.Unlock()
+ }else{slot:=binary.BigEndian.Uint16(packet[:2]);s.mu.Lock();v=s.sessions[slot];s.mu.Unlock()}
 	if v==nil||v.closed.Load(){return nil,errV2DNS}
 	select{case v.slots<-struct{}{}:defer func(){<-v.slots}();default:return nil,errV2DNS}
 	v.mu.Lock();defer v.mu.Unlock()
@@ -163,12 +176,12 @@ func(s *v2Server)exchange(req *dns.Msg,packet []byte,now time.Time)([]byte,error
 	plain,e:=v.receive.Open(packet);if e!=nil{return nil,e}
 	frames,limit,e:=v2SplitLimit(plain);if e!=nil{return nil,e}
 	room:=v2ReplyCapacity(req,v2DNSLimit(req),v2MaxTXT,min(limit,v.receiveLimit))
-	if room<wire.Overhead{return nil,errV2DNS}
+	if room<overhead{return nil,errV2DNS}
 	if _,e=v.mux.Apply(frames,now);e!=nil{v.close();return nil,e}
 	// The server cannot measure recursive path RTT directly. A conservative
 	// retransmission floor avoids replacing real ACK feedback with guesses.
-	payload:=v.mux.Build(room-wire.Overhead,now,500*time.Millisecond,true)
-	reply,e:=v.send.SealBound(payload,packet[2:6]);if e!=nil{v.close();return nil,e}
+	payload:=v.mux.Build(room-overhead,now,500*time.Millisecond,true)
+	reply,e:=v.send.SealBound(payload,packetBinding(packet,rev3));if e!=nil{v.close();return nil,e}
 	*cached=v2CachedReply{valid:true,seq:seq,request:digest,packet:reply}
 	v.last.Store(now.UnixNano())
 	return reply,nil
@@ -182,6 +195,8 @@ func(s *v2Server)serve(w dns.ResponseWriter,m *dns.Msg,kind string){
 	switch kind{
  case v2DiagnosticLabel:reply,e=session.DiagnosticReply(s.key,s.domain,packet,time.Now())
  case v2HelloLabel:reply,e=s.hello(packet,time.Now())
+ case v3HelloLabel:reply,e=s.helloV3(packet,time.Now())
+ case v3DiagnosticLabel:reply,e=s.diagnosticV3(packet,time.Now())
  default:reply,e=s.exchange(m,packet,time.Now())
  }
 	if e!=nil{refuse();return}

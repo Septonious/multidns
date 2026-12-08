@@ -15,6 +15,9 @@ const (
 	v2DataLabel = "v2"
 	v2HelloLabel = "v2h"
 	v2DiagnosticLabel = "v2p"
+	v3DataLabel = "v3"
+	v3HelloLabel = "v3h"
+	v3DiagnosticLabel = "v3p"
 	v2MaxTXT = 1024
 	v2ResolverHeadroom = 20
 	// Optional authenticated receive-size constraint. It is not a mandatory
@@ -26,7 +29,7 @@ var encoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPaddin
 var errV2DNS=errors.New("invalid v2 DNS exchange")
 
 func v2Query(label string,packet []byte,domain string,mtu int)(*dns.Msg,error){
-	if label!=v2DataLabel&&label!=v2HelloLabel&&label!=v2DiagnosticLabel||len(packet)==0{return nil,errV2DNS}
+	if !validDNSLabel(label)||len(packet)==0{return nil,errV2DNS}
 	text:=encoding.EncodeToString(packet)
 	var name strings.Builder
 	name.WriteString(label);name.WriteByte('.')
@@ -39,18 +42,23 @@ func v2Query(label string,packet []byte,domain string,mtu int)(*dns.Msg,error){
 	m.SetEdns0(uint16(max(512,min(1232,mtu))),false)
 	return m,nil
 }
-func v2UploadCapacity(domain string)int{
+func validDNSLabel(label string) bool {
+ switch label { case v2DataLabel,v2HelloLabel,v2DiagnosticLabel,v3DataLabel,v3HelloLabel,v3DiagnosticLabel:return true };return false
+}
+func v2UploadCapacity(domain string)int{return dnsUploadCapacity(domain,v2DataLabel,wire.Overhead)}
+func v3UploadCapacity(domain string)int{return dnsUploadCapacity(domain,v3DataLabel,wire.V3Overhead)}
+func dnsUploadCapacity(domain,label string,overhead int)int{
 	lo,hi:=0,160
 	for lo<hi{
 		mid:=(lo+hi+1)/2
-		if _,e:=v2Query(v2DataLabel,make([]byte,wire.Overhead+mid),domain,1232);e==nil{lo=mid}else{hi=mid-1}
+		if _,e:=v2Query(label,make([]byte,overhead+mid),domain,1232);e==nil{lo=mid}else{hi=mid-1}
 	}
 	return lo
 }
 func v2Kind(m *dns.Msg)string{
 	if len(m.Question)!=1{return ""}
 	first,_,ok:=strings.Cut(strings.ToLower(m.Question[0].Name),".")
-	if ok&&(first==v2DataLabel||first==v2HelloLabel||first==v2DiagnosticLabel){return first}
+	if ok&&validDNSLabel(first){return first}
 	return ""
 }
 func v2Extract(m *dns.Msg,domain,label string)([]byte,error){

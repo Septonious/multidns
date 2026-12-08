@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+
+	"github.com/Septonious/multidns/transport/v3/identity"
 )
 
 type Group struct {
@@ -33,6 +35,7 @@ type Profile struct {
  Name string `json:"name"`
  Domain string `json:"domain"`
  ClientID string `json:"client_id,omitempty"`
+ ProtocolVersion int `json:"protocol_version,omitempty"`
  Key string `json:"key"`
  Groups []Group `json:"groups"`
  Pool []string `json:"resolver_pool,omitempty"`
@@ -74,7 +77,11 @@ func (p *Profile) Validate() error {
 			}
 		}
 	}
- if len(p.Key)<16{return fmt.Errorf("authentication key must contain at least 16 characters")}
+ if p.ProtocolVersion!=0&&p.ProtocolVersion!=2&&p.ProtocolVersion!=3{return fmt.Errorf("unsupported protocol version")}
+ if p.ProtocolVersion==3{
+  if _,e:=identity.ParseUserID(p.ClientID);e!=nil{return fmt.Errorf("Rev3 requires an eight-digit user ID")}
+  if _,e:=identity.ParseCredential(p.Key);e!=nil{return fmt.Errorf("Rev3 requires a nonzero 128-bit hexadecimal credential")}
+ }else if len(p.Key)<16{return fmt.Errorf("authentication key must contain at least 16 characters")}
  if p.LatencyTargetMS==0{p.LatencyTargetMS=30}
  if p.LatencyTargetMS<5||p.LatencyTargetMS>500{return fmt.Errorf("latency target must be 5..500 ms")}
  if p.MaxQPS==0{p.MaxQPS=500}
@@ -84,7 +91,10 @@ func (p *Profile) Validate() error {
  if p.DownWireBPS==0{p.DownWireBPS=800000}
  if p.MaxQPS<1||p.MaxQPS>10000||p.PathQPS<1||p.PathQPS>1000||p.MaxFlight<1||p.MaxFlight>512||
  p.UpWireBPS<1024||p.DownWireBPS<1024{return fmt.Errorf("invalid physical transaction or wire byte limits")}
- if _,e:=v2Query(v2HelloLabel,make([]byte,59),p.Domain,1232);e!=nil{return fmt.Errorf("domain does not leave enough space for v2 handshake")}
+ helloLabel,helloSize:=v2HelloLabel,59
+ if p.ProtocolVersion==3{helloLabel,helloSize=v3HelloLabel,71}
+ if _,e:=v2Query(helloLabel,make([]byte,helloSize),p.Domain,1232);e!=nil{return fmt.Errorf("domain does not leave enough space for handshake")}
+ if p.ProtocolVersion==3&&v3UploadCapacity(p.Domain)<32{return fmt.Errorf("domain does not leave enough Rev3 payload space")}
  normalized:=map[string]ResolverSettings{}
  for addr,s:=range p.ResolverSettings{
   ep,e:=Endpoint(addr);if e!=nil{return e}
