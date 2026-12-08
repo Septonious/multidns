@@ -1,0 +1,48 @@
+name: RC7 receiver-verified multi-stream upload qualification
+on:
+  push:
+    branches: [transport-v3-rc7-qualification]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [rc6, rc7]
+        network: [stable, variable]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Record exact runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/test-source
+          cp core/rev3_rc7_progress_qualification_test.go "$RUNNER_TEMP/fixture.go"
+          if [ "${{ matrix.version }}" = rc6 ]; then
+            git fetch --depth=1 origin 85507330e5e665e5b9842835042e9bdfe6a467ae
+          else
+            git fetch --depth=1 origin cf737b06ab5711f353c23ceba1863ffbe1b631cb
+          fi
+          git checkout --detach FETCH_HEAD
+          cp "$RUNNER_TEMP/fixture.go" core/rev3_rc7_progress_qualification_test.go
+          git rev-parse HEAD > evidence/runtime-source
+      - name: Repeated four-stream upload and interactive continuity
+        shell: bash
+        env:
+          MULTIDNS_RC7_PROGRESS: '1'
+          MULTIDNS_RC7_NETWORK: ${{ matrix.network }}
+        run: |
+          set -o pipefail
+          go test -race -v -count=2 -timeout=250s -run '^TestRC7MultiStreamUploadProgress$' ./core | tee evidence/results.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc7-progress-${{ matrix.version }}-${{ matrix.network }}
+          path: evidence/
