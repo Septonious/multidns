@@ -165,13 +165,12 @@ func scanSelected(ctx context.Context,o ScanOptions,endpoint string,protector Pr
 	}
 	if selected["E2E"] && wait()==nil {
 		start:=time.Now();probeCtx,cancel:=context.WithTimeout(ctx,max(time.Second,time.Duration(3*o.TimeoutMS)*time.Millisecond))
-		e:=c.Probe(probeCtx);cancel()
-		result.Tunnel=e==nil;result.Responding=result.Responding||result.Tunnel
+		h:=c.Diagnostic(probeCtx,endpoint);cancel()
+		result.Tunnel=h.Healthy;result.Responding=result.Responding||result.Tunnel
 		ms:=max(1,time.Since(start).Milliseconds())
-		d:="authenticated echo"
-		if e!=nil {d=e.Error()}else{
-			for _,h:=range c.healthSnapshot(){if h.Endpoint==endpoint&&h.RTTMS>0{ms=max(1,int64(h.RTTMS))}}
-			result.RTTMS=ms
+		d:="authenticated stateless server response (not a stream transfer)"
+		if !h.Healthy {d=h.Error}else{
+			ms=max(1,int64(h.RTTMS));result.RTTMS=ms
 		}
 		mark("E2E",result.Tunnel,d,ms,0)
 	}

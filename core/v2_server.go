@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strconv"
 	"sync"
@@ -22,6 +23,7 @@ const (
 	v2MaxSessions = 64
 	v2MaxServerStreams = 512
 	v2SessionIdle = 5*time.Minute
+	v2EmptySessionIdle = 60*time.Second
 	v2SessionLifetime = 24*time.Hour
 	v2ReplayCache = 1024
 )
@@ -72,7 +74,7 @@ func newV2Server(domain,key string)*v2Server{
 func(s *v2Server)prune(now time.Time){
 	var expired []*v2ServerSession
 	for slot,v:=range s.sessions{
-		if v.closed.Load()||now.Sub(time.Unix(0,v.last.Load()))>v2SessionIdle||now.Sub(v.created)>v2SessionLifetime{
+		if v.closed.Load()||now.Sub(time.Unix(0,v.last.Load()))>v2SessionIdle||now.Sub(v.created)>v2SessionLifetime||(now.Sub(time.Unix(0,v.last.Load()))>v2EmptySessionIdle&&!v.mux.Pending()){
 			delete(s.sessions,slot);expired=append(expired,v)
 		}
 	}
@@ -103,7 +105,10 @@ func(s *v2Server)hello(packet []byte,now time.Time)([]byte,error){
 		if r.request!=digest||s.sessions[r.slot]==nil||s.sessions[r.slot].closed.Load(){return nil,session.ErrHandshake}
 		return r.welcome,nil
 	}
-	if len(s.sessions)>=v2MaxSessions||len(s.hellos)>=2048{return nil,session.ErrStreamLimit}
+	if len(s.sessions)>=v2MaxSessions||len(s.hellos)>=2048{
+ log.Printf("multidns session admission refused: sessions=%d/%d handshakes=%d streams=%d",len(s.sessions),v2MaxSessions,len(s.hellos),len(s.streamSlots))
+ return nil,session.ErrStreamLimit
+ }
 	var slot uint16
 	for range 65535 {
 		s.nextSlot++;if s.nextSlot==0{s.nextSlot++}
@@ -156,7 +161,11 @@ func(s *v2Server)serve(w dns.ResponseWriter,m *dns.Msg,kind string){
 	packet,e:=v2Extract(m,s.domain,kind)
 	if e!=nil{refuse();return}
 	var reply []byte
-	if kind==v2HelloLabel{reply,e=s.hello(packet,time.Now())}else{reply,e=s.exchange(m,packet,time.Now())}
+	switch kind{
+ case v2DiagnosticLabel:reply,e=session.DiagnosticReply(s.key,s.domain,packet,time.Now())
+ case v2HelloLabel:reply,e=s.hello(packet,time.Now())
+ default:reply,e=s.exchange(m,packet,time.Now())
+ }
 	if e!=nil{refuse();return}
 	r:=v2Reply(m,reply)
 	if _,udp:=w.RemoteAddr().(*net.UDPAddr);udp{r.Truncate(v2DNSLimit(m))}

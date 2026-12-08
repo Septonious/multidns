@@ -40,6 +40,7 @@ type Profile struct {
  DefaultAction string `json:"default_action"`
  TimeoutMS int `json:"timeout_ms"`
  LatencyTargetMS int `json:"latency_target_ms,omitempty"`
+ RaceResolvers bool `json:"race_resolvers,omitempty"`
  MaxQPS int `json:"max_qps,omitempty"`
  PathQPS int `json:"path_qps,omitempty"`
  MaxFlight int `json:"max_flight,omitempty"`

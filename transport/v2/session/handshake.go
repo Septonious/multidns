@@ -96,3 +96,17 @@ func AcceptWelcome(key,domain string,h Hello,b []byte)(Keys,error){
 		!hmac.Equal(b[19:],mac([]byte(key),"welcome",domain,h.Packet[:],b[:19])){return Keys{},ErrHandshake}
 	return derive(key,domain,h,b,false),nil
 }
+
+// DiagnosticRequest uses a separate authentication domain from session
+// negotiation. A valid diagnostic never authorizes or allocates a session.
+func DiagnosticRequest(key,domain string,now time.Time)(Hello,error){
+ return NewHello(key,"diagnostic/"+domain,MinReceive,now)
+}
+func DiagnosticReply(key,domain string,packet []byte,now time.Time)([]byte,error){
+ h,e:=ParseHello(key,"diagnostic/"+domain,packet,now)
+ if e!=nil{return nil,e}
+ return mac([]byte(key),"diagnostic-reply",domain,h.Packet[:]),nil
+}
+func VerifyDiagnostic(key,domain string,h Hello,reply []byte)bool{
+ return hmac.Equal(reply,mac([]byte(key),"diagnostic-reply",domain,h.Packet[:]))
+}

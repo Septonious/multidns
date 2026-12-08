@@ -21,7 +21,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion="2.0.0-rc1"
+const TransportVersion="2.0.0-rc2"
 const maxPacketRetries=1
 
 type Protector interface{Protect(fd int)bool}
@@ -124,7 +124,7 @@ func(c *Client)Close(){
 func(c *Client)Stats()Stats{
  c.mu.Lock();s:=c.active;c.mu.Unlock()
  n:=0;if s!=nil{n=s.mux.Streams()}
- return Stats{TransportVersion:TransportVersion,SessionSeconds:time.Since(c.started).Seconds(),Queries:c.queries.Load(),Replies:c.replies.Load(),LogicalPackets:c.logicalSent.Load(),LogicalDelivered:c.logicalDelivered.Load(),DuplicateReplies:c.duplicates.Load(),PacketRetries:c.packetRetries.Load(),FailedPackets:c.failedPackets.Load(),NetworkChanges:c.networkChanges.Load(),Uploaded:c.uploaded.Load(),Downloaded:c.downloaded.Load(),Streams:n,UploadPayloadBytes:c.uploadSize,RaceWidth:2}
+ return Stats{TransportVersion:TransportVersion,SessionSeconds:time.Since(c.started).Seconds(),Queries:c.queries.Load(),Replies:c.replies.Load(),LogicalPackets:c.logicalSent.Load(),LogicalDelivered:c.logicalDelivered.Load(),DuplicateReplies:c.duplicates.Load(),PacketRetries:c.packetRetries.Load(),FailedPackets:c.failedPackets.Load(),NetworkChanges:c.networkChanges.Load(),Uploaded:c.uploaded.Load(),Downloaded:c.downloaded.Load(),Streams:n,UploadPayloadBytes:c.uploadSize,RaceWidth:c.raceWidth()}
 }
 func(c *Client)StatsJSON()string{
  b,_:=json.Marshal(struct{Stats;scheduler.ControllerSnapshot;Groups []Group `json:"groups"`}{c.Stats(),c.controller.Snapshot(time.Now()),c.Profile.Groups})
@@ -168,7 +168,7 @@ func(c *Client)acquire(ctx context.Context,foreground bool,exclude [2]string)([]
  for{
   if e:=ctx.Err();e!=nil{return nil,e}
   if e:=c.ctx.Err();e!=nil{return nil,e}
-  a,next,e:=c.controller.TryRace(time.Now(),foreground,exclude)
+  a,next,e:=c.tryAdmission(time.Now(),foreground,exclude)
   if e==nil{return a,nil}
   if !errors.Is(e,scheduler.ErrBusy){return nil,e}
   d:=10*time.Millisecond
@@ -343,7 +343,7 @@ func(c *Client)run(s *clientSession){
    var w *packetWork
    var excluded [2]string
    if len(retry)>0{w=retry[0];excluded=w.pair;foreground=true}
-   as,when,e:=c.controller.TryRace(now,foreground,excluded)
+   as,when,e:=c.tryAdmission(now,foreground,excluded)
    next=when
    if e==nil{
     if w!=nil{
@@ -426,19 +426,67 @@ func(c *Client)healthSnapshot()[]ResolverHealth{
  for _,r:=range rows{out=append(out,ResolverHealth{Endpoint:r.Endpoint,Transport:r.Transport,RTTMS:r.RTTMS,Healthy:r.Reachable})}
  return out
 }
+// TestLatency makes one authenticated, read-only exchange per explicit
+// endpoint. At most four diagnostic operations can be in flight, and the
+// existing profile ceilings bound their issue rate. No transport session
+// or destination stream is created.
 func(c *Client)TestLatency(ctx context.Context,emit func(ResolverHealth)){
- for _,ep:=range c.Profile.ResolverPool(){
-  if ctx.Err()!=nil{return}
-  p:=c.Profile;p.Groups=[]Group{{Resolvers:[]string{ep}}};p.Pool=nil
-  row:=ResolverHealth{Endpoint:ep}
-  probe,e:=NewClientContext(ctx,p,nil)
-  if e==nil{
-   probeCtx,cancel:=context.WithTimeout(ctx,time.Duration(3*p.TimeoutMS)*time.Millisecond)
-   e=probe.Probe(probeCtx);cancel()
-   for _,h:=range probe.healthSnapshot(){if h.Endpoint==ep{row=h}}
-   probe.Close()
-  }
-  if e!=nil{row.Healthy=false;row.Error=e.Error()}
-  if emit!=nil&&ctx.Err()==nil{emit(row)}
+ endpoints:=c.Profile.ResolverPool()
+ jobs:=make(chan string)
+ results:=make(chan ResolverHealth,min(4,len(endpoints)))
+ workers:=min(4,len(endpoints),c.Profile.MaxFlight)
+ var wg sync.WaitGroup
+ for range workers{
+  wg.Add(1)
+  go func(){
+   defer wg.Done()
+   for ep:=range jobs{
+    h:=c.Diagnostic(ctx,ep)
+    select{case results<-h:case <-ctx.Done():return}
+   }
+  }()
  }
+ go func(){
+  defer close(jobs)
+  interval:=time.Second/time.Duration(max(1,min(c.Profile.MaxQPS,c.Profile.PathQPS,4)))
+  timer:=time.NewTicker(interval);defer timer.Stop()
+  for i,ep:=range endpoints{
+   if i>0{select{case <-timer.C:case <-ctx.Done():return}}
+   select{case jobs<-ep:case <-ctx.Done():return}
+  }
+ }()
+ go func(){wg.Wait();close(results)}()
+ for h:=range results{if emit!=nil&&ctx.Err()==nil{emit(h)}}
+}
+
+func(c *Client)Diagnostic(ctx context.Context,ep string)ResolverHealth{
+ h:=ResolverHealth{Endpoint:ep,Transport:"udp"}
+ settings:=c.Profile.ResolverSettings[ep]
+ if settings.Transport=="tcp"{h.Transport="tcp"}
+ mtu:=settings.MTU;if mtu==0{mtu=1232}
+ request,e:=session.DiagnosticRequest(c.Profile.Key,c.Profile.Domain,time.Now())
+ if e!=nil{h.Error=e.Error();return h}
+ q,e:=v2Query(v2DiagnosticLabel,request.Packet[:],c.Profile.Domain,mtu)
+ if e!=nil{h.Error=e.Error();return h}
+ ctx,cancel:=context.WithTimeout(ctx,time.Duration(c.Profile.TimeoutMS)*time.Millisecond)
+ defer cancel()
+ start:=time.Now()
+ r,e:=c.physicalDNS(ctx,q,ep,h.Transport)
+ if e==nil{
+  var reply []byte
+  reply,e=v2ParseReply(q,r)
+  if e==nil&&!session.VerifyDiagnostic(c.Profile.Key,c.Profile.Domain,request,reply){e=session.ErrHandshake}
+ }
+ if e!=nil{h.Error=e.Error();return h}
+ h.Healthy=true;h.RTTMS=float64(time.Since(start))/float64(time.Millisecond)
+ return h
+}
+func(c *Client)raceWidth()int{
+ if c.Profile.RaceResolvers{return 2};return 1
+}
+func(c *Client)tryAdmission(now time.Time,foreground bool,exclude [2]string)([]scheduler.Admission,time.Time,error){
+ if c.Profile.RaceResolvers{return c.controller.TryRace(now,foreground,exclude)}
+ a,when,e:=c.controller.Try(now,foreground)
+ if e!=nil{return nil,when,e}
+ return []scheduler.Admission{a},when,nil
 }

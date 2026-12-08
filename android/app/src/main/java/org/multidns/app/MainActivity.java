@@ -737,7 +737,7 @@ public final class MainActivity extends Activity {
         key = field(identity, "Server authentication key", original.optString("key"), false);
     key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
     LinearLayout paths =
-        section(page, "Resolver groups", "All configured resolvers share one adaptive scheduler. Two distinct paths race each packet.");
+        section(page, "Resolver groups", "All configured resolvers share one adaptive scheduler.");
     text(paths, "One group per line; separate members with commas.").setTextColor(Ui.MUTED);
     StringBuilder groups = new StringBuilder();
     JSONArray gs = original.optJSONArray("groups");
@@ -778,8 +778,12 @@ public final class MainActivity extends Activity {
           }
         });
     LinearLayout tuning = fold(page, "Transport settings", "");
-    text(tuning, "Two resolvers per packet · first authenticated response wins").setTextColor(Ui.ACCENT);
-    text(tuning, "Each attempt consumes physical pacing credit. A failed pair is replaced before one bounded recovery attempt.");
+    CheckBox raceResolvers = new CheckBox(this);
+    raceResolvers.setText("Two-resolver racing");
+    raceResolvers.setChecked(original.optBoolean("race_resolvers", false));
+    Ui.styleCheck(raceResolvers);
+    tuning.addView(raceResolvers);
+    text(tuning, "Off by default. When enabled, each attempt consumes independent physical pacing credit.").setTextColor(Ui.MUTED);
     EditText latencyBudget = field(tuning, "Target added network delay (5–500 ms)", "" + original.optInt("latency_target_ms", 30), false);
     EditText exchangeTimeout = field(tuning, "Maximum DNS timeout (100–30000 ms)", "" + original.optInt("timeout_ms", 1500), false);
     EditText globalQPS = field(tuning, "Maximum total DNS requests/s", "" + original.optInt("max_qps", 500), false);
@@ -834,6 +838,7 @@ public final class MainActivity extends Activity {
             for (String obsolete : new String[] {"mode", "window", "adaptive", "obfuscation", "loaded_rtt_limit_ms", "automatic_groups", "group_size", "group_count"}) p.remove(obsolete);
             p.put("latency_target_ms", Integer.parseInt(latencyBudget.getText().toString()));
             p.put("timeout_ms", Integer.parseInt(exchangeTimeout.getText().toString()));
+            p.put("race_resolvers", raceResolvers.isChecked());
             p.put("max_qps", Integer.parseInt(globalQPS.getText().toString()));
             p.put("path_qps", Integer.parseInt(pathQPS.getText().toString()));
             JSONArray pool = new JSONArray();

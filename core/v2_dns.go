@@ -14,6 +14,7 @@ import (
 const (
 	v2DataLabel = "v2"
 	v2HelloLabel = "v2h"
+	v2DiagnosticLabel = "v2p"
 	v2MaxTXT = 1024
 	v2ResolverHeadroom = 20
 	// Optional authenticated receive-size constraint. It is not a mandatory
@@ -25,7 +26,7 @@ var encoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPaddin
 var errV2DNS=errors.New("invalid v2 DNS exchange")
 
 func v2Query(label string,packet []byte,domain string,mtu int)(*dns.Msg,error){
-	if label!=v2DataLabel&&label!=v2HelloLabel||len(packet)==0{return nil,errV2DNS}
+	if label!=v2DataLabel&&label!=v2HelloLabel&&label!=v2DiagnosticLabel||len(packet)==0{return nil,errV2DNS}
 	text:=encoding.EncodeToString(packet)
 	var name strings.Builder
 	name.WriteString(label);name.WriteByte('.')
@@ -49,7 +50,7 @@ func v2UploadCapacity(domain string)int{
 func v2Kind(m *dns.Msg)string{
 	if len(m.Question)!=1{return ""}
 	first,_,ok:=strings.Cut(strings.ToLower(m.Question[0].Name),".")
-	if ok&&(first==v2DataLabel||first==v2HelloLabel){return first}
+	if ok&&(first==v2DataLabel||first==v2HelloLabel||first==v2DiagnosticLabel){return first}
 	return ""
 }
 func v2Extract(m *dns.Msg,domain,label string)([]byte,error){

@@ -283,7 +283,7 @@ func(c *Controller)Snapshot(now time.Time)ControllerSnapshot{
 	out:=ControllerSnapshot{Rate:c.rate,MaximumQPS:c.config.MaxQPS,Capacity:c.window(),
 		InFlight:s.InFlight,UpInFlight:s.UpBytes,DownInFlight:s.DownBytes,SharedCuts:c.sharedCuts,PairFailures:c.pairFailures}
 	for _,p:=range c.paths{
-		state,status:="yellow","Checking";reachable:=p.srtt>0&&p.consecutive<3
+		state,status:="yellow","Not sampled";reachable:=p.srtt>0&&p.consecutive<3
 		if reachable{state,status="green","Ready"}
 		if p.consecutive>=3||now.Before(p.cooldown){state,status="red","Cooldown"}else if reachable&&!p.lastIssue.IsZero()&&now.Sub(p.lastIssue)<time.Second{state,status="yellow","Recent congestion"}
 		if state=="green"&&p.flight>0{status="Active"}

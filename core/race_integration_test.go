@@ -46,7 +46,7 @@ func TestV2ResolverRaceRecovery(t *testing.T){
    f:=&raceFixture{dropN:loss,seen:map[string][]int{}}
    var endpoints []string
    for i:=range 4{endpoints=append(endpoints,testDNS(t,f.handler(s,i)))}
-   p:=Profile{Domain:s.Domain,Key:s.Key,Groups:[]Group{{Resolvers:endpoints}},TimeoutMS:400}
+   p:=Profile{Domain:s.Domain,Key:s.Key,Groups:[]Group{{Resolvers:endpoints}},TimeoutMS:400,RaceResolvers:true}
    c,e:=NewClientContext(ctx,p,nil);if e!=nil{t.Fatal(e)};defer c.Close()
    if e=c.Probe(ctx);e!=nil{t.Fatal(e)}
    f.mu.Lock();f.armed=true;f.mu.Unlock()
