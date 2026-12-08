@@ -109,6 +109,8 @@ type Client struct {
 	readSlots  chan struct{}
 	dataSlots  chan struct{}
 	uploadSize int
+ labReadSize int
+ labExchange LabExchange
 }
 
 func NewClient(p Profile, protector Protector) (*Client, error) {
@@ -117,6 +119,9 @@ func NewClient(p Profile, protector Protector) (*Client, error) {
 
 // NewClientContext permits cancellation even during automatic resolver discovery.
 func NewClientContext(parent context.Context, p Profile, protector Protector) (*Client, error) {
+ return newClientContext(parent,p,protector,nil,0,0)
+}
+func newClientContext(parent context.Context,p Profile,protector Protector,exchange LabExchange,upload,download int)(*Client,error){
 	if e := p.Validate(); e != nil {
 		return nil, e
 	}
@@ -136,6 +141,7 @@ func NewClientContext(parent context.Context, p Profile, protector Protector) (*
 	c.socketOpened = map[string]bool{}
 	c.diagnostics.Store(true)
 	c.uploadSize = uploadCapacity(p)
+ if exchange!=nil{c.labExchange=exchange;c.labReadSize=download;c.uploadSize=min(c.uploadSize,upload)}
 	for _, settings := range p.ResolverSettings {
 		if settings.UploadMTU > 0 {
 			c.uploadSize = min(c.uploadSize, settings.UploadMTU)

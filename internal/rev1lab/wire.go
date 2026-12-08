@@ -208,6 +208,7 @@ func xorPayload(data []byte, key string, nonce uint64) {
 }
 
 func (c *Client) readCapacity() int {
+ if c.labReadSize>0{return c.labReadSize}
 	mtu := 1232
 	for _, addr := range c.Profile.ResolverPool() {
 		if n := c.Profile.ResolverSettings[addr].MTU; n > 0 {

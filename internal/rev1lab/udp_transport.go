@@ -190,6 +190,7 @@ func (c *Client) exchangeDNS(ctx context.Context, m *dns.Msg, addr, network stri
 // Cancellation stops waiting for a reply, not the request already being handled
 // by a recursor. Retain its transaction and capacity lease until wire completion.
 func (c *Client) exchangeDNSTracked(ctx context.Context, m *dns.Msg, addr, network string, operations ...byte) (*dns.Msg, error, <-chan struct{}) {
+ if c.labExchange!=nil{return c.exchangeLabDNS(ctx,m,addr,network)}
 	s, e := c.socket(ctx, addr, network)
 	if e != nil {
 		return nil, e, finishedDNS

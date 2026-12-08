@@ -51,6 +51,7 @@ type Server struct {
 	slots       chan struct{}
 	readSlots   chan struct{}
 	readSize    int
+ lab bool
 }
 
 func NewServer(domain, key string) (*Server, error) {
@@ -120,7 +121,8 @@ func (s *Server) handle(f frame) []byte {
 	s.mu.Lock()
 	st := s.streams[k]
 	if st == nil && f.Op == opOpen {
-		if len(s.streams) >= maxStreams {
+  limit:=maxStreams;if s.lab{limit=8}
+		if len(s.streams) >= limit {
 			s.mu.Unlock()
 			return []byte{statusError}
 		}
