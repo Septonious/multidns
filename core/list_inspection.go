@@ -4,6 +4,7 @@ import (
  "strings"
  "net"
  "net/netip"
+ "math/big"
 )
 
 // EndpointListSummary is an offline inventory operation. It makes no
@@ -13,18 +14,33 @@ type EndpointListSummary struct{
  Unique int `json:"unique"`
  Duplicates int `json:"duplicates"`
  Invalid int `json:"invalid"`
+ UniqueAddresses string `json:"unique_addresses"`
+ OverlappingAddresses string `json:"overlapping_addresses"`
 }
 func InspectEndpointList(input string)EndpointListSummary{
  var out EndpointListSummary
+ var tokens []string
+ total:=new(big.Int)
  seen:=map[string]struct{}{}
- for _,s:=range strings.FieldsFunc(input,func(r rune)bool{return r==' '||r=='\t'||r=='\r'||r=='\n'||r==','}){
+ for _,raw:=range inventoryTokens(input){
   out.Entries++
-  ep,e:=canonicalInventoryEndpoint(s)
+  token,e:=normalizedInventoryToken(raw)
   if e!=nil{out.Invalid++;continue}
-  if _,ok:=seen[ep];ok{out.Duplicates++;continue}
-  seen[ep]=struct{}{}
+  ranges,e:=parseRanges(token)
+  if e!=nil{out.Invalid++;continue}
+  for _,r:=range ranges{total.Add(total,addressCount(r))}
+  tokens=append(tokens,token)
+  if _,ok:=seen[token];ok{out.Duplicates++;continue}
+  seen[token]=struct{}{}
   out.Unique++
  }
+ distinct:=new(big.Int)
+ if len(tokens)>0{
+  ranges,e:=parseRanges(strings.Join(tokens,"\n"))
+  if e==nil{for _,r:=range ranges{distinct.Add(distinct,addressCount(r))}}
+ }
+ out.UniqueAddresses=distinct.String()
+ out.OverlappingAddresses=new(big.Int).Sub(total,distinct).String()
  return out
 }
 

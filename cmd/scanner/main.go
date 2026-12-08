@@ -15,10 +15,10 @@ import (
 
 func main() {
 	path := flag.String("profile", "profile.json", "server profile")
-	ranges := flag.String("ranges", "", "explicit authorized IP endpoints")
+	ranges := flag.String("ranges", "", "authorized IP endpoints; CIDR prefixes in NS-only inventory mode")
 	workers := flag.Int("workers", 4, "concurrent endpoints, 1..4")
 	timeout := flag.Int("timeout", 1500, "timeout milliseconds")
-	checks := flag.String("checks", "", "optional comma-separated NS,TXT,RND,DPI,EDNS,NXD,E2E diagnostics (explicit authorized IPs, workers <= 4)")
+	checks := flag.String("checks", "", "optional comma-separated NS,TXT,RND,DPI,EDNS,NXD,E2E diagnostics (NS alone enables CIDR inventory; other checks use explicit IPs; workers <= 4)")
 	diagnosticZone := flag.String("diagnostic-zone", "", "operator-controlled fixture DNS zone")
 	flag.Parse()
 	b, e := os.ReadFile(*path)

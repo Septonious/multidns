@@ -129,6 +129,7 @@ func prepareScan(o *ScanOptions)([]interval,error){
  if o.Workers<1||o.Workers>4{return nil,fmt.Errorf("workers must be 1..4")}
  if o.TimeoutMS<100||o.TimeoutMS>30000{return nil,fmt.Errorf("timeout must be 100..30000 ms")}
  if e:=o.Profile.Validate();e!=nil{return nil,e}
+ if isNSInventory(*o){return inventoryScanRanges(o.Ranges)}
  // Canonicalize explicit endpoints before merging. The distinct live limit
  // remains enforced by validation; duplicates never generate extra probes.
  unique:=map[string]struct{}{}

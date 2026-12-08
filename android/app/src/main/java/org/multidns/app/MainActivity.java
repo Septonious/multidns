@@ -1548,7 +1548,7 @@ public final class MainActivity extends Activity {
     ranges =
         field(
             settings,
-            "Authorized resolver IPs (one per line)",
+            "Authorized IPs or CIDR prefixes (one per line)",
             prefs.getString("ranges", ""),
             true);
     button(settings, "Inspect list (offline)", () -> {
@@ -1556,14 +1556,14 @@ public final class MainActivity extends Activity {
         JSONObject summary = new JSONObject(Mobile.inspectEndpointList(ranges.getText().toString()));
         new android.app.AlertDialog.Builder(this)
             .setTitle("Address inventory")
-            .setMessage(summary.optInt("entries") + " entries · " + summary.optInt("unique") + " unique\n"
-                + summary.optInt("duplicates") + " duplicates · " + summary.optInt("invalid") + " invalid\n\n"
-                + "No network requests sent. Live scans remain limited to 100 unique explicit authorized endpoints.")
+            .setMessage(summary.optInt("entries") + " entries · " + summary.optString("unique_addresses", "0") + " distinct addresses\n"
+                + summary.optString("overlapping_addresses", "0") + " overlapping addresses · " + summary.optInt("invalid") + " invalid entries\n\n"
+                + "No network requests sent. Select NS only for CIDR inventory (up to 8192 addresses). Detailed checks use explicit endpoints.")
             .setPositiveButton("OK", null).show();
       } catch (Exception e) { error(e.getMessage()); }
     });
     LinearLayout scanAdvanced =
-        fold(settings, "Scan options", "Use explicit authorized resolver IPs, up to 100 unique endpoints. Detailed checks bypass this VPN.");
+        fold(settings, "Scan options", "NS-only inventory accepts CIDR prefixes, up to 8192 addresses in networks you administer. Detailed tests: up to 100 explicit endpoints. Shared probe pacing applies.");
     workers = field(scanAdvanced, "DNS workers (1–4)", prefs.getString("workers", "4"), false);
     timeout =
         field(
