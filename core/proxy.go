@@ -142,7 +142,10 @@ func (c *Client) handleSOCKS(conn net.Conn) {
 	remote.SetDeadline(time.Time{})
 	done := make(chan struct{})
 	go func() {
-  _,err:=io.Copy(remote,conn)
+  var err error
+  if historical,ok:=remote.(interface{CopyUpload(net.Conn)(int64,error)});ok&&c.lab!=nil{
+   _,err=historical.CopyUpload(conn)
+  }else{_,err=io.Copy(remote,conn)}
   if err==nil{if cw,ok:=remote.(interface{CloseWrite()error});ok{_ = cw.CloseWrite()}}
   if err!=nil{_ = remote.Close();_ = conn.Close()}
   close(done)

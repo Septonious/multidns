@@ -128,3 +128,8 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 		}
 	}
 }
+
+// CopyUpload is the historical transport-specific SOCKS ingress path. It is
+// exposed only through the RC9 lab adapter; every exchange still uses its
+// authenticated outer physical admission gate.
+func(s *Conn)CopyUpload(src net.Conn)(int64,error){return s.copyUpload(src)}
