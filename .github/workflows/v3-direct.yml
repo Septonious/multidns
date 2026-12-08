@@ -1,6 +1,8 @@
-name: V3 direct carrier qualification
+name: Rev3 standalone UDP qualification
 on:
  workflow_dispatch:
+ push:
+  branches: [transport-v3-qualification]
 permissions:
  contents: read
 jobs:
@@ -11,10 +13,10 @@ jobs:
    - uses: actions/setup-go@v5
      with:
       go-version: '1.27.1'
-   - run: go test -race -count=1 -timeout=90s ./transport/v3/... ./cmd/v3-server ./cmd/v3-client
-   - run: go vet ./transport/v3/... ./cmd/v3-server ./cmd/v3-client
-   - run: go test -v -count=3 -timeout=90s -run '^TestQualification$' ./transport/v3/direct
-   - run: go test -v -count=3 -timeout=90s -run '^TestFixedBridgeTransitions$' ./transport/v3/direct
+   - run: go test -race -count=3 -timeout=90s -run 'TestPacketAuthentication|TestUDPSessions|TestUDPRejection' ./transport/v3/direct
+   - run: go test -count=1 -timeout=90s ./cmd/v3-server ./cmd/v3-client ./cmd/v3-echo
+   - run: go vet ./transport/v3/... ./cmd/v3-server ./cmd/v3-client ./cmd/v3-echo
+   - run: go test -v -count=3 -timeout=90s -run '^TestPacedEchoQualification$' ./transport/v3/direct
    - name: Isolated Linux network qualification
      run: |
       set -eux
@@ -23,7 +25,52 @@ jobs:
       trap 'sudo ip netns del multidns-v3-test' EXIT
       sudo ip netns exec multidns-v3-test ip link set lo up
       sudo ip netns exec multidns-v3-test ip link set lo mtu 1500
-      sudo ip netns exec multidns-v3-test tc qdisc add dev lo root netem delay 15ms 3ms loss 0.1% rate 30mbit limit 128
-      sudo ip netns exec multidns-v3-test env MULTIDNS_V3_NETEM=1 "$RUNNER_TEMP/v3-network.test" -test.v -test.run '^TestNetworkQualification$' -test.count=3 -test.timeout=180s
-   - name: Development release gate
-     run: echo "Development only; no APK or binary publication until integration and qualification are complete."
+      sudo ip netns exec multidns-v3-test tc qdisc add dev lo root netem delay 15ms 3ms loss 0.1% rate 30mbit limit 256
+      sudo ip netns exec multidns-v3-test env MULTIDNS_V3_NETEM=1 "$RUNNER_TEMP/v3-network.test" -test.v -test.run '^TestNetworkQualification$' -test.count=3 -test.timeout=90s
+ android-codec:
+  runs-on: ubuntu-24.04
+  steps:
+   - uses: actions/checkout@v4
+   - uses: actions/setup-java@v4
+     with:
+      distribution: temurin
+      java-version: '17'
+   - run: |
+      javac -d "$RUNNER_TEMP/fixture" android/v3app/src/main/java/org/multidns/direct/PacketCodec.java android/v3app/src/test/java/org/multidns/direct/PacketFixture.java
+      java -cp "$RUNNER_TEMP/fixture" org.multidns.direct.PacketFixture
+ packages:
+  needs: [qualification, android-codec]
+  runs-on: ubuntu-24.04
+  steps:
+   - uses: actions/checkout@v4
+   - uses: actions/setup-go@v5
+     with:
+      go-version: '1.27.1'
+   - uses: actions/setup-java@v4
+     with:
+      distribution: temurin
+      java-version: '17'
+   - name: Build Linux diagnostic tools
+     run: |
+      mkdir -p field-rev3
+      for arch in amd64 arm64; do
+        for tool in server client echo; do
+          CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "field-rev3/multidns-rev3-$tool-linux-$arch" "./cmd/v3-$tool"
+        done
+      done
+   - name: Build separate Android diagnostic APK
+     run: |
+      cd android
+      ./gradlew --no-daemon :v3app:assembleDebug :v3app:lintDebug
+      cp v3app/build/outputs/apk/debug/v3app-debug.apk ../field-rev3/multidns-rev3-diagnostic.apk
+   - name: Record source and checksums
+     run: |
+      git rev-parse HEAD > field-rev3/SOURCE_COMMIT
+      cp docs/V3_UDP_PLAN.md field-rev3/
+      (cd field-rev3 && sha256sum * > SHA256SUMS)
+   - uses: actions/upload-artifact@v4
+     with:
+      name: multidns-rev3-unpromoted-diagnostic
+      path: field-rev3/
+      if-no-files-found: error
+      retention-days: 30

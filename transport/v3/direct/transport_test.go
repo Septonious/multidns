@@ -20,7 +20,7 @@ func TestPacketAuthentication(t *testing.T) {
 	k:=testKey(7); a:=newAuthenticator(k); now:=time.Unix(1700000000,0)
 	p:=make([]byte,HeaderSize+3); copy(p[HeaderSize:],[]byte{1,2,3})
 	a.sign(p,clientToServer,sessionID{userA,2},1,now)
-	t.Log("packet fixture",hex.EncodeToString(p))
+	if got:=hex.EncodeToString(p);got!="00bc614e00000000000000026553f10000000001bd28fa5b5bce66e5010203"{t.Fatal("shared packet fixture",got)}
 	if seq,e:=a.verify(p,clientToServer,now); e!=nil||seq!=1 { t.Fatal(seq,e) }
 	if _,e:=a.verify(p,serverToClient,now);e==nil{t.Fatal("direction accepted")}
 	if _,e:=a.verify(p,clientToServer,now.Add(16*time.Second));e==nil{t.Fatal("expired accepted")}
