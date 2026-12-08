@@ -1,0 +1,9 @@
+# RC8 — adaptive application upload backpressure
+
+RC7 cf737b06ab5711f353c23ceba1863ffbe1b631cb passed all eight four-stream transfer cases, but failed to demonstrate a throughput improvement over RC6. This is not a promotion of the RC7 benchmark. RC8 adds a bounded shared local send queue for Rev3. Physical admission and peer receive credit are unchanged.
+
+The bulk queue budget is derived from the controller's current adaptive physical admission window and the maximum logical upload payload (four flight-equivalents). Each live stream receives an independent two-payload reserve, so short work cannot be blocked solely by a full bulk queue. Per-stream memory and protocol credit ceilings remain unchanged. The budget tracks actual controller updates and shrinks without discarding data. A cumulative ACK or stream retirement wakes writers on other streams, and each writer retains its own deadline and cancellation semantics. No extra DNS traffic or changes to pacing, resolver selection, rate caps, wire formats, auth, or TCP fallback. The server and Rev2 retain their existing send-buffer behavior.
+
+Field RC6 had 262144 pending bytes, 260400 unsent, no credit-blocked streams. At instantaneous 0.34 Mbps that backlog alone represents around 6.1 seconds; it does not prove a specific cause of the reported stall. The reported effective rate bound 833.33 QPS and 114-byte upload room imply a generous theoretical ceiling of 0.76 Mbps before framing under those settings. This patch aims to limit application queue dwell and improve short-stream responsiveness, not exceed service or operator limits.
+
+Qualification: deterministic cross-stream wake, independent reserve, shrink without loss, retirement and deadline tests; full Go race/vet; source-matched local multistream comparison with sink integrity and queue-occupancy measurements. No external load testing or field performance claims.

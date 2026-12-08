@@ -164,6 +164,11 @@ func(p *path)window(target time.Duration)int{
 	w:=int(math.Ceil(p.rate*(base+target/2).Seconds()))
 	return min(p.config.MaxFlight,max(1,w))
 }
+// AdmissionWindow is a read-only estimate of concurrent physical credit.
+// It does not reserve a lease or change the configured limits.
+func(c *Controller)AdmissionWindow()int{
+ c.mu.Lock();defer c.mu.Unlock();return c.window()
+}
 func(c *Controller)window()int{
 	n:=0
 	var maxRTT time.Duration

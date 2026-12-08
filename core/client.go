@@ -21,7 +21,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion="3.0.0-rc7"
+const TransportVersion="3.0.0-rc8"
 const legacyTransportVersion="2.0.0-rc9"
 const maxPacketRetries=1
 
@@ -253,7 +253,7 @@ func(c *Client)getSession(ctx context.Context)(*clientSession,error){
   }
   c.mu.Lock()
   if e==nil&&c.ctx.Err()!=nil{e=net.ErrClosed;s.mux.Close();s=nil}
-  if e==nil{c.active=s;go c.run(s)}
+  if e==nil{c.updateSendBudget(s);c.active=s;go c.run(s)}
   c.connecting=nil;close(wait);c.mu.Unlock()
   return s,e
  }
@@ -300,6 +300,16 @@ type remoteDemand struct{ seen bool; seq uint32; more bool }
 func(d *remoteDemand)update(seq uint32,more bool)bool{
  if d.seen&&seq<=d.seq{return false}
  d.seen=true;d.seq=seq;d.more=more;return true
+}
+
+// Use the measured admission window to bound application-side upload
+// backlog. Four flights provide room for producers and ACK scheduling;
+// two payloads per live stream are reserved independently for short work.
+// This does not change traffic admission, retransmission or receive credit.
+func(c *Client)updateSendBudget(s *clientSession){
+ if c.Profile.ProtocolVersion!=3{return}
+ payload:=max(1,c.uploadSize)
+ s.mux.SetSendBudget(4*max(1,c.controller.AdmissionWindow())*payload,2*payload)
 }
 
 func(c *Client)run(s *clientSession){
@@ -357,6 +367,7 @@ func(c *Client)run(s *clientSession){
    }
   }
   c.finish(r,success,useful)
+  c.updateSendBudget(s)
   if success||w.remaining>0{return}
   if !w.foreground{polls--}
   if w.pair[1]!=""{c.controller.PairFailed(now,w.pair[0],w.pair[1])}

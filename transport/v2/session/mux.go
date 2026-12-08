@@ -50,6 +50,9 @@ type Mux struct {
 	pending []frame
 	cursor, controlCursor, smallRun int
 	wake chan struct{}
+ sendChanged chan struct{}
+ sendBudget, sendReserve int
+ sendBudgetWaits uint64
 	account *Accounting
 }
 
@@ -61,13 +64,42 @@ func NewMuxWithAccounting(parent context.Context,server bool,allow func()bool,re
  if account==nil{account=&Accounting{}}
  ctx,cancel:=context.WithCancel(parent)
  m:=&Mux{ctx:ctx,cancel:cancel,server:server,allow:allow,release:release,onStream:onStream,
-		streams:make(map[uint32]*Stream),terminal:make(map[uint32]terminal),wake:make(chan struct{},1),account:account}
+		streams:make(map[uint32]*Stream),terminal:make(map[uint32]terminal),wake:make(chan struct{},1),sendChanged:make(chan struct{}),account:account}
 	go func(){<-ctx.Done();m.Close()}()
 	return m
 }
 func(m *Mux)Context()context.Context{return m.ctx}
 func(m *Mux)Wake()<-chan struct{}{return m.wake}
 func(m *Mux)notify(){select{case m.wake<-struct{}{}:default:}}
+
+// SetSendBudget bounds local application buffering without modifying the
+// peer receive window, admission ledger or wire protocol. Each live stream
+// has a small independent reserve so one bulk writer cannot block an
+// interactive writer. Bulk storage is shared. A shrink never drops data.
+func(m *Mux)SetSendBudget(bulk,reserve int){
+ m.mu.Lock();defer m.mu.Unlock()
+ bulk=max(1,bulk);reserve=max(1,min(window,reserve))
+ if bulk==m.sendBudget&&reserve==m.sendReserve{return}
+ m.sendBudget=bulk;m.sendReserve=reserve
+ m.signalSendBudget()
+}
+func(m *Mux)signalSendBudget(){
+ if m.sendBudget==0{return}
+ close(m.sendChanged);m.sendChanged=make(chan struct{})
+}
+func(m *Mux)sharedSendUsed()int{
+ n:=0
+ for _,s:=range m.streams{n+=max(0,int(s.txEnd-s.txBase)-m.sendReserve)}
+ return n
+}
+func(m *Mux)sendFree(s *Stream)int{
+ pending:=int(s.txEnd-s.txBase)
+ free:=window-pending
+ if m.sendBudget==0{return free}
+ reserve:=max(0,m.sendReserve-pending)
+ shared:=max(0,m.sendBudget-m.sharedSendUsed())
+ return min(free,reserve+shared)
+}
 func(m *Mux)seenID(id uint32)bool{return m.seen[id/8]&(1<<(id%8))!=0}
 func(m *Mux)markSeen(id uint32){m.seen[id/8]|=1<<(id%8)}
 func(m *Mux)newStream(id uint32)*Stream{
@@ -93,6 +125,7 @@ func(m *Mux)Open()(*Stream,error){
 func(m *Mux)remove(s *Stream,graceful bool){
 	if m.streams[s.id]!=s{return}
 	delete(m.streams,s.id)
+ m.signalSendBudget()
  s.cancel()
  m.account.retired.Add(1)
  if !graceful{m.account.aborted.Add(1)}
@@ -264,12 +297,15 @@ func(s *Stream)abortLocked(err error){
 }
 func(s *Stream)Abort(){s.mux.mu.Lock();defer s.mux.mu.Unlock();s.abortLocked(net.ErrClosed)}
 func waitFor(ctx context.Context,wake <-chan struct{},deadline time.Time)error{
-	if deadline.IsZero(){
-		select{case <-wake:return nil;case <-ctx.Done():return net.ErrClosed}
-	}
-	d:=time.Until(deadline);if d<=0{return os.ErrDeadlineExceeded}
-	timer:=time.NewTimer(d);defer timer.Stop()
-	select{case <-wake:return nil;case <-timer.C:return os.ErrDeadlineExceeded;case <-ctx.Done():return net.ErrClosed}
+ return waitForEither(ctx,wake,nil,deadline)
+}
+func waitForEither(ctx context.Context,wake,shared <-chan struct{},deadline time.Time)error{
+ if deadline.IsZero(){
+  select{case <-wake:return nil;case <-shared:return nil;case <-ctx.Done():return net.ErrClosed}
+ }
+ d:=time.Until(deadline);if d<=0{return os.ErrDeadlineExceeded}
+ timer:=time.NewTimer(d);defer timer.Stop()
+ select{case <-wake:return nil;case <-shared:return nil;case <-timer.C:return os.ErrDeadlineExceeded;case <-ctx.Done():return net.ErrClosed}
 }
 func ringPut(buf []byte,offset uint64,data []byte){
 	i:=int(offset%uint64(len(buf)));n:=copy(buf[i:],data);copy(buf,data[n:])
@@ -305,14 +341,20 @@ func(s *Stream)Write(p []byte)(int,error){
 		if s.err!=nil{e:=s.err;m.mu.Unlock();return written,e}
 		if s.txFin||s.appClosed||s.retired||m.closed{m.mu.Unlock();return written,net.ErrClosed}
 		if !s.writeDeadline.IsZero()&&!time.Now().Before(s.writeDeadline){m.mu.Unlock();return written,os.ErrDeadlineExceeded}
-		free:=window-int(s.txEnd-s.txBase)
+		free:=m.sendFree(s)
 		if free>0{
 			n:=min(free,len(p)-written)
 			if uint64(n)>maxOffset-s.txEnd{s.abortLocked(ErrProtocol);m.mu.Unlock();return written,ErrProtocol}
 			ringPut(s.tx,s.txEnd,p[written:written+n]);s.txEnd+=uint64(n);m.account.submitted.Add(uint64(n));written+=n;s.signal();m.mu.Unlock();continue
 		}
-		ch,d:=s.changed,s.writeDeadline;m.mu.Unlock()
-		if e:=waitFor(m.ctx,ch,d);e!=nil{return written,e}
+  ch,d:=s.changed,s.writeDeadline
+  var shared <-chan struct{}
+  if m.sendBudget>0{
+   shared=m.sendChanged
+   if s.txEnd-s.txBase<window{m.sendBudgetWaits++}
+  }
+  m.mu.Unlock()
+  if e:=waitForEither(m.ctx,ch,shared,d);e!=nil{return written,e}
 	}
 	return written,nil
 }
@@ -363,10 +405,15 @@ type QueueSnapshot struct {
  SendReadyStreams int `json:"send_ready_streams"`
  FlightSpanBlockedStreams int `json:"flight_span_blocked_streams"`
  ReadyControlFrames int `json:"ready_control_frames"`
+ SendBudgetBytes int `json:"send_budget_bytes"`
+ SendReserveBytes int `json:"send_reserve_bytes_per_stream"`
+ SharedPendingBytes int `json:"shared_send_pending_bytes"`
+ SendBudgetWaits uint64 `json:"send_budget_waits"`
 }
 func(m *Mux)QueueSnapshot(now time.Time)QueueSnapshot{
  m.mu.Lock();defer m.mu.Unlock()
- q:=QueueSnapshot{ReadyControlFrames:len(m.pending)}
+ q:=QueueSnapshot{ReadyControlFrames:len(m.pending),SendBudgetBytes:m.sendBudget,SendReserveBytes:m.sendReserve,SendBudgetWaits:m.sendBudgetWaits}
+ if m.sendBudget>0{q.SharedPendingBytes=m.sharedSendUsed()}
  for _,s:=range m.streams{
   if s.retired{continue}
   if s.err!=nil{q.AbortingStreams++}

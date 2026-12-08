@@ -57,6 +57,7 @@ func(s *Stream)acceptAck(f frame)error{
 	if f.offset>s.txBase{
 		s.txBase=f.offset
 		s.flights=subtract(s.flights,interval{0,f.offset})
+  s.mux.signalSendBudget()
 	}
 	for _,r:=range f.ranges{s.flights=subtract(s.flights,r)}
 	s.peerConsumed=max(s.peerConsumed,f.consumed)
