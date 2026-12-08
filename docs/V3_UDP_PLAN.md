@@ -36,8 +36,8 @@ data or an application that supplies its own confidentiality.
 
 Go client and Linux commands, Android echo screen and shared packet fixture
 are source checkpoints. No verified build or real device qualification yet.
-The previous TLS tests remain available in git history. Qualification is
-manual; no automatically published package. The current diagnostic suite
-does not establish sustained bidirectional throughput or independent one-way
-goodput. Complete those controlled tests, clock/restart review and Android
+The previous TLS tests remain available in git history. Qualification uses manual workflow dispatch or an explicitly advanced
+transport-v3-qualification branch; ordinary development pushes are source-only.
+Artifacts are unpromoted diagnostics, not automatically published releases. The controlled paced echo suite measures verified round-trip delivered
+payload under load; independent one-way goodput is still unverified. Complete those controlled tests, clock/restart review and Android
 device validation before declaring field-ready.

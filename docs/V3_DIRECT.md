@@ -1,22 +1,55 @@
-# V3 direct carrier development candidate
+# Rev3 standalone staging guide
 
-The branch is moving from the TLS prototype below to authenticated UDP.
-See the [rev3 UDP plan and checkpoint status](V3_UDP_PLAN.md) for the current
-design and remaining work. The rest of this document describes the earlier
-TLS checkpoint.
+This is a fixed-service authenticated UDP diagnostic, not a production VPN.
+Do not use it to carry confidential application data without application-layer
+encryption. Use only a test server and clients under your authorization.
+A real Android device test is required after CI before promoting the candidate.
 
-This is a new, standalone application transport to an explicitly configured endpoint, not a higher-rate DNS tunnel. V1 and V2 remain historical implementations on their existing branches. The v3 binaries do not import the old core. There is no custom encryption layer: standard mutual TLS authenticates peers and provides integrity. Each connection is one independent full-duplex stream. The kernel TCP stack handles congestion and retransmission. The server bridges only to one configured literal loopback service; the peer cannot specify arbitrary destinations.
+The qualification workflow supplies Linux AMD64/ARM64 server, client, and
+loopback echo executables, the separate diagnostic APK, a source commit record,
+and checksums, **only if the automated gates pass**. Verify SHA256SUMS before use.
+The current diagnostic package is not compatible with earlier TLS or DNS builds.
 
-Build the direct server and client from cmd/v3-server and cmd/v3-client. Both need operator-issued certificate material; the server must have a serverAuth certificate, and the client a clientAuth certificate. Trust is established by configured CA and hostname verification, not by accepting unverified certificates. The client transfers a file to the fixed service and writes its response to a new file. The separate Android v3 diagnostic app uses Android KeyChain for the client identity and an explicitly imported server CA. It sends a bounded echo payload to a controlled echo service. No VPN integration or ITOM adapter is included yet. No DNS forwarding or fallback is implemented by this carrier; DNS is not a bulk-data carrier here.
+For a local test on the Linux host:
 
-The manually dispatched GitHub Actions gate runs race tests, vet, and three loopback full-duplex qualification repetitions with four streams and interactive echoes. These are byte-exact localhost tests, not delayed/lossy network or cellular qualification. The complete planned test matrix, Android VPN integration, datagram interface, and RTT under real network conditions remain outstanding. Do not treat this as a qualified production release. The v3 server is not a drop-in replacement for the existing UDP/53 service or its update command.
+```sh
+umask 077
+openssl rand -hex 16 > user-key.txt
+printf '{"12345678":"%s"}\n' "$(cat user-key.txt)" > users.json
+chmod 600 user-key.txt users.json
+./multidns-rev3-echo-linux-amd64 -listen 127.0.0.1:8444
+```
 
-## Development-only release policy
+In another terminal:
 
-Ordinary pushes save source checkpoints. Run the qualification workflow manually when the source is ready for compilation and testing. Version is 3.0.0-dev, not a release candidate. Keep packaging disabled until the standalone application integration, actual managed-network qualification and device-level validation are complete. This branch is a fixed-service direct TLS implementation, not a replacement recursive-DNS data plane.
+```sh
+./multidns-rev3-server-linux-amd64 -listen 127.0.0.1:8443 \
+  -service 127.0.0.1:8444 -users users.json
+```
 
-The fixed-service qualification suite tests four concurrent 2 MiB transfers, download/upload/idle/download transitions, destination-computed SHA-256 receipts, exact download bytes, application echo samples with a 30 ms service-side delay, resource reclamation, shutdown of stalled service sockets, and refusal of TLS configuration overrides. The delay is a fixture service delay, not a measured network RTT. The tests do not emulate cellular packet loss or prove Internet latency. The server separates intentional cancellation from handler failures. 
+Wait for the server's READY message after the 31-second restart quarantine.
+In a third terminal:
 
-## Scope and next gate
+```sh
+./multidns-rev3-client-linux-amd64 -endpoint 127.0.0.1:8443 \
+  -user 12345678 -key-file user-key.txt -count 100 -size 64
+```
 
-ITOM integration is explicitly deferred to the future ITOM merge; it is not a standalone release prerequisite. Direct fixed-service bridges now default to a 60-second inactivity deadline, configurable with -idle-timeout. An idle expiry is classified independently of destination failures and shutdown cancellation. Successful socket writes renew the shared bidirectional deadline. The new network qualification uses Linux netem inside a fresh isolated namespace, with real TCP, synthetic latency/jitter/loss/rate limits and no external network targets. It is not a cellular field test. All packaging remains disabled. No recursive-DNS data carrier or general VPN is implemented by these changes.
+For a controlled device test, bind the relay to an address reachable from the
+authorized test device, explicitly restrict the allowed source prefixes and
+host firewall to that device/test network, and retain the fixed loopback
+backend. Transfer the generated test credential privately. Never include it in
+logs, screenshots, public issue reports, or packet payloads.
+
+Install the separate org.multidns.direct APK. Enter the authorized server
+address, port, user ID, credential, probe count and size. Record delivered
+echo count, loss, p50/p95/p99 and server counters for idle runs. Repeat for
+64 and 1200-byte payloads, Wi-Fi and cellular, with synchronized clocks.
+This Android screen is a bounded sequential echo test, not a throughput test.
+Do not infer sustained capacity or one-way throughput from it. The isolated
+paced echo CI test is also not a real cellular measurement.
+
+Remaining gates: device installation and lifecycle validation, independent
+upload/download and duplex workloads, matched direct baseline, prolonged
+loss/reordering/idle/restart qualification, and clock rollback review.
+ITOM integration remains explicitly deferred.

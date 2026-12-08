@@ -61,7 +61,10 @@ jobs:
    - name: Build separate Android diagnostic APK
      run: |
       cd android
-      ./gradlew --no-daemon :v3app:assembleDebug :v3app:lintDebug
+      sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+      test -x "$sdkmanager"
+      "$sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0'
+      ./gradlew --no-daemon -Pv3 :v3app:assembleDebug :v3app:lintDebug
       cp v3app/build/outputs/apk/debug/v3app-debug.apk ../field-rev3/multidns-rev3-diagnostic.apk
    - name: Record source and checksums
      run: |
