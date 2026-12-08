@@ -37,11 +37,10 @@ public final class MainActivity extends Activity {
 
   private boolean editing;
   private TextView dashboard, scanStatus, scanResults;
-  private EditText ranges, workers, timeout, zone, diagnosticZone;
-  private CheckBox[] scanChecks, resultChecks;
+  private EditText ranges, workers, timeout;
+  private Button targetFile;
   private final Handler handler = new Handler(Looper.getMainLooper());
   private String pendingProfile, exportText;
-  private boolean exportingScan;
   private boolean latencyRunning;
   private boolean scanRefreshing;
   private long statsAt, statsUploaded, statsDownloaded;
@@ -56,19 +55,17 @@ public final class MainActivity extends Activity {
                 ScannerService.state
                     + " · "
                     + ScannerService.scanned
-                    + (ScannerService.total > 0 ? "/" + ScannerService.total : "")
                     + " tested · "
                     + ScannerService.working
-                    + " tunnel verified · " + ScannerService.responding + " DNS replies");
-          if (scanResults != null && resultChecks != null && !scanRefreshing) {
+                    + " verified");
+          if (scanResults != null && !scanRefreshing) {
             scanRefreshing = true;
             final TextView output = scanResults;
-            final String[] required = selectedScanChecks(resultChecks);
             new Thread(
                     () -> {
                       String rows;
                       try {
-                        rows = ScannerService.display(MainActivity.this, required);
+                        rows = ScannerService.display(MainActivity.this);
                       } catch (Exception e) {
                         rows = "Unable to read results: " + e.getMessage();
                       }
@@ -79,7 +76,7 @@ public final class MainActivity extends Activity {
                             if (scanResults == output)
                               output.setText(
                                   snapshot.isEmpty()
-                                      ? "No matching results yet."
+                                      ? "No verified resolvers yet."
                                       : snapshot);
                           });
                     },
@@ -306,6 +303,7 @@ public final class MainActivity extends Activity {
         .hideSoftInputFromWindow(root.getWindowToken(), 0);
     scanControl = null;
     resumeScan = null;
+    targetFile = null;
     editing = false;
     resolverContainer = null;
     resolverCards.clear();
@@ -664,7 +662,6 @@ public final class MainActivity extends Activity {
             else if (item.getItemId() == 1) {
               config.remove("key");
               exportText = config.toString(2);
-              exportingScan = false;
               createDocument("multidns-profile.json", "application/json", 43);
             } else if (item.getItemId() == 2) {
               config.put("name", config.optString("name") + " copy");
@@ -1484,60 +1481,63 @@ public final class MainActivity extends Activity {
         running ? Ui.YELLOW : Ui.ON_ACCENT);
     resumeScan.setEnabled(
         !running
-            && !ScannerService.state.equals("Completed")
-            && getSharedPreferences("scan-progress", 0).getLong("next", 0) > 0);
+            && !getSharedPreferences("scan-progress", 0).getBoolean("complete", false)
+            && getSharedPreferences("scan-progress", 0).contains("fingerprint"));
     resumeScan.setAlpha(resumeScan.isEnabled() ? 1f : .35f);
+    android.content.SharedPreferences prefs = getSharedPreferences("scanner", 0);
+    boolean usingFile = prefs.contains("target_file");
+    ranges.setEnabled(!running && !usingFile);
+    targetFile.setEnabled(!running);
+    workers.setEnabled(!running);
+    timeout.setEnabled(!running);
     if (scanStatus != null)
       scanStatus.setTextColor(
           running ? Ui.ACCENT : ScannerService.state.equals("Completed") ? Ui.GREEN : Ui.MUTED);
-  }
-
-  private String[] selectedScanChecks(CheckBox[] boxes) {
-    ArrayList<String> selected = new ArrayList<>();
-    if (boxes != null) for (int i = 0; i < boxes.length; i++)
-      if (boxes[i].isChecked()) selected.add(ScannerService.CHECKS[i]);
-    return selected.toArray(new String[0]);
   }
 
   private void startScan(boolean resume) {
     stopLatencyTest();
     try {
       if (ScannerService.running) return;
-      String[] selected = selectedScanChecks(scanChecks);
-      if (selected.length == 0) throw new Exception("Select at least one capability");
-      android.content.SharedPreferences.Editor scanPrefs = getSharedPreferences("scanner", 0).edit();
-      for (int i=0;i<scanChecks.length;i++)
-        scanPrefs.putBoolean("cap-"+ScannerService.CHECKS[i], scanChecks[i].isChecked());
-      scanPrefs.putString("diagnostic-zone", diagnosticZone.getText().toString()).apply();
-      getSharedPreferences("scanner", 0)
-          .edit()
-          .putString("ranges", ranges.getText().toString())
+      android.content.SharedPreferences prefs = getSharedPreferences("scanner", 0);
+      String file = prefs.getString("target_file", "");
+      String text = ranges.getText().toString();
+      if (file.isEmpty() && text.trim().isEmpty())
+        throw new IllegalArgumentException("Enter IPs or CIDRs, or choose a target file.");
+      JSONObject server = profile();
+      JSONObject identity = new JSONObject()
+          .put("domain", server.getString("domain"))
+          .put("key", server.getString("key"));
+      JSONObject options = new JSONObject()
+          .put("workers", Integer.parseInt(workers.getText().toString().trim()))
+          .put("timeout_ms", Integer.parseInt(timeout.getText().toString().trim()))
+          .put("profile", identity);
+      if (file.isEmpty()) {
+        try (OutputStream output = openFileOutput("scan-targets.txt", MODE_PRIVATE)) {
+          output.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+      }
+      prefs.edit()
+          .putString("ranges", file.isEmpty() ? text : prefs.getString("ranges", ""))
           .putString("workers", workers.getText().toString())
           .putString("timeout", timeout.getText().toString())
-          .putString("zone", zone.getText().toString())
           .apply();
-      JSONObject options =
-          new JSONObject()
-              .put("ranges", ranges.getText().toString())
-              .put("workers", Integer.parseInt(workers.getText().toString()))
-              .put("timeout_ms", Integer.parseInt(timeout.getText().toString()))
-              .put("ns_zone", zone.getText().toString().trim())
-              .put("diagnostic_zone", diagnosticZone.getText().toString().trim())
-              .put("checks", new JSONArray(Arrays.asList(selected)))
-              .put("profile", profile());
-      Mobile.validateScan(options.toString());
-      startManagedService(
-          new Intent(this, ScannerService.class)
-              .putExtra("options", options.toString())
-              .putExtra("resume", resume));
+      Intent scan = new Intent(this, ScannerService.class)
+          .putExtra("options", options.toString())
+          .putExtra("resume", resume);
+      if (!file.isEmpty()) scan.setData(Uri.parse(file));
+      startManagedService(scan);
     } catch (Exception e) {
       error(e.getMessage());
     }
   }
 
   private static String boundedWorkerSetting(String value) {
-    try { return Integer.toString(Math.max(1, Math.min(4, Integer.parseInt(value)))); }
-    catch (NumberFormatException e) { return "4"; }
+    try {
+      return Integer.toString(Math.max(1, Math.min(4, Integer.parseInt(value))));
+    } catch (NumberFormatException e) {
+      return "4";
+    }
   }
 
   private void scanner() {
@@ -1549,60 +1549,35 @@ public final class MainActivity extends Activity {
       return;
     }
 
-    LinearLayout settings = section(page, "Scan settings", "");
+    LinearLayout settings = section(page, "Targets", "Mix IPs, CIDRs, and start–end ranges.");
     android.content.SharedPreferences prefs = getSharedPreferences("scanner", 0);
-    ranges =
-        field(
-            settings,
-            "Authorized IPs or CIDR prefixes (one per line)",
-            prefs.getString("ranges", ""),
-            true);
-    button(settings, "Inspect list (offline)", () -> {
-      try {
-        JSONObject summary = new JSONObject(Mobile.inspectEndpointList(ranges.getText().toString()));
-        new android.app.AlertDialog.Builder(this)
-            .setTitle("Address inventory")
-            .setMessage(summary.optInt("entries") + " entries · " + summary.optString("unique_addresses", "0") + " distinct addresses\n"
-                + summary.optString("overlapping_addresses", "0") + " overlapping addresses · " + summary.optInt("invalid") + " invalid entries\n\n"
-                + "No network requests sent. Select NS only for CIDR inventory (up to 1,048,576 addresses). Detailed checks use explicit endpoints.")
-            .setPositiveButton("OK", null).show();
-      } catch (Exception e) { error(e.getMessage()); }
-    });
-    LinearLayout scanAdvanced =
-        fold(settings, "Scan options", "NS-only inventory accepts CIDR prefixes, up to 1,048,576 addresses in networks you administer. Detailed tests: up to 100 explicit endpoints. Shared probe pacing applies.");
-    workers = field(scanAdvanced, "DNS workers (1–4)", boundedWorkerSetting(prefs.getString("workers", "4")), false);
-    timeout =
-        field(
-            scanAdvanced,
-            "Timeout per test, milliseconds",
-            prefs.getString("timeout", "1500"),
-            false);
-    zone = field(scanAdvanced, "NS probe zone (optional)", prefs.getString("zone", ""), false);
-    diagnosticZone = field(scanAdvanced, "Controlled diagnostic zone (optional)", prefs.getString("diagnostic-zone", ""), false);
-    LinearLayout checks = fold(settings, "Capability checks", "TXT, RND, DPI (long name), EDNS and NXD require known fixture records. No zone means untested.");
-    scanChecks = new CheckBox[ScannerService.CHECKS.length];
-    for (int i=0;i<scanChecks.length;i++) {
-      String name=ScannerService.CHECKS[i];
-      CheckBox cb = new CheckBox(this);
-      cb.setText("DPI".equals(name) ? "DPI / long-name integrity" : name);
-      cb.setChecked(prefs.getBoolean("cap-"+name, "E2E".equals(name) || "NS".equals(name)));
-      checks.addView(cb);
-      Ui.styleCheck(cb);
-      scanChecks[i]=cb;
-    }
+    ranges = field(settings, "IP addresses and ranges", prefs.getString("ranges", ""), true);
+    ranges.setMaxLines(6);
+    targetFile = button(
+        settings,
+        prefs.contains("target_file") ? "Switch to pasted targets" : "Choose target file",
+        () -> {
+          if (prefs.contains("target_file")) {
+            prefs.edit().remove("target_file").remove("target_name").apply();
+            targetFile.setText("Choose target file");
+            ranges.setText(prefs.getString("ranges", ""));
+            updateScanControl();
+          } else {
+            startActivityForResult(
+                new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .setType("text/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE),
+                44);
+          }
+        });
+    if (prefs.contains("target_file")) ranges.setText(prefs.getString("target_name", "Target file"));
+    LinearLayout scanAdvanced = fold(settings, "Scan options", "");
+    workers = field(scanAdvanced, "Workers (1–4)", boundedWorkerSetting(prefs.getString("workers", "4")), false);
+    timeout = field(scanAdvanced, "Timeout per transport (ms)", prefs.getString("timeout", "1500"), false);
     workers.setInputType(InputType.TYPE_CLASS_NUMBER);
     timeout.setInputType(InputType.TYPE_CLASS_NUMBER);
-    LinearLayout results = section(page, "Results", "");
+    LinearLayout results = section(page, "Verified resolvers", "Showing up to 150 fastest results.");
     scanStatus = text(results, ScannerService.state);
-    LinearLayout filters = fold(results, "Filters", "");
-    resultChecks = new CheckBox[ScannerService.CHECKS.length];
-    for (int i=0;i<resultChecks.length;i++) {
-      CheckBox cb = new CheckBox(this);
-      cb.setText("Require " + ScannerService.CHECKS[i]);
-      filters.addView(cb);
-      Ui.styleCheck(cb);
-      resultChecks[i]=cb;
-    }
     scanResults = text(results, "");
     scanResults.setTextIsSelectable(true);
     scanResults.setTypeface(android.graphics.Typeface.MONOSPACE);
@@ -1625,69 +1600,61 @@ public final class MainActivity extends Activity {
     page.addView(actions);
     updateScanControl();
     page.addView(results);
-    LinearLayout exports =
-        fold(page, "Use these results", "Copy, export, or add matching resolvers to your server.");
-    button(
-        exports,
-        "Copy matching resolvers",
-        () -> {
+    LinearLayout exports = fold(page, "Use results", "");
+    button(exports, "Copy verified IPs", () ->
+        new Thread(() -> {
           try {
-            String s =
-                ScannerService.export(
-                    this, selectedScanChecks(resultChecks), false, 500000);
-            ((android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
-                .setPrimaryClip(ClipData.newPlainText("DNS resolvers", s));
-            Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show();
+            StringBuilder list = new StringBuilder();
+            ScannerService.writeExport(this, line -> {
+              if (list.length() + line.length() > 500000)
+                throw new IOException("List is too large to copy. Use Export resolver list.");
+              list.append(line);
+            });
+            handler.post(() -> {
+              ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                  .setPrimaryClip(ClipData.newPlainText("DNS resolvers", list.toString()));
+              toast("Copied");
+            });
           } catch (Exception e) {
-            error(e.getMessage());
+            handler.post(() -> error(e.getMessage()));
           }
-        });
-    button(
-        exports,
-        "Export resolver list",
-        () -> {
-          exportingScan = true;
-          createDocument("multidns-resolvers.txt", "text/plain", 43);
-        });
-    button(
-        exports,
-        "Add results to server",
-        () -> {
-          try {
-            String s =
-                ScannerService.export(
-                    this, selectedScanChecks(resultChecks), true, 10000);
-            JSONObject p = new JSONObject(profile().toString());
-            JSONArray groups = p.getJSONArray("groups");
-            Set<String> existing = new HashSet<>();
-            for (int i = 0; i < groups.length(); i++) {
-              JSONArray a = groups.getJSONObject(i).getJSONArray("resolvers");
-              for (int j = 0; j < a.length(); j++) existing.add(a.getString(j));
-            }
-            int added = 0;
-            for (String ip : s.split("\n")) {
-              if (ip.trim().isEmpty() || existing.contains(ip) || existing.contains(ip + ":53"))
-                continue;
-              if (existing.size() >= 100) break;
-              groups.put(
-                  new JSONObject()
-                      .put("name", "Scanned " + (groups.length() + 1))
-                      .put("resolvers", new JSONArray().put(ip)));
-              existing.add(ip);
-              added++;
-            }
-            Mobile.validate(p.toString());
-            profiles.put(selected, p);
-            save();
-            Toast.makeText(
-                    this,
-                    "Added " + added + " resolvers. Edit server to regroup.",
-                    Toast.LENGTH_LONG)
-                .show();
-          } catch (Exception e) {
-            error(e.getMessage());
-          }
-        });
+        }, "multidns-scan-copy").start());
+    button(exports, "Export resolver list", () -> {
+      createDocument("multidns-resolvers.txt", "text/plain", 45);
+    });
+    button(exports, "Add results to server", this::addScanResults);
+  }
+
+  private void addScanResults() {
+    try {
+      JSONObject p = new JSONObject(profile().toString());
+      JSONArray groups = p.optJSONArray("groups");
+      if (groups == null) {
+        groups = new JSONArray();
+        p.put("groups", groups);
+      }
+      Set<String> existing = new HashSet<>();
+      for (int i = 0; i < groups.length(); i++) {
+        JSONArray addresses = groups.getJSONObject(i).getJSONArray("resolvers");
+        for (int j = 0; j < addresses.length(); j++)
+          existing.add(Mobile.normalizeResolver(addresses.getString(j)));
+      }
+      JSONArray pool = p.optJSONArray("resolver_pool");
+      for (int i = 0; pool != null && i < pool.length(); i++)
+        existing.add(Mobile.normalizeResolver(pool.getString(i)));
+      int before = groups.length();
+      for (String endpoint : ScannerService.bestNewResolvers(this, existing, 100)) {
+        groups.put(new JSONObject()
+            .put("name", "Scanned " + (groups.length() + 1))
+            .put("resolvers", new JSONArray().put(endpoint)));
+      }
+      Mobile.validate(p.toString());
+      profiles.put(selected, p);
+      save();
+      toast("Added " + (groups.length() - before) + " resolvers");
+    } catch (Exception e) {
+      error(e.getMessage());
+    }
   }
 
   private void createDocument(String name, String type, int code) {
@@ -1734,17 +1701,36 @@ public final class MainActivity extends Activity {
           save();
           servers();
         }
+      } else if (request == 44 && data != null) {
+        Uri uri = data.getData();
+        if (uri == null) return;
+        getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        String name = "Target file";
+        try (android.database.Cursor cursor = getContentResolver().query(
+            uri, new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+          if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0))
+            name = cursor.getString(0);
+        }
+        android.content.SharedPreferences prefs = getSharedPreferences("scanner", 0);
+        if (targetFile != null) prefs.edit().putString("ranges", ranges.getText().toString()).apply();
+        prefs.edit().putString("target_file", uri.toString()).putString("target_name", name).apply();
+        scanner();
+      } else if (request == 45 && data != null) {
+        Uri uri = data.getData();
+        new Thread(() -> {
+          try (OutputStream stream = getContentResolver().openOutputStream(uri);
+               Writer out = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8))) {
+            ScannerService.writeExport(this, out::write);
+            handler.post(() -> toast("Exported"));
+          } catch (Exception e) {
+            handler.post(() -> error(e.getMessage()));
+          }
+        }, "multidns-scan-export").start();
       } else if (request == 43 && data != null) {
         try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
-          if (exportingScan) {
-            ScannerService.writeExport(
-                this,
-                selectedScanChecks(resultChecks),
-                false,
-                s -> out.write(s.getBytes(StandardCharsets.UTF_8)));
-          } else out.write(exportText.getBytes(StandardCharsets.UTF_8));
+          out.write(exportText.getBytes(StandardCharsets.UTF_8));
         }
-        Toast.makeText(this, "Exported", Toast.LENGTH_SHORT).show();
+        toast("Exported");
       }
     } catch (Exception e) {
       error(e.getMessage());

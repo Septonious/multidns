@@ -4,51 +4,115 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
-	"github.com/Septonious/multidns/core"
+	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
-	"sync"
 	"strings"
 	"syscall"
+
+	"github.com/Septonious/multidns/core"
 )
 
+type targets []string
+
+func (t *targets) String() string     { return strings.Join(*t, " ") }
+func (t *targets) Set(s string) error { *t = append(*t, s); return nil }
+
 func main() {
-	path := flag.String("profile", "profile.json", "server profile")
- auditEvidence:=flag.String("audit-evidence","","offline administrative evidence JSONL file")
- auditScope:=flag.String("audit-scope","","managed CIDR scope file for offline audit")
-	ranges := flag.String("ranges", "", "authorized IP endpoints; CIDR prefixes in NS-only inventory mode")
-	workers := flag.Int("workers", 4, "concurrent endpoints, 1..4")
-	timeout := flag.Int("timeout", 1500, "timeout milliseconds")
-	checks := flag.String("checks", "", "optional comma-separated NS,TXT,RND,DPI,EDNS,NXD,E2E diagnostics (NS alone enables CIDR inventory; other checks use explicit IPs; workers <= 4)")
-	nsZone := flag.String("ns-zone","","operator-controlled zone for NS health checks")
- diagnosticZone := flag.String("diagnostic-zone", "", "operator-controlled fixture DNS zone")
-	flag.Parse()
- if *auditEvidence!=""||*auditScope!=""{
-  if *auditEvidence==""||*auditScope==""{log.Fatal("audit requires both -audit-evidence and -audit-scope")}
-  scope,e:=os.ReadFile(*auditScope);if e!=nil{log.Fatal(e)}
-  f,e:=os.Open(*auditEvidence);if e!=nil{log.Fatal(e)};defer f.Close()
-  summary,e:=core.AuditResolverEvidence(string(scope),f,os.Stdout)
-  if e!=nil{log.Fatal(e)}
-  b,_:=json.Marshal(summary);log.Print(string(b))
-  return
- }
- b, e := os.ReadFile(*path)
-	if e != nil {
-		log.Fatal(e)
+	if err := run(); err != nil {
+		log.Fatal(err)
 	}
-	p, e := core.ParseProfile(string(b))
-	if e != nil {
-		log.Fatal(e)
+}
+
+func run() error {
+	path := flag.String("profile", "profile.json", "server profile")
+	auditEvidence := flag.String("audit-evidence", "", "offline administrative evidence JSONL file")
+	auditScope := flag.String("audit-scope", "", "managed CIDR scope file for offline audit")
+	var ranges targets
+	flag.Var(&ranges, "ranges", "IPs, CIDRs or start-end ranges (repeatable)")
+	file := flag.String("input", "", "target list file; use - for standard input")
+	workers := flag.Int("workers", 4, "concurrent endpoints, 1..4")
+	timeout := flag.Int("timeout", 1500, "timeout per transport in milliseconds")
+	resume := flag.Uint64("resume-at", 0, "resume from this zero-based result index")
+	nsZone := flag.String("ns-zone", "", "also check NS and nameserver A records for this zone")
+	verified := flag.Bool("verified-only", false, "output only verified resolvers")
+	checks := flag.String("checks", "", "comma-separated checks (default E2E)")
+	diagnosticZone := flag.String("diagnostic-zone", "", "controlled zone for optional fixture checks")
+	flag.Parse()
+	if *auditEvidence != "" || *auditScope != "" {
+		if *auditEvidence == "" || *auditScope == "" {
+			return fmt.Errorf("audit requires both -audit-evidence and -audit-scope")
+		}
+		scope, e := os.ReadFile(*auditScope)
+		if e != nil {
+			return e
+		}
+		f, e := os.Open(*auditEvidence)
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		summary, e := core.AuditResolverEvidence(string(scope), f, os.Stdout)
+		if e != nil {
+			return e
+		}
+		b, _ := json.Marshal(summary)
+		log.Print(string(b))
+		return nil
+	}
+
+	b, err := os.ReadFile(*path)
+	if err != nil {
+		return err
+	}
+	var p core.Profile
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+
+	var selected []string
+	if *checks != "" {
+		for _, name := range strings.Split(*checks, ",") {
+			selected = append(selected, strings.ToUpper(strings.TrimSpace(name)))
+		}
+	} else if *nsZone != "" {
+		selected = []string{"NS", "E2E"}
+	}
+
+	var input io.Reader = strings.NewReader(strings.Join(append(ranges, flag.Args()...), "\n") + "\n")
+	if *file == "-" {
+		input = io.MultiReader(input, os.Stdin)
+	} else if *file != "" {
+		f, err := os.Open(*file)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		input = io.MultiReader(input, f)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	var mu sync.Mutex
+	scanCtx, stop := context.WithCancel(ctx)
+	defer stop()
 	encoder := json.NewEncoder(os.Stdout)
-	var selected []string
-	if *checks!="" { for _,name:=range strings.Split(*checks,","){selected=append(selected,strings.ToUpper(strings.TrimSpace(name)))} }
-	e = core.Scan(ctx, core.ScanOptions{Ranges: *ranges, Workers: *workers, TimeoutMS: *timeout, Profile: p, Checks:selected, DiagnosticZone:*diagnosticZone, NSZone:*nsZone}, nil, func(r core.ScanResult) { mu.Lock(); defer mu.Unlock(); encoder.Encode(r) })
-	if e != nil && ctx.Err() == nil {
-		log.Fatal(e)
+	var outputErr error
+	err = core.ScanTargets(scanCtx, core.ScanOptions{
+		Workers: *workers, TimeoutMS: *timeout, Profile: p, ResumeAt: *resume, NSZone: *nsZone, Checks: selected, DiagnosticZone: *diagnosticZone,
+	}, input, nil, func(r core.ScanResult) {
+		if outputErr != nil || *verified && !r.Tunnel {
+			return
+		}
+		if outputErr = encoder.Encode(r); outputErr != nil {
+			stop()
+		}
+	})
+	if outputErr != nil {
+		return fmt.Errorf("write results: %w", outputErr)
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
 }

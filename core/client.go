@@ -12,7 +12,6 @@ import (
  "strconv"
  "sync"
  "sync/atomic"
- "syscall"
  "time"
 
  "github.com/Septonious/multidns/transport/v2/scheduler"
@@ -108,13 +107,7 @@ func NewClientContext(parent context.Context,p Profile,protector Protector)(*Cli
  ctx,cancel:=context.WithCancel(parent)
  c:=&Client{Profile:p,ctx:ctx,cancel:cancel,controller:controller,started:time.Now(),uploadSize:v2UploadCapacity(p.Domain),
   sockets:map[string]*dnsSocket{},names:map[string]nameEntry{},dialer:&net.Dialer{Timeout:10*time.Second}}
- if protector!=nil{
-  c.dialer.Control=func(_, _ string,raw syscall.RawConn)error{
-   var protectErr error
-   if e:=raw.Control(func(fd uintptr){if !protector.Protect(int(fd)){protectErr=errors.New("socket protection failed")}});e!=nil{return e}
-   return protectErr
-  }
- }
+ c.dialer.Control = protectSocket(protector)
  c.diagnostics.Store(true)
  return c,nil
 }

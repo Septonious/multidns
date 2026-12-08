@@ -26,7 +26,7 @@ func TestScanPreflightKeepsLiveBounds(t *testing.T){
  var b strings.Builder
  for i:=0;i<101;i++{fmt.Fprintf(&b,"192.0.2.%d\n",i)}
  o.Ranges=b.String()
- if ValidateScan(o)==nil{t.Fatal("unbounded unique live endpoints")}
+ if n,e:=ScanTotal(o);e!=nil||n!=101{t.Fatal("E2E endpoint list rejected",n,e)}
 }
 func TestHelloReplayCannotReuseReassignedSlot(t *testing.T){
  p,s:=testProfile(t)

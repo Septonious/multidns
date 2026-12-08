@@ -1,258 +1,284 @@
 package org.multidns.app;
 
-import android.app.*;
-import android.content.*;
+import android.app.Service;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
+import android.net.Uri;
 import android.os.IBinder;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
+import java.security.MessageDigest;
 import mobile.Engine;
 import mobile.Mobile;
-import org.json.*;
+import org.json.JSONObject;
 
 public final class ScannerService extends Service {
   static volatile String state = "Idle";
-  static volatile long scanned, working, total, responding;
+  static volatile long scanned, working;
   static volatile boolean running;
-  static final ArrayList<String> recent = new ArrayList<>();
-  private Engine engine;
-  private long nextIndex;
-  private final java.util.TreeSet<Long> completed = new java.util.TreeSet<>();
   private static final Object DB_LOCK = new Object();
+  private volatile Engine engine;
+  private volatile boolean paused;
 
-  private static SQLiteDatabase db(Context c) {
-    SQLiteDatabase db = c.openOrCreateDatabase("scans.db", MODE_PRIVATE, null);
+  private static SQLiteDatabase db(Context context) {
+    SQLiteDatabase db = context.openOrCreateDatabase("scans.db", MODE_PRIVATE, null);
     db.execSQL(
-        "CREATE TABLE IF NOT EXISTS results(endpoint TEXT PRIMARY KEY,txt INTEGER,ns INTEGER,tunnel"
-            + " INTEGER,rtt INTEGER,json TEXT)");
+        "CREATE TABLE IF NOT EXISTS results(endpoint TEXT PRIMARY KEY,txt INTEGER,ns INTEGER,"
+            + "tunnel INTEGER,rtt INTEGER,json TEXT)");
     db.execSQL("CREATE INDEX IF NOT EXISTS results_all ON results(tunnel,rtt)");
-    db.execSQL("CREATE INDEX IF NOT EXISTS results_txt ON results(tunnel,txt,rtt)");
-    db.execSQL("CREATE INDEX IF NOT EXISTS results_ns ON results(tunnel,ns,rtt)");
-    db.execSQL("CREATE INDEX IF NOT EXISTS results_txt_ns ON results(tunnel,txt,ns,rtt)");
     return db;
   }
 
-  static void clear(Context c) {
-    synchronized (DB_LOCK) {
-      try (SQLiteDatabase db = db(c)) {
-        db.delete("results", null, null);
-      }
-    }
-    scanned = 0;
-    working = 0;
-    responding = 0;
-    synchronized (recent) {
-      recent.clear();
-    }
-  }
-
-  static final String[] CHECKS = {"NS", "TXT", "RND", "DPI", "EDNS", "NXD", "E2E"};
-
-  static String status(JSONObject row, String name) {
-    JSONObject caps = row.optJSONObject("capabilities");
-    if (caps != null) {
-      JSONObject check = caps.optJSONObject(name);
-      return check == null ? "untested" : check.optString("status", "untested");
-    }
-    if ("E2E".equals(name)) return row.optBoolean("tunnel") ? "pass" : "fail";
-    if ("NS".equals(name)) return row.optBoolean("ns_a") ? "pass" : "fail";
-    return "untested";
-  }
-
-  static boolean matches(JSONObject row, String[] required, boolean requireTunnel) {
-    if (requireTunnel && !row.optBoolean("tunnel")) return false;
-    for (String check : required) if (!"pass".equals(status(row, check))) return false;
-    return true;
-  }
-
-  static String export(Context c, String[] required, boolean tunnel, int limit)
-      throws Exception {
-    StringBuilder b = new StringBuilder();
-    writeExport(c, required, tunnel, (s) -> {
-      if (b.length() + s.length() > limit)
-        throw new IOException("Result list is too large for clipboard; use Export list");
-      b.append(s);
-    });
-    return b.toString();
-  }
-
   interface LineWriter {
-    void write(String s) throws Exception;
+    void write(String line) throws Exception;
   }
 
-  static void writeExport(Context c, String[] required, boolean tunnel, LineWriter writer)
-      throws Exception {
-    synchronized (DB_LOCK) {
-      try (SQLiteDatabase db = db(c);
-           Cursor cursor = db.rawQuery("SELECT endpoint,json FROM results ORDER BY CASE WHEN rtt>0 THEN rtt ELSE 999999 END ASC", null)) {
-        while (cursor.moveToNext()) {
-          JSONObject row;
-          try { row = new JSONObject(cursor.getString(1)); } catch (JSONException ex) { continue; }
-          if (!matches(row, required, tunnel) || !row.optBoolean("responding")) continue;
-          String endpoint = cursor.getString(0);
-          if (endpoint.endsWith(":53")) {
-            endpoint = endpoint.substring(0, endpoint.length() - 3);
-            if (endpoint.startsWith("[")) endpoint = endpoint.substring(1, endpoint.length() - 1);
-          }
-          writer.write(endpoint + "\n");
+  static void writeExport(Context context, LineWriter writer) throws Exception {
+    try (SQLiteDatabase db = db(context);
+        Cursor rows =
+            db.rawQuery(
+                "SELECT endpoint FROM results WHERE tunnel=1 ORDER BY rtt,endpoint", null)) {
+      while (rows.moveToNext()) {
+        String endpoint = rows.getString(0);
+        if (endpoint.endsWith(":53")) {
+          endpoint = endpoint.substring(0, endpoint.length() - 3);
+          if (endpoint.startsWith("[")) endpoint = endpoint.substring(1, endpoint.length() - 1);
         }
+        writer.write(endpoint + "\n");
       }
     }
   }
 
-  static String display(Context c, String[] required) {
-    StringBuilder b = new StringBuilder();
+  static java.util.List<String> bestNewResolvers(
+      Context context, java.util.Set<String> existing, int limit) {
+    java.util.List<String> selected = new java.util.ArrayList<>();
     synchronized (DB_LOCK) {
-      try (SQLiteDatabase db = db(c);
-           Cursor cursor = db.rawQuery("SELECT endpoint,rtt,json FROM results WHERE rtt>0 ORDER BY rtt ASC", null)) {
-        int shown = 0;
-        while (cursor.moveToNext() && shown < 150) {
-          JSONObject row;
-          try { row = new JSONObject(cursor.getString(2)); } catch (JSONException ex) { continue; }
-          if (!matches(row, required, false)) continue;
-          b.append(cursor.getString(0)).append("  ");
-          long rtt = cursor.getLong(1);
-          b.append(rtt > 0 ? rtt + " ms" : "RTT —");
-          if (row.optBoolean("udp")) b.append(" UDP");
-          if (row.optBoolean("tcp")) b.append(" TCP");
-          b.append("\n");
-          for (String name : CHECKS) {
-            String state = status(row, name);
-            b.append(name).append(" ").append("pass".equals(state) ? "✓" : "fail".equals(state) ? "✗" : "—").append("  ");
-            if ("EDNS".equals(name)) {
-              JSONObject caps = row.optJSONObject("capabilities");
-              JSONObject edns = caps == null ? null : caps.optJSONObject("EDNS");
-              if (edns != null && edns.optInt("txt_bytes") > 0) b.append(edns.optInt("txt_bytes")).append("B  ");
-            }
-          }
-          if (row.has("error")) b.append("\n").append(row.optString("error"));
-          b.append("\n\n");
-          shown++;
+      try (SQLiteDatabase db = db(context);
+          Cursor rows =
+              db.rawQuery(
+                  "SELECT endpoint FROM results WHERE tunnel=1 ORDER BY rtt,endpoint", null)) {
+        while (existing.size() < limit && rows.moveToNext()) {
+          String endpoint = rows.getString(0);
+          if (existing.add(endpoint)) selected.add(endpoint);
         }
       }
     }
-    return b.toString();
+    return selected;
+  }
+
+  static String display(Context context) {
+    StringBuilder output = new StringBuilder();
+    synchronized (DB_LOCK) {
+      try (SQLiteDatabase db = db(context);
+          Cursor rows =
+              db.rawQuery(
+                  "SELECT endpoint,rtt,json FROM results WHERE tunnel=1 ORDER BY rtt,endpoint LIMIT"
+                      + " 150",
+                  null)) {
+        while (rows.moveToNext()) {
+          output.append(rows.getString(0)).append("  ·  ").append(rows.getLong(1)).append(" ms");
+          JSONObject result = new JSONObject(rows.getString(2));
+          String transport = result.optString("transport");
+          if (!transport.isEmpty()) output.append("  ·  ").append(transport);
+          output.append('\n');
+        }
+      } catch (org.json.JSONException e) {
+        throw new IllegalStateException("Invalid stored scan result", e);
+      }
+    }
+    return output.toString();
   }
 
   @Override
   public int onStartCommand(Intent intent, int flags, int id) {
     if (intent == null) return START_NOT_STICKY;
     if ("STOP".equals(intent.getAction())) {
-      if (engine != null) engine.stop();
+      pause();
       return START_NOT_STICKY;
     }
     if (running) return START_NOT_STICKY;
     startForeground(2, TunnelService.notification(this, "MultiDNS resolver scan", 2));
+    paused = false;
     running = true;
-    state = "Scanning";
-    engine = Mobile.newEngine();
-    String options = intent.getStringExtra("options");
-    boolean resume = intent.getBooleanExtra("resume", false);
-    android.content.SharedPreferences prefs = getSharedPreferences("scan-progress", 0);
+    state = "Preparing";
+    new Thread(() -> runScan(intent), "multidns-scanner").start();
+    return START_NOT_STICKY;
+  }
+
+  private void runScan(Intent intent) {
+    File snapshot = null;
     try {
-      Mobile.validateScan(options);
-      long validatedTotal = Mobile.scanTotal(options);
-      JSONObject parsed = new JSONObject(options);
-      String fingerprint =
-          android.util.Base64.encodeToString(
-              java.security.MessageDigest.getInstance("SHA-256")
-                  .digest(options.getBytes(StandardCharsets.UTF_8)),
-              android.util.Base64.NO_WRAP);
-      if (resume && !fingerprint.equals(prefs.getString("fingerprint", "")))
-        throw new Exception("Scan settings changed. Start a new scan instead.");
-      nextIndex = resume ? prefs.getLong("next", 0) : 0;
-      if (nextIndex < 0 || nextIndex > validatedTotal) throw new Exception("Invalid saved checkpoint");
-      completed.clear();
-      total = validatedTotal;
-      parsed.put("resume_at", nextIndex);
-      options = parsed.toString();
-      prefs.edit().putString("fingerprint", fingerprint).putLong("next", nextIndex).apply();
-    } catch (Exception e) {
-      state = e.getMessage();
-      running = false;
-      stopSelf();
-      return START_NOT_STICKY;
-    }
-    if (!resume) clear(this);
-    else {
-      synchronized (DB_LOCK) {
-        try (SQLiteDatabase db = db(this);
-             Cursor cursor = db.rawQuery("SELECT COUNT(*), COALESCE(SUM(tunnel),0), COALESCE(SUM(CASE WHEN rtt>0 THEN 1 ELSE 0 END),0) FROM results", null)) {
-          if (cursor.moveToFirst()) { scanned = cursor.getLong(0); working = cursor.getLong(1); responding = cursor.getLong(2); }
+      String options = intent.getStringExtra("options");
+      boolean resume = intent.getBooleanExtra("resume", false);
+      snapshot = File.createTempFile("scan-targets-", ".txt", getCacheDir());
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      digest.update(options.getBytes(StandardCharsets.UTF_8));
+      Uri source = intent.getData();
+      try (InputStream input =
+              source == null
+                  ? openFileInput("scan-targets.txt")
+                  : getContentResolver().openInputStream(source);
+          OutputStream output = new FileOutputStream(snapshot)) {
+        if (input == null) throw new IOException("Unable to open the target list");
+        byte[] buffer = new byte[65536];
+        int n;
+        while (!paused && (n = input.read(buffer)) != -1) {
+          output.write(buffer, 0, n);
+          digest.update(buffer, 0, n);
         }
       }
-    }
-    final String scanOptions = options;
-    new Thread(
-            () -> {
+      if (paused) {
+        state = "Paused";
+        return;
+      }
+      String fingerprint =
+          android.util.Base64.encodeToString(digest.digest(), android.util.Base64.NO_WRAP);
+      SharedPreferences prefs = getSharedPreferences("scan-progress", 0);
+      if (resume && !fingerprint.equals(prefs.getString("fingerprint", ""))) {
+        throw new IOException("Targets or settings changed. Start a new scan.");
+      }
+      JSONObject parsed = new JSONObject(options);
+      parsed.put("resume_at", resume ? prefs.getLong("next", 0) : 0);
+      Engine scan = Mobile.newEngine();
+      engine = scan;
+      if (paused) {
+        state = "Paused";
+        return;
+      }
+      state = "Scanning";
+      try (ScanResults results = new ScanResults(prefs, fingerprint, resume)) {
+        scan.scanFile(
+            parsed.toString(),
+            snapshot.getAbsolutePath(),
+            fd -> {
+              TunnelService vpn = TunnelService.instance;
+              return vpn == null || vpn.protectFD((int) fd);
+            },
+            message -> {
               try {
-                engine.scan(
-                    scanOptions,
-                    fd -> {
-                      TunnelService vpn = TunnelService.instance;
-                      return vpn == null || vpn.protectFD((int) fd);
-                    },
-                    message -> {
-                      try {
-                        JSONObject r = new JSONObject(message);
-                        synchronized (DB_LOCK) {
-                          try (SQLiteDatabase db = db(this)) {
-                            boolean existed = false;
-                            int previousTunnel = 0;
-                            boolean previousResponding = false;
-                            try (Cursor previous = db.rawQuery("SELECT tunnel,rtt FROM results WHERE endpoint=?", new String[] {r.getString("endpoint")})) {
-                              if (previous.moveToFirst()) {
-                                existed = true;
-                                previousTunnel = previous.getInt(0);
-                                previousResponding = previous.getLong(1) > 0;
-                              }
-                            }
-                            ContentValues values = new ContentValues();
-                            values.put("endpoint", r.getString("endpoint"));
-                            values.put("txt", r.optBoolean("txt") ? 1 : 0);
-                            values.put("ns", r.optBoolean("ns_a") ? 1 : 0);
-                            values.put("tunnel", r.optBoolean("tunnel") ? 1 : 0);
-                            values.put("rtt", r.optLong("rtt_ms"));
-                            values.put("json", message);
-                            if (db.insertWithOnConflict("results", null, values, SQLiteDatabase.CONFLICT_REPLACE) < 0)
-                              throw new IOException("Result insert failed");
-                            if (!existed) scanned++;
-                            working += (r.optBoolean("tunnel") ? 1 : 0) - previousTunnel;
-                            responding += (r.optLong("rtt_ms") > 0 ? 1 : 0) - (previousResponding ? 1 : 0);
-                          }
-                        }
-                        synchronized (completed) {
-                          long index = r.optLong("index");
-                          completed.add(index);
-                          while (completed.remove(nextIndex)) nextIndex++;
-                          getSharedPreferences("scan-progress", 0)
-                              .edit()
-                              .putLong("next", nextIndex)
-                              .apply();
-                        }
-                      } catch (Exception e) {
-                        state = "Storage error: " + e.getMessage();
-                        engine.stopScan();
-                      }
-                    });
-                if (state.equals("Scanning")) state = "Completed";
+                results.accept(new JSONObject(message), message);
               } catch (Exception e) {
-                state = "Stopped: " + e.getMessage();
-              } finally {
+                state = "Storage error: " + e.getMessage();
+                scan.stopScan();
+              }
+            });
+      }
+      if (state.equals("Scanning")) {
+        if (!paused) prefs.edit().putBoolean("complete", true).apply();
+        state = paused ? "Paused" : "Completed";
+      }
+    } catch (Exception e) {
+      if (!state.startsWith("Storage error"))
+        state = paused ? "Paused" : "Scan failed: " + e.getMessage();
+    } finally {
+      if (snapshot != null) snapshot.delete();
+      engine = null;
+      new android.os.Handler(getMainLooper())
+          .post(
+              () -> {
+                stopForeground(STOP_FOREGROUND_REMOVE);
                 running = false;
                 stopSelf();
-              }
-            },
-            "multidns-scanner")
-        .start();
-    return START_NOT_STICKY;
+              });
+    }
+  }
+
+  private final class ScanResults implements AutoCloseable {
+    private final SQLiteDatabase database = db(ScannerService.this);
+    private final SharedPreferences prefs;
+    private final String fingerprint;
+    private final java.util.ArrayList<ContentValues> verified = new java.util.ArrayList<>();
+    private boolean fresh;
+    private long next, found, lastWrite;
+
+    ScanResults(SharedPreferences prefs, String fingerprint, boolean resume) {
+      this.prefs = prefs;
+      this.fingerprint = fingerprint;
+      fresh = !resume;
+      next = resume ? prefs.getLong("next", 0) : 0;
+      if (resume) {
+        synchronized (DB_LOCK) {
+          try (Cursor rows =
+              database.rawQuery("SELECT COUNT(*) FROM results WHERE tunnel=1", null)) {
+            if (rows.moveToFirst()) found = rows.getLong(0);
+          }
+        }
+        scanned = next;
+        working = found;
+      }
+    }
+
+    void accept(JSONObject result, String json) throws Exception {
+      if (result.getLong("index") != next) throw new IOException("Unexpected scan result index");
+      if (result.optBoolean("tunnel")) {
+        ContentValues values = new ContentValues();
+        values.put("endpoint", result.getString("endpoint"));
+        values.put("txt", 1);
+        values.put("ns", result.optBoolean("ns_a") ? 1 : 0);
+        values.put("tunnel", 1);
+        values.put("rtt", result.getLong("rtt_ms"));
+        values.put("json", json);
+        verified.add(values);
+      }
+      next++;
+      if (fresh
+          || verified.size() >= 64
+          || android.os.SystemClock.elapsedRealtime() - lastWrite >= 1000) flush();
+      scanned = next;
+      working = found + verified.size();
+    }
+
+    void flush() {
+      if (fresh || !verified.isEmpty()) {
+        synchronized (DB_LOCK) {
+          database.beginTransaction();
+          try {
+            if (fresh) database.delete("results", null, null);
+            for (ContentValues values : verified) {
+              if (database.insertWithOnConflict(
+                      "results", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                  != -1) found++;
+            }
+            database.setTransactionSuccessful();
+          } finally {
+            database.endTransaction();
+          }
+        }
+        verified.clear();
+        fresh = false;
+      }
+      prefs
+          .edit()
+          .putString("fingerprint", fingerprint)
+          .putLong("next", next)
+          .putBoolean("complete", false)
+          .apply();
+      lastWrite = android.os.SystemClock.elapsedRealtime();
+    }
+
+    @Override
+    public void close() {
+      try {
+        if (!fresh && !state.startsWith("Storage error")) flush();
+      } finally {
+        database.close();
+      }
+    }
+  }
+
+  private void pause() {
+    paused = true;
+    Engine scan = engine;
+    if (scan != null) scan.stop();
   }
 
   @Override
   public void onDestroy() {
-    if (engine != null) engine.stop();
+    pause();
     super.onDestroy();
   }
 

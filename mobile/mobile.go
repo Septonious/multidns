@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/Septonious/multidns/core"
+	"io"
 	"net"
+	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -100,7 +103,7 @@ func (e *Engine) Stop() {
 	e.stopped = true
 	cancel, c, l := e.startCancel, e.client, e.listener
 	latencyCancel := e.latencyCancel
- scanCancel := e.scanCancel
+	scanCancel := e.scanCancel
 	e.startCancel, e.client, e.listener = nil, nil, nil
 	e.generation++
 	e.mu.Unlock()
@@ -110,7 +113,9 @@ func (e *Engine) Stop() {
 	if latencyCancel != nil {
 		latencyCancel()
 	}
- if scanCancel!=nil{scanCancel()}
+	if scanCancel != nil {
+		scanCancel()
+	}
 	if l != nil {
 		l.Close()
 	}
@@ -145,13 +150,29 @@ func (e *Engine) SetDiagnostics(enabled bool) {
 	}
 }
 func (e *Engine) Scan(options string, protector Protector, events Events) error {
+	return e.scan(options, nil, protector, events)
+}
+
+func (e *Engine) ScanFile(options, path string, protector Protector, events Events) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return e.scan(options, file, protector, events)
+}
+
+func (e *Engine) scan(options string, input io.Reader, protector Protector, events Events) error {
 	var o core.ScanOptions
 	if err := json.Unmarshal([]byte(options), &o); err != nil {
 		return err
 	}
 	e.mu.Lock()
-	if e.stopped{e.mu.Unlock();return context.Canceled}
- if e.scanCancel != nil {
+	if e.stopped {
+		e.mu.Unlock()
+		return context.Canceled
+	}
+	if e.scanCancel != nil {
 		e.mu.Unlock()
 		return fmt.Errorf("scan already running")
 	}
@@ -159,8 +180,16 @@ func (e *Engine) Scan(options string, protector Protector, events Events) error 
 	e.scanCancel = cancel
 	e.mu.Unlock()
 	defer func() { cancel(); e.mu.Lock(); e.scanCancel = nil; e.mu.Unlock() }()
-	return core.Scan(ctx, o, protector, func(r core.ScanResult) { events.OnEvent(r.JSON()) })
+	if input == nil {
+		input = strings.NewReader(o.Ranges)
+	}
+	return core.ScanTargets(ctx, o, input, protector, func(r core.ScanResult) {
+		if events != nil {
+			events.OnEvent(r.JSON())
+		}
+	})
 }
+
 func (e *Engine) StopScan() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -181,8 +210,12 @@ func (e *Engine) TestLatency(profile string, events Events) error {
 		cancel()
 		return context.Canceled
 	}
-	if e.latencyCancel!=nil{e.mu.Unlock();cancel();return fmt.Errorf("latency test already running")}
- e.latencyCancel = cancel
+	if e.latencyCancel != nil {
+		e.mu.Unlock()
+		cancel()
+		return fmt.Errorf("latency test already running")
+	}
+	e.latencyCancel = cancel
 	e.mu.Unlock()
 	defer func() { cancel(); e.mu.Lock(); e.latencyCancel = nil; e.mu.Unlock() }()
 	c, err := core.NewClientContext(ctx, p, nil)
@@ -201,20 +234,24 @@ func (e *Engine) TestLatency(profile string, events Events) error {
 
 func NormalizeResolver(endpoint string) (string, error) { return core.Endpoint(endpoint) }
 
-func ValidateScan(options string)error{
- var o core.ScanOptions
- if err:=json.Unmarshal([]byte(options),&o);err!=nil{return err}
- return core.ValidateScan(o)
+func ValidateScan(options string) error {
+	var o core.ScanOptions
+	if err := json.Unmarshal([]byte(options), &o); err != nil {
+		return err
+	}
+	return core.ValidateScan(o)
 }
 
-func InspectEndpointList(input string)string{
- b,_:=json.Marshal(core.InspectEndpointList(input))
- return string(b)
+func InspectEndpointList(input string) string {
+	b, _ := json.Marshal(core.InspectEndpointList(input))
+	return string(b)
 }
 
-func ScanTotal(options string)(int64,error){
- var o core.ScanOptions
- if err:=json.Unmarshal([]byte(options),&o);err!=nil{return 0,err}
- n,e:=core.ScanTotal(o)
- return int64(n),e
+func ScanTotal(options string) (int64, error) {
+	var o core.ScanOptions
+	if err := json.Unmarshal([]byte(options), &o); err != nil {
+		return 0, err
+	}
+	n, e := core.ScanTotal(o)
+	return int64(n), e
 }

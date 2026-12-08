@@ -32,7 +32,7 @@ func TestCIDRInventoryPreflight(t *testing.T){
  if e:=Scan(ctx,o,nil,func(r ScanResult){t.Error("canceled scan emitted")});e!=context.Canceled{t.Fatal(e)}
  o.ResumeAt=0
  o.Ranges="192.0.2.0/24";o.Checks=[]string{"NS","E2E"}
- if e:=ValidateScan(o);e==nil{t.Fatal("detailed diagnostics accepted CIDR")}
+ if n,e:=ScanTotal(o);e!=nil||n!=256{t.Fatal(n,e)}
 }
 func TestNSInventoryOrdinaryDNSOnly(t *testing.T){
  var unexpected atomic.Int64

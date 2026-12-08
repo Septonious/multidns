@@ -40,6 +40,29 @@ Android app selection is VPN-wide: include only selected apps, or exclude select
 Excluded apps bypass all destination rules because their traffic never enters the VPN.
 This is the explicit precedence model, not a promise of undocumented ITOM behavior.
 
+## Scanner
+
+In Android, paste IP addresses, CIDRs, and start–end ranges into **Scan**, or
+choose a text file. The scanner uses the selected server profile to authenticate
+each E2E probe, tries UDP first, and can retry over TCP. Pause and resume use the
+same target list and settings. The screen shows the fastest 150 verified results.
+Export writes every verified endpoint.
+
+On Linux, use a text file, standard input, or repeat `-ranges`. A scanner
+profile needs the tunnel domain and authentication key. It can reuse a VPN
+profile.
+
+```bash
+multidns-scanner-linux-amd64 -profile profile.json -input resolvers.txt -verified-only
+```
+
+Targets can be separated by whitespace, commas, or semicolons. Overlapping ranges
+are merged and expanded as the workers need them. E2E scans have no endpoint-count
+cap. Probes share the four-worker ceiling and the existing 100 ms pacing clock.
+Saved indices follow normalized target order and can be passed to
+`-resume-at` with the same input. Optional controlled fixture diagnostics and
+offline audits are available through the CLI.
+
 ## Builds
 
 Local builds are saved in [`dist/`](dist/): the Android debug APK and Linux
