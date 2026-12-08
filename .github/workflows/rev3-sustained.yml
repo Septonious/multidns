@@ -1,0 +1,47 @@
+name: Rev3 sustained DNS qualification
+on:
+  push:
+    branches: [transport-v3-dns-qualification]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  controlled:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        duration: [15, 60]
+        phase: [upload, download, duplex]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Record exact runtime provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf '%s\n' '74dc6177e66d0ac54a7944339fcfbaacae4041fb' > evidence/runtime-source
+          git rev-parse HEAD > evidence/qualification-source
+          git diff --name-only '74dc6177e66d0ac54a7944339fcfbaacae4041fb' HEAD > evidence/test-only-diff
+          test "$(wc -l < evidence/test-only-diff)" = 3
+          grep -Fx core/rev3_sustained_test.go evidence/test-only-diff
+          grep -Fx .github/workflows/rev3-sustained.yml evidence/test-only-diff
+          grep -Fx docs/REV3_SUSTAINED_QUALIFICATION.md evidence/test-only-diff
+      - name: Repeated controlled receiver delivery
+        shell: bash
+        env:
+          MULTIDNS_SUSTAINED_SECONDS: ${{ matrix.duration }}
+          MULTIDNS_SUSTAINED_PHASE: ${{ matrix.phase }}
+        run: |
+          set -o pipefail
+          go test -race -v -count=2 -timeout=240s -run '^TestRev3SustainedLocal$' ./core | tee evidence/results.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rev3-sustained-${{ matrix.phase }}-${{ matrix.duration }}-${{ github.sha }}
+          path: evidence/

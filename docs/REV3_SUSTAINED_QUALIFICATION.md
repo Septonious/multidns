@@ -1,0 +1,5 @@
+# Test-only sustained Rev3 RC2 qualification
+
+Runtime source 74dc6177e66d0ac54a7944339fcfbaacae4041fb, no production files changed. Six cells (15/60 seconds, upload/download/duplex), two repetitions each. Fifteen independent loopback DNS forwarding paths with 25–55 ms injected delays and a separate authoritative listener. Existing default global 500 QPS / 40 per path and wire limits, no changes to production pacing. The 60-second duplex cell injects one local path outage for five seconds and requires an observed drop and subsequent reply.
+
+Independent sink readers verify sequence and full record content; only records delivered in the declared window count as goodput. Full byte conservation including drain, interactive echo continuity, and actual physical request ceilings are functional gates. Loaded RTT and throughput targets are separately reported; do not promote a functional pass into performance acceptance. No external traffic or public resolver test. Local ephemeral forwarding listeners complement the actual packaged UDP/53 dnsmasq smoke in the RC2 build workflow. Real mobile validation still required.
