@@ -1,0 +1,38 @@
+name: Rev3 isolated settings matrix
+on:
+  push:
+    branches: [transport-v3-dns-matrix]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  screen:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 9
+      matrix:
+        profile: [control, byte-only, rate-only, medium, high, high-low-queue]
+        phase: [upload, download, duplex]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Record source and run loopback-only matrix
+        env:
+          MULTIDNS_SUSTAINED_SECONDS: '15'
+          MULTIDNS_SUSTAINED_PHASE: ${{ matrix.phase }}
+          MULTIDNS_MATRIX_PROFILE: ${{ matrix.profile }}
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/test-source
+          printf '%s\n' 74dc6177e66d0ac54a7944339fcfbaacae4041fb > evidence/runtime-source
+          go test -race -v -count=2 -timeout=180s -run '^TestRev3SustainedLocal$' ./core | tee evidence/results.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-${{ matrix.profile }}-${{ matrix.phase }}
+          path: evidence/

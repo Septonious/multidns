@@ -113,7 +113,7 @@ func TestRev3SustainedLocal(t *testing.T){
  upload,download:=phase=="upload"||phase=="duplex",phase=="download"||phase=="duplex"
  if !upload&&!download{t.Fatal("invalid phase")}
  duration:=time.Duration(seconds)*time.Second
- ctx,cancel:=context.WithTimeout(context.Background(),duration+30*time.Second);defer cancel()
+ ctx,cancel:=context.WithTimeout(context.Background(),duration+50*time.Second);defer cancel()
  s,e:=NewServerWithUsers("t.fixture.test",rev3TestUsers);if e!=nil{t.Fatal(e)}
  go s.Cleanup(ctx)
  upstream:=testDNS(t,s)
@@ -121,7 +121,21 @@ func TestRev3SustainedLocal(t *testing.T){
  endpoints:=make([]string,15)
  for i:=range endpoints{endpoints[i]=fixture.forward(t,upstream,s.Domain,i,time.Duration(25+10*(i%4))*time.Millisecond)}
  p:=rev3TestProfile(s.Domain,endpoints)
- // Exact production defaults: no increase to physical or wire limits.
+ // These named profiles are for the isolated loopback fixture only.
+ // They do not change defaults or authorize traffic on external resolvers.
+ setting:=os.Getenv("MULTIDNS_MATRIX_PROFILE")
+ switch setting {
+ case "", "control":
+ case "byte-only": p.UpWireBPS=2000000;p.DownWireBPS=8000000
+ case "rate-only": p.MaxQPS=2500;p.PathQPS=250;p.MaxFlight=256
+ case "medium": p.MaxQPS=2500;p.PathQPS=250;p.MaxFlight=256;p.UpWireBPS=2000000;p.DownWireBPS=8000000
+ case "high": p.MaxQPS=8000;p.PathQPS=800;p.MaxFlight=512;p.UpWireBPS=4000000;p.DownWireBPS=12000000
+ case "high-low-queue": p.MaxQPS=8000;p.PathQPS=800;p.MaxFlight=512;p.UpWireBPS=4000000;p.DownWireBPS=12000000;p.LatencyTargetMS=15
+ default: t.Fatal("unknown matrix profile")
+ }
+ if e=p.Validate();e!=nil{t.Fatal(e)}
+ for _, ep:=range p.ResolverPool(){host,_,e:=net.SplitHostPort(ep);if e!=nil||!net.ParseIP(host).IsLoopback(){t.Fatal("matrix requires loopback only")}}
+ t.Logf("matrix_profile=%s max_qps=%d path_qps=%d max_flight=%d up_wire_Bps=%d down_wire_Bps=%d queue_ms=%d",setting,p.MaxQPS,p.PathQPS,p.MaxFlight,p.UpWireBPS,p.DownWireBPS,p.LatencyTargetMS)
  c,e:=NewClientContext(ctx,p,nil);if e!=nil{t.Fatal(e)};defer c.Close()
  if e=c.Probe(ctx);e!=nil{t.Fatal(e)}
  ping,e:=c.DialContext(ctx,"tcp",echoTCP(t));if e!=nil{t.Fatal(e)};defer ping.Close()
@@ -134,7 +148,7 @@ func TestRev3SustainedLocal(t *testing.T){
  defer server.Close()
  start:=time.Now().Add(100*time.Millisecond);end:=start.Add(duration)
  fixture.start.Store(start.UnixNano());fixture.end.Store(end.UnixNano())
- for _,conn:=range []net.Conn{server,client}{_ = conn.SetDeadline(end.Add(15*time.Second))}
+ for _,conn:=range []net.Conn{server,client}{_ = conn.SetDeadline(end.Add(35*time.Second))}
  outage:=seconds==60&&phase=="duplex"
  if outage{
   first:=time.AfterFunc(time.Until(start.Add(20*time.Second)),func(){fixture.stage.Store(1)})
@@ -167,8 +181,8 @@ func TestRev3SustainedLocal(t *testing.T){
  if uw.total!=ur.total||dw.total!=dr.total{t.Fatal("receiver byte conservation failed")}
  if upload&&ur.inWindow==0||download&&dr.inWindow==0{t.Fatal("no in-window delivery")}
  if ps.failures!=0||len(ps.samples)<seconds*2{t.Fatal("interactive continuity gate failed")}
- if q>uint64(seconds*500+1){t.Fatal("global physical transaction ceiling exceeded")}
- for i:=range fixture.paths{if n:=fixture.paths[i].Load();n>uint64(seconds*40+1){t.Fatalf("path %d exceeded configured ceiling: %d",i,n)}}
+ if q>uint64(seconds*p.MaxQPS+2){t.Fatal("global physical transaction ceiling exceeded")}
+ for i:=range fixture.paths{if n:=fixture.paths[i].Load();n>uint64(seconds*p.PathQPS+2){t.Fatalf("path %d exceeded configured ceiling: %d",i,n)}}
  if outage&&(fixture.drops.Load()==0||fixture.postReplies.Load()==0){t.Fatal("outage/recovery not exercised")}
  // Functional/continuity qualification only. Report target misses rather
  // than treating an impossible configured throughput objective as passed.

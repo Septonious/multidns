@@ -1,0 +1,3 @@
+# RC2 isolated settings screening
+
+Runtime: 74dc6177e66d0ac54a7944339fcfbaacae4041fb. All settings are scoped to synthetic loopback forwarding listeners, not third-party DNS services or production profiles. Compare control, byte-only, rate-only and three joint profiles with the same 15 paths, delays, record integrity, receiver window and interactive echo. Two 15s repetitions of each directional and duplex workload. Capture actual physical queries and byte counts. Reconfirm promising settings with 60s workloads and an outage, compare against the control, and do not infer capacity of any external resolver from local results. No production code change in this checkpoint.
