@@ -48,6 +48,7 @@ type Stats struct {
 	Streams    int64  `json:"streams"`
 }
 type Client struct {
+	readGuard receiveGuard
 	rev4Mu sync.Mutex
 	rev4 *rev4ClientSession
 	rev4Starting chan struct{}
@@ -172,6 +173,9 @@ func NewClientContext(parent context.Context, p Profile, protector Protector) (*
 	if p.Adaptive || p.Automatic {
 		go c.maintain()
 	}
+	if p.ProtocolVersion == 4 {
+		go c.maintainRev4Session()
+	}
 	return c, nil
 }
 func (c *Client) Close() {
@@ -190,6 +194,7 @@ func (c *Client) StatsJSON() string {
 	c.adaptiveMu.Lock()
 	spares := append([]string(nil), c.spares...)
 	queued := len(c.admissions)
+	guard := c.readGuard.snapshot(c.receiveLimitLocked())
 	oldestMS := 0.0
 	for _, a := range c.admissions {
 		oldestMS = max(oldestMS, float64(time.Since(a.started).Microseconds())/1000)
@@ -202,7 +207,8 @@ func (c *Client) StatsJSON() string {
 		Spares    []string         `json:"spares"`
 		Queued    int              `json:"admission_queued"`
 		OldestMS  float64          `json:"oldest_admission_ms"`
-	}{c.Stats(), c.groupsSnapshot(), c.healthSnapshot(), spares, queued, oldestMS})
+		ReceiveGuard receiveGuardStats `json:"receive_guard"`
+	}{c.Stats(), c.groupsSnapshot(), c.healthSnapshot(), spares, queued, oldestMS, guard})
 	return string(b)
 }
 func freshNonce() uint64 {

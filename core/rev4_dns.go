@@ -11,7 +11,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion = "4.0.0-rc10"
+const TransportVersion = "4.0.0-rc11"
 const rev4RPCHeader = 13
 const rev4HelloLabel = "h4"
 const rev4DataLabel = "r4"
@@ -56,7 +56,7 @@ func rev4DNSReply(m *dns.Msg,question string)([]byte,error) {
   t,ok:=rr.(*dns.TXT);if !ok||!strings.EqualFold(t.Hdr.Name,question)||t.Hdr.Class!=dns.ClassINET{continue}
   if raw!=nil{return nil,errRev4Packet}
   var e error;raw,e=base64.RawStdEncoding.DecodeString(strings.Join(t.Txt,""))
-  if e!=nil||len(raw)==0||len(raw)>wire.MaxPlaintext+wire.V3Overhead{return nil,errRev4Packet}
+  if e!=nil||len(raw)==0||len(raw)>wire.MaxPlaintext+wire.Overhead{return nil,errRev4Packet}
  }
  if raw==nil{return nil,errRev4Packet}
  return raw,nil
@@ -66,11 +66,11 @@ func rev4DNSReply(m *dns.Msg,question string)([]byte,error) {
 // consuming session replay state. The previous codec remains the V1 control.
 func capacityQuery(p Profile,op byte,size int)(*dns.Msg,error) {
  if p.ProtocolVersion!=4{return query(frame{Op:op,Data:make([]byte,size)},p)}
- return rev4DNSQuery(p.Domain,rev4DataLabel,make([]byte,wire.V3Overhead+rev4RPCHeader+size))
+ return rev4DNSQuery(p.Domain,rev4DataLabel,make([]byte,wire.Overhead+rev4RPCHeader+size))
 }
 func capacityResponse(q *dns.Msg,p Profile,size int)*dns.Msg {
  if p.ProtocolVersion!=4{return response(q,frame{Op:opRead,Data:make([]byte,size)},p.Key)}
- return responsePacket(q,make([]byte,wire.V3Overhead+size))
+ return responsePacket(q,make([]byte,wire.Overhead+size))
 }
 
 func encodeRev4RPC(f frame) []byte {

@@ -1,4 +1,4 @@
-name: Rev4 RC10 qualification
+name: Rev4 RC11 qualification
 on:
   push:
     branches: [transport-rev4]
@@ -18,7 +18,7 @@ jobs:
           go-version: '1.27.1'
       - run: go version && go mod verify
       - run: go test -mod=readonly -race -count=1 -timeout=180s ./transport/...
-      - run: go test -mod=readonly -race -count=3 -timeout=180s ./core -run '^TestRev4'
+      - run: go test -mod=readonly -race -v -count=3 -timeout=180s ./core -run '^TestRev4'
       - run: go test -mod=readonly -race -count=1 -timeout=300s -p=1 ./...
       - run: go vet -mod=readonly ./...
       - run: |
@@ -38,8 +38,8 @@ jobs:
           install -m 644 deploy/multidns.service dist/
           git rev-parse HEAD > dist/SOURCE_COMMIT
           go version > dist/GO_VERSION
-          printf 'Rev4 RC10 field candidate; physical qualification pending.\n' > dist/STATUS
-          cp docs/REV4_RC10.md docs/REV4_RC10_PLAN.md dist/
+          printf 'Rev4 RC11 field candidate; physical qualification pending.\n' > dist/STATUS
+          cp docs/REV4_RC10.md docs/REV4_RC10_PLAN.md docs/REV4_RC11.md dist/
           (cd dist && sha256sum multidns* install-rev4 SOURCE_COMMIT GO_VERSION STATUS REV4*.md > SHA256SUMS && sha256sum -c SHA256SUMS)
       - name: Test management selection
         run: sudo bash scripts/test-management.sh dist/multidns-server-linux-amd64 dist/multidns-client-linux-amd64 dist/multidns-server-linux-arm64
@@ -50,7 +50,7 @@ jobs:
           sudo unshare --net bash -c 'ip link set lo up; exec python3 "$1" "$2"' _ "$PWD/scripts/rev4-package-smoke.py" "$PWD/dist"
       - uses: actions/upload-artifact@v4
         with:
-          name: multidns-rev4-rc10-linux-${{ github.sha }}
+          name: multidns-rev4-rc11-linux-${{ github.sha }}
           path: dist/
           if-no-files-found: error
   android:
@@ -92,22 +92,22 @@ jobs:
             done
           done
       - run: |
-          mkdir -p rev4-rc10-android
-          cp android/app/build/outputs/apk/debug/app-debug.apk rev4-rc10-android/multidns-4.0.0-rc10-debug.apk
-          git rev-parse HEAD > rev4-rc10-android/SOURCE_COMMIT
-          go version > rev4-rc10-android/GO_VERSION
-          printf 'Rev4 RC10 field candidate; physical qualification pending.\n' > rev4-rc10-android/STATUS
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs rev4-rc10-android/multidns-4.0.0-rc10-debug.apk > rev4-rc10-android/SIGNATURE.txt
-          (cd rev4-rc10-android && sha256sum multidns-4.0.0-rc10-debug.apk SOURCE_COMMIT GO_VERSION STATUS SIGNATURE.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+          mkdir -p rev4-rc11-android
+          cp android/app/build/outputs/apk/debug/app-debug.apk rev4-rc11-android/multidns-4.0.0-rc11-debug.apk
+          git rev-parse HEAD > rev4-rc11-android/SOURCE_COMMIT
+          go version > rev4-rc11-android/GO_VERSION
+          printf 'Rev4 RC11 field candidate; physical qualification pending.\n' > rev4-rc11-android/STATUS
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs rev4-rc11-android/multidns-4.0.0-rc11-debug.apk > rev4-rc11-android/SIGNATURE.txt
+          (cd rev4-rc11-android && sha256sum multidns-4.0.0-rc11-debug.apk SOURCE_COMMIT GO_VERSION STATUS SIGNATURE.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: multidns-rev4-rc10-android-${{ github.sha }}
-          path: rev4-rc10-android/
+          name: multidns-rev4-rc11-android-${{ github.sha }}
+          path: rev4-rc11-android/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rev4-rc10-android-test-evidence-${{ github.sha }}
+          name: rev4-rc11-android-test-evidence-${{ github.sha }}
           path: |
             android/app/build/reports/lint-results-debug.html
             android/app/build/reports/tests/testDebugUnitTest/

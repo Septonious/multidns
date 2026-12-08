@@ -1,0 +1,113 @@
+package core
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+func TestRev4SharedReceiveGuardModel(t *testing.T) {
+	// Deterministic common-bottleneck model: all paths share 100 useful
+	// concurrent credits. Excess above that incurs 3 ms of queueing per
+	// additional credit. Independent path controllers cannot see this cap.
+	// This is a controller-model test, not a physical-network benchmark.
+	const hard, bdp = 160, 100
+	var g receiveGuard
+	start := time.Unix(1000, 0)
+	totalUseful, tailSamples, maxTail := 0, 0, 0.0
+	for i := 0; i < 3000; i++ {
+		now := start.Add(time.Duration(i)*10*time.Millisecond)
+		limit := g.limit
+		if limit == 0 { limit = hard }
+		excess := float64(max(0, limit-bdp)*3)
+		g.observe(now, now.Add(-time.Duration(75+excess)*time.Millisecond), excess, 30, limit, hard)
+		if i >= 300 {
+			totalUseful += min(limit, bdp)
+			tailSamples++
+			maxTail = max(maxTail, excess)
+		}
+		if g.limit > hard || g.limit < 0 { t.Fatal("credit ceiling violated") }
+	}
+	utilization := float64(totalUseful)/float64(bdp*tailSamples)
+	t.Logf("shared-bottleneck model: baseline excess=180ms, steady-state maximum excess=%.1fms, modeled utilization=%.2f%%, cuts=%d, recoveries=%d", maxTail, utilization*100, g.cuts, g.recoveries)
+	if g.cuts == 0 || g.recoveries == 0 || maxTail > 60 || utilization < .90 {
+		t.Fatal("receive controller failed modeled delay/goodput bounds")
+	}
+}
+
+func TestRev4ReceiveGuardStaleAndQuietEvidence(t *testing.T) {
+	start := time.Unix(1000, 0)
+	g := receiveGuard{limit: 100, lastAdjustment: start}
+	for i := 0; i < 100; i++ {
+		now := start.Add(time.Duration(i)*10*time.Millisecond)
+		g.observe(now, start.Add(-time.Second), 500, 30, 100, 160)
+	}
+	if g.limit != 100 || g.samples != 0 { t.Fatal("stale feedback altered new epoch") }
+	for i := 0; i < 80; i++ {
+		now := start.Add(time.Second+time.Duration(i)*10*time.Millisecond)
+		g.observe(now, now.Add(-10*time.Millisecond), 250, 30, 2, 160)
+	}
+	if g.limit != 100 || g.cuts != 0 { t.Fatal("unloaded latency caused a shared capacity cut") }
+}
+
+func TestRev4ReceiveGuardAdmissionAndNetworkReset(t *testing.T) {
+	p := rev4TestProfile("127.0.0.1:53")
+	c, err := NewClient(p,nil)
+	if err != nil { t.Fatal(err) }
+	defer c.Close()
+	addr := c.groupsSnapshot()[0].Resolvers[0]
+	c.adaptiveMu.Lock()
+	path := c.pathLocked(addr)
+	path.limit, path.rx.limit, path.probeFloor = 64, 32, 75
+	c.readGuard.limit = 24
+	c.leasedReads, c.leasedData = 23, 23
+	if c.pathAvailableLocked(addr,opRead,true) { c.adaptiveMu.Unlock(); t.Fatal("bulk consumed reserved read position") }
+	if !c.pathAvailableLocked(addr,opRead,false) || !c.pathAvailableLocked(addr,opWrite,true) {
+		c.adaptiveMu.Unlock(); t.Fatal("foreground or TX credits were blocked")
+	}
+	c.leasedReads = 24
+	if c.pathAvailableLocked(addr,opRead,false) { c.adaptiveMu.Unlock(); t.Fatal("shared cap exceeded") }
+	// The guard must not consume or fabricate physical credits.
+	c.leasedReads, c.leasedData = 0, 0
+	c.adaptiveMu.Unlock()
+	c.ResetSockets()
+	c.adaptiveMu.Lock()
+	defer c.adaptiveMu.Unlock()
+	if c.receiveLimitLocked() != cap(c.readSlots) || path.probeFloor != 0 {
+		t.Fatal("old network baseline retained")
+	}
+}
+
+func TestRev4IdleSessionKeepalive(t *testing.T) {
+	server := rev4TestServer(t)
+	p := rev4TestProfile(testDNS(t,server))
+	c,err := NewClient(p,nil)
+	if err != nil { t.Fatal(err) }
+	defer c.Close()
+	now:=time.Now()
+	if err=c.keepRev4Session(now);err!=nil { t.Fatal(err) }
+	server.rev4.mu.Lock()
+	n:=len(server.rev4.sessions)
+	server.rev4.mu.Unlock()
+	if n!=0 { t.Fatal("idle scanner allocated an authenticated session") }
+	ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second)
+	defer cancel()
+	if err=c.Probe(ctx);err!=nil {t.Fatal(err)}
+	c.rev4Mu.Lock()
+	s:=c.rev4
+	c.rev4Mu.Unlock()
+	server.rev4.mu.Lock()
+	v:=server.rev4.sessions[s.id]
+	server.rev4.mu.Unlock()
+	if v==nil {t.Fatal("missing server session")}
+	v.mu.Lock()
+	v.last=now.Add(-4*time.Minute)
+	v.mu.Unlock()
+	s.lastReply.Store(now.Add(-2*time.Minute).UnixNano())
+	if err=c.keepRev4Session(time.Now());err!=nil {t.Fatal(err)}
+	server.pruneRev4(time.Now().Add(2*time.Minute))
+	server.rev4.mu.Lock()
+	got:=server.rev4.sessions[s.id]
+	server.rev4.mu.Unlock()
+	if got!=v {t.Fatal("idle keepalive did not preserve session identity")}
+}

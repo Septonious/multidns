@@ -8,6 +8,7 @@ import (
  "fmt"
  "net"
  "sync"
+ "sync/atomic"
  "time"
 
  "github.com/Septonious/multidns/transport/v3/identity"
@@ -28,6 +29,7 @@ type rev4ClientSession struct {
  send *wire.Sender
  receive *wire.Receiver
  created time.Time
+ lastReply atomic.Int64
 }
 type rev4Request struct {
  session *rev4ClientSession
@@ -95,7 +97,9 @@ func(c *Client) handshakeRev4(ctx context.Context,h *rev4ClientHello)(*rev4Clien
   send,e:=wire.NewSender(keys.Send);if e!=nil{return nil,e}
   receive,e:=wire.NewReceiver(keys.Receive);if e!=nil{return nil,e}
   c.recordTransportSuccess(addr,a)
-  return &rev4ClientSession{id:h.hello.Identity,send:send,receive:receive,created:h.created},nil
+  s:= &rev4ClientSession{id:h.hello.Identity,send:send,receive:receive,created:h.created}
+  s.lastReply.Store(time.Now().UnixNano())
+  return s,nil
  }
  if e=ctx.Err();e!=nil{return nil,e}
  return nil,fmt.Errorf("no resolver completed the authenticated Rev4 handshake")
@@ -132,6 +136,7 @@ func(c *Client) parseRPC(m *dns.Msg,f frame,r *rev4Request)(frame,error){
   data,e:=r.session.receive.OpenBound(raw,r.binding[:]);if e!=nil{return frame{},e}
   if len(data)==0||data[0]>statusError{return frame{},errRev4Packet}
   r.digest=digest;r.data=data;r.verified=true
+  r.session.lastReply.Store(time.Now().UnixNano())
  }
  f.Data=append([]byte(nil),r.data...);return f,nil
 }
@@ -160,4 +165,33 @@ func(c *Client) measureRev4(ctx context.Context,addr string)ResolverHealth{
  h.Healthy=success>0
  if h.Healthy{h.RTTMS=float64(total.Microseconds())/1000/float64(success)}else{h.Failures=3}
  return h
+}
+
+// An idle VPN may have no live streams. Stateless resolver probes do not
+// refresh its server-side authenticated session. Keep the existing session
+// alive with a bounded ordinary authenticated probe; never allocate a session
+// merely because the scanner or a disconnected health check is running.
+func (c *Client) maintainRev4Session() {
+ ticker := time.NewTicker(30 * time.Second)
+ defer ticker.Stop()
+ for {
+  select {
+  case <-c.ctx.Done():
+   return
+  case now := <-ticker.C:
+   _ = c.keepRev4Session(now)
+  }
+ }
+}
+
+func (c *Client) keepRev4Session(now time.Time) error {
+ c.rev4Mu.Lock()
+ s := c.rev4
+ c.rev4Mu.Unlock()
+ if s == nil || now.Sub(time.Unix(0, s.lastReply.Load())) < time.Minute {
+  return nil
+ }
+ ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+ defer cancel()
+ return c.Probe(ctx)
 }

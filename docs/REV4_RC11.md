@@ -1,0 +1,16 @@
+# Rev4 RC11 candidate — 8 December 2026
+
+Exact RC10 parent 0910f5ecedcde30aa871fa63e7e1ec17d7e3da88; historical 0.3.5 base 1ee0ff4414529847d19643b51d68b879c37582a6. No protocol change for valid Rev4 peers, user credential migration, new transport scheduler, or increase to historical physical caps. RC11 preserves the existing 101-byte upload and 768-byte downstream framing at the field domain.
+
+## Field evidence
+0.3.5 Wi-Fi 17.4/6.50 Mbps and 39/44/45 ms; 4G 8.47/4.07 Mbps and 79/151/79 ms. RC10 Wi-Fi 17.1 Mbps down, provisional upload 5.77 Mbps, 33/34/50 ms (upload ongoing); 4G 9.89/3.69 Mbps and 75/382/91 ms. Jitter 4 and 18 ms. Single samples; cellular not matched contemporaneously. Snapshot 118.63 s, 291247 logical exchanges, 304453 physical queries, 1265 recorded timeouts, 257 invalid replies, 1123 retries, 13496 hedges, 12875 WAITs, 24 groups/48 active resolver addresses. The snapshot is cumulative, partly truncated and not phase-aligned. These counters do not establish the cause of the 382 ms loaded application latency.
+
+## Changes
+- Receive-only shared queue guard is integrated into the existing physical lease accounting. Only successful full-reply latency contributes. A conservative 80 ms allowance excludes deliberate server long-poll delay. Known per-path reference floor and sustained majority evidence are required before a cut. Existing requests drain; the hard ceiling remains 160 adaptive reads; a small foreground reserve exists within it. Gradual demand-gated recovery, old-epoch feedback rejection and fresh references after socket/network reset.
+- Separate RX RTT, minimum and probe-floor diagnostics, plus current shared receive limit, adjustments and latest excess sample. No additional latency traffic from the controller.
+- Authenticated idle keepalive only after a real session exists; stateless scanners do not allocate sessions. Session activity cannot move backward when replies arrive out of order. Explicit reconnect is still required after server restart or key/session lifetime exhaustion.
+- Rev4 envelope exclusively requires valid UID/SID contexts, keeps the full 16-byte GCM tag, strict request binding and 8192-packet replay window, and removes unused legacy packet encoding from the Rev4 package. Historical V1 controls and donor V2 packages remain separate. No cipher or wire format change for valid Rev4 traffic.
+- RC11 versions, deployment and build artifact identities; Android package-only mode avoids duplicate lint; preserve UID/key on ordinary binary update.
+
+## Qualification
+Repeat the Go race tests, full historical regression suite, deterministic common-bottleneck model, lease/foreground reservation, reset, stale-feedback, idle-session and auth tests. Build matching AMD64/ARM64 and Android, packaged local DNS forwarding, update selection, Android lint/unit/native/signature checks. Model and loopback tests establish correctness and controlled behavior; they do not prove physical cellular RTT or throughput. Field acceptance requires repeated matched controls and phase-aligned diagnostics, keeping upload and Wi-Fi throughput near RC10 and reducing cellular download-loaded latency without new stalls. No ITOM integration before field verification.

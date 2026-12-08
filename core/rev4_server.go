@@ -129,7 +129,7 @@ func(s *Server) exchangeRev4(raw []byte,now time.Time)([]byte,error){
  if e!=nil{v.mu.Unlock();return nil,e}
  f,e:=decodeRev4RPC(plain,v.engineID,seq)
  if e!=nil{v.mu.Unlock();return nil,e}
- v.last=now
+ if now.After(v.last) { v.last=now }
  release:=s.rev4Lease(f.Op)
  if release==nil{
   reply,e:=v.send.SealBound([]byte{statusWait},binding)

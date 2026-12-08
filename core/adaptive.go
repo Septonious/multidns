@@ -11,6 +11,9 @@ import (
 )
 
 type ResolverHealth struct {
+	RXRTTMS float64 `json:"rx_rtt_ms,omitempty"`
+	RXMinRTTMS float64 `json:"rx_min_rtt_ms,omitempty"`
+	ProbeFloorMS float64 `json:"probe_floor_ms,omitempty"`
 	Transport           string  `json:"transport"`
 	UDPTimeouts         uint64  `json:"udp_timeouts"`
 	UDPSocketErrors     uint64  `json:"udp_socket_errors"`
@@ -130,6 +133,7 @@ func (c *Client) healthSnapshot() []ResolverHealth {
 				copy.Transport = "tcp"
 			}
 			copy.RXCapacity = c.readLimitLocked(p)
+			copy.RXRTTMS, copy.RXMinRTTMS, copy.ProbeFloorMS = p.rx.rtt, p.rx.minimum, p.probeFloor
 			copy.TXCapacity = p.limit
 			if p.preferTCP {
 				copy.TXCapacity = min(copy.TXCapacity, 4)
@@ -458,6 +462,9 @@ func (c *Client) testLatency(ctx context.Context, emit func(ResolverHealth), ski
 					path := c.pathLocked(addr)
 					path.lastSuccess, path.failureSince = time.Now(), time.Time{}
 					path.probeFailures = 0
+					if c.Profile.ProtocolVersion == 4 && h.RTTMS > 0 && (path.probeFloor == 0 || h.RTTMS < path.probeFloor) {
+						path.probeFloor = h.RTTMS
+					}
 				}
 				old := c.health[addr]
 				if old != nil {

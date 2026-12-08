@@ -25,6 +25,9 @@ func (c *Client) readLimitLocked(p *pathState) int {
 
 func (c *Client) updateReadCapacityLocked(addr string, p *pathState, size int, err error, elapsed time.Duration, now time.Time) {
 	r := &p.rx
+	if c.Profile.ProtocolVersion == 4 && now.Add(-elapsed).Before(r.lastCut) {
+		return // do not let old work drive a newer capacity epoch
+	}
 	if err != nil {
 		var ne net.Error
 		var de dnsFailure
@@ -49,7 +52,7 @@ func (c *Client) updateReadCapacityLocked(addr string, p *pathState, size int, e
 	// Give that variation room, but never let variance hide the absolute guard.
 	if size >= chunkSize/2 {
 		ms := float64(elapsed.Microseconds()) / 1000
-		if r.minimum == 0 || ms < r.minimum || now.Sub(r.baselineAt) > 30*time.Second {
+		if r.minimum == 0 || ms < r.minimum || c.Profile.ProtocolVersion != 4 && now.Sub(r.baselineAt) > 30*time.Second {
 			r.minimum, r.baselineAt = ms, now
 		}
 		if r.rtt == 0 {

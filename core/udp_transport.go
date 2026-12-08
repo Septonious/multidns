@@ -40,6 +40,17 @@ func (c *Client) ResetSockets() {
 	c.sockets = map[string]*resolverSocket{}
 	c.socketsEpoch++
 	c.networkChanges.Add(1)
+	if c.Profile.ProtocolVersion == 4 {
+		c.adaptiveMu.Lock()
+		c.readGuard = receiveGuard{}
+		for _, p := range c.paths {
+			p.probeFloor = 0
+			p.rx.minimum, p.rx.rtt, p.rx.variance = 0, 0, 0
+			p.rx.checked, p.rx.baselineAt = time.Time{}, time.Time{}
+		}
+		c.wakeAdmissionsLocked()
+		c.adaptiveMu.Unlock()
+	}
 }
 
 func (c *Client) socket(ctx context.Context, addr, network string) (*resolverSocket, error) {

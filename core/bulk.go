@@ -117,6 +117,9 @@ func (c *Client) dataCapacity(op byte) int {
 			capacity += limit
 		}
 	}
+	if op == opRead && c.Profile.ProtocolVersion == 4 {
+		capacity = min(capacity, c.receiveLimitLocked())
+	}
 	return min(cap(c.dataSlots), capacity)
 }
 

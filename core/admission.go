@@ -39,8 +39,14 @@ func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 	if bulk && cap(c.dataSlots) > 32 && c.leasedData >= cap(c.dataSlots)-8 {
 		return false
 	}
-	if op == opRead && cap(c.readSlots) > 0 && c.leasedReads >= cap(c.readSlots) {
-		return false
+	if op == opRead && cap(c.readSlots) > 0 {
+		limit := c.receiveLimitLocked()
+		if bulk && c.Profile.ProtocolVersion == 4 && limit >= 16 {
+			limit -= min(4, limit/16)
+		}
+		if c.leasedReads >= limit {
+			return false
+		}
 	}
 	p := c.pathLocked(addr)
 	if time.Now().Before(p.retryAt) {

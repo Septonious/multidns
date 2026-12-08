@@ -18,7 +18,7 @@ command -v openssl >/dev/null
 command -v readelf >/dev/null
 command -v flock >/dev/null
 (cd "$bundle" && sha256sum --strict -c SHA256SUMS)
-[[ "$("$server" -version)" == "4.0.0-rc10" ]] || { echo "Not the matching RC10 server" >&2; exit 1; }
+[[ "$("$server" -version)" == "4.0.0-rc11" ]] || { echo "Not the matching RC11 server" >&2; exit 1; }
 exec 9>/run/lock/multidns-update.lock
 flock -n 9 || { echo "Another MultiDNS update is running" >&2; exit 1; }
 backup=$(mktemp -d "/root/multidns-backup-$(date +%Y%m%d-%H%M%S).XXXXXX")
@@ -69,5 +69,5 @@ for _ in {1..5}; do
  [[ "$(systemctl show -p MainPID --value "$unit")" == "$pid" ]]
 done
 trap - ERR
-printf '\nMultiDNS Rev4 RC10 installed.\nDomain: %s\nListen: %s\nUID: %s\nKey: %s\nBackup: %s\n' "$domain" "$listen" "$uid" "$key" "$backup"
+printf '\nMultiDNS Rev4 RC11 installed.\nDomain: %s\nListen: %s\nUID: %s\nKey: %s\nBackup: %s\n' "$domain" "$listen" "$uid" "$key" "$backup"
 echo "Keep the key private. Verify an authenticated client probe before field testing."

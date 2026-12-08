@@ -11,6 +11,7 @@ import (
 // prevent ten busy streams from flooding the same recursive resolver.
 // Admission happens before global slots and before starting an exchange timer.
 type pathState struct {
+	probeFloor float64 // authenticated, low-load RTT reference in ms
 	rx                                      readControl
 	preferTCP                               bool
 	tcpCursor                               uint32
@@ -122,6 +123,9 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 		return
 	}
 	if op == opRead {
+		if c.Profile.ProtocolVersion == 4 && err == nil && size >= chunkSize/2 {
+			c.observeReceiveDelayLocked(p, elapsed, now)
+		}
 		c.updateReadCapacityLocked(addr, p, size, err, elapsed, now)
 		return
 	}
