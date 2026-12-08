@@ -1,0 +1,48 @@
+name: RC8 adaptive upload queue qualification
+on:
+  push:
+    branches: [transport-v3-rc8-qualification]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [rc6, rc8]
+        network: [stable, variable, local-high]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Record exact runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/test-source
+          cp core/rev3_rc8_progress_qualification_test.go "$RUNNER_TEMP/fixture.go"
+          if [ "${{ matrix.version }}" = rc6 ]; then
+            git fetch --depth=1 origin 85507330e5e665e5b9842835042e9bdfe6a467ae
+          else
+            git fetch --depth=1 origin b13f375167234e858f86c1703d86a70fe9ef46dd
+          fi
+          git checkout --detach FETCH_HEAD
+          cp "$RUNNER_TEMP/fixture.go" core/rev3_rc8_progress_qualification_test.go
+          git rev-parse HEAD > evidence/runtime-source
+      - name: Repeated four-stream upload and interactive continuity
+        shell: bash
+        env:
+          MULTIDNS_RC8_PROGRESS: '1'
+          MULTIDNS_RC8_NETWORK: ${{ matrix.network }}
+        run: |
+          set -o pipefail
+          go test -race -v -count=2 -timeout=250s -run '^TestRC8MultiStreamUploadProgress$' ./core | tee evidence/results.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc8-progress-${{ matrix.version }}-${{ matrix.network }}
+          path: evidence/
