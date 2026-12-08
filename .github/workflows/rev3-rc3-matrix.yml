@@ -1,7 +1,7 @@
-name: Rev3 RC3 sustained isolated comparison
+name: Rev3 RC3 historical comparison
 on:
   push:
-    branches: [transport-v3-dns]
+    branches: [transport-v3-rc3-historical]
   workflow_dispatch:
 permissions:
   contents: read

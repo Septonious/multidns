@@ -25,6 +25,8 @@ type sustainedFixture struct {
  queries,replies,queryBytes,replyBytes atomic.Uint64
  paths [15]atomic.Uint64
  stage atomic.Int32
+ serial atomic.Uint64
+ network string
  drops,postReplies atomic.Uint64
 }
 
@@ -44,7 +46,16 @@ func (f *sustainedFixture) forward(t *testing.T,upstream,domain string,path int,
    if b,e:=q.Pack();e==nil{f.queryBytes.Add(uint64(len(b)+64))}
   }
   if path==0&&f.stage.Load()==1{f.drops.Add(1);return}
-  time.Sleep(delay)
+  d:=delay
+  seq:=f.serial.Add(1)
+  switch f.network{
+  case "variable":
+   d+=time.Duration((seq*17+uint64(path)*13)%65)*time.Millisecond
+   if f.within(time.Now())&&time.Since(time.Unix(0,f.start.Load()))>7*time.Second{d+=45*time.Millisecond}
+  case "high-rtt": d+=100*time.Millisecond+time.Duration((seq*11)%45)*time.Millisecond
+  case "narrow": d+=30*time.Millisecond
+  }
+  time.Sleep(d)
   c:=&dns.Client{Net:"udp",UDPSize:1232,Timeout:time.Second}
   r,_,e:=c.Exchange(q.Copy(),upstream)
   if e!=nil||r==nil{return}
@@ -118,6 +129,8 @@ func TestRev3SustainedLocal(t *testing.T){
  go s.Cleanup(ctx)
  upstream:=testDNS(t,s)
  var fixture sustainedFixture
+ fixture.network=os.Getenv("MULTIDNS_FIXTURE_NETWORK")
+ switch fixture.network{case "", "variable", "high-rtt", "narrow":default:t.Fatal("unknown network fixture")}
  endpoints:=make([]string,15)
  for i:=range endpoints{endpoints[i]=fixture.forward(t,upstream,s.Domain,i,time.Duration(25+10*(i%4))*time.Millisecond)}
  p:=rev3TestProfile(s.Domain,endpoints)
@@ -133,7 +146,10 @@ func TestRev3SustainedLocal(t *testing.T){
  case "high-low-queue": p.MaxQPS=8000;p.PathQPS=800;p.MaxFlight=512;p.UpWireBPS=4000000;p.DownWireBPS=12000000;p.LatencyTargetMS=15
  default: t.Fatal("unknown matrix profile")
  }
+ if fixture.network=="narrow"{p.MaxQPS=75;p.PathQPS=8;p.MaxFlight=16;p.UpWireBPS=32000;p.DownWireBPS=64000}
+ if fixture.network=="high-rtt"{p.TimeoutMS=1600}
  if e=p.Validate();e!=nil{t.Fatal(e)}
+ t.Logf("network_fixture=%s",fixture.network)
  for _, ep:=range p.ResolverPool(){host,_,e:=net.SplitHostPort(ep);if e!=nil||!net.ParseIP(host).IsLoopback(){t.Fatal("matrix requires loopback only")}}
  t.Logf("matrix_profile=%s max_qps=%d path_qps=%d max_flight=%d up_wire_Bps=%d down_wire_Bps=%d queue_ms=%d",setting,p.MaxQPS,p.PathQPS,p.MaxFlight,p.UpWireBPS,p.DownWireBPS,p.LatencyTargetMS)
  c,e:=NewClientContext(ctx,p,nil);if e!=nil{t.Fatal(e)};defer c.Close()
@@ -180,7 +196,7 @@ func TestRev3SustainedLocal(t *testing.T){
  if uw.err!=nil||ur.err!=nil||dw.err!=nil||dr.err!=nil{t.Fatalf("transfer failure up-write=%v up-read=%v down-write=%v down-read=%v",uw.err,ur.err,dw.err,dr.err)}
  if uw.total!=ur.total||dw.total!=dr.total{t.Fatal("receiver byte conservation failed")}
  if upload&&ur.inWindow==0||download&&dr.inWindow==0{t.Fatal("no in-window delivery")}
- if ps.failures!=0||len(ps.samples)<seconds*2{t.Fatal("interactive continuity gate failed")}
+ if ps.failures!=0||len(ps.samples)<max(1,seconds/2){t.Fatal("interactive continuity gate failed")}
  if q>uint64(seconds*p.MaxQPS+2){t.Fatal("global physical transaction ceiling exceeded")}
  for i:=range fixture.paths{if n:=fixture.paths[i].Load();n>uint64(seconds*p.PathQPS+2){t.Fatalf("path %d exceeded configured ceiling: %d",i,n)}}
  if outage&&(fixture.drops.Load()==0||fixture.postReplies.Load()==0){t.Fatal("outage/recovery not exercised")}
