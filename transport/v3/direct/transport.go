@@ -15,7 +15,7 @@ import (
 )
 
 const ALPN = "multidns-direct/3"
-const Version = "3.0.0-rc1"
+const Version = "3.0.0-dev"
 
 type Snapshot struct {
 	Accepted uint64
@@ -23,6 +23,7 @@ type Snapshot struct {
 	Authenticated uint64
 	Completed uint64
 	Failed uint64
+	Cancelled uint64
 	Active int64
 	ToService uint64
 	FromService uint64
@@ -32,7 +33,7 @@ type Server struct {
 	config *tls.Config
 	slots chan struct{}
 	handler func(context.Context, *tls.Conn) error
-	accepted, rejected, authenticated, completed, failed atomic.Uint64
+	accepted, rejected, authenticated, completed, failed, cancelled atomic.Uint64
 	active atomic.Int64
 	toService, fromService atomic.Uint64
 }
@@ -40,6 +41,9 @@ type Server struct {
 func NewServer(config *tls.Config, limit int, handler func(context.Context, *tls.Conn) error) (*Server, error) {
 	if config == nil || config.ClientAuth != tls.RequireAndVerifyClientCert || config.ClientCAs == nil || len(config.Certificates) == 0 {
 		return nil, errors.New("mutual TLS server certificate and client CA required")
+	}
+	if config.GetConfigForClient != nil || (config.MaxVersion != 0 && config.MaxVersion < tls.VersionTLS13) {
+		return nil, errors.New("server TLS configuration must preserve verified client authentication and TLS 1.3")
 	}
 	if limit < 1 || limit > 256 || handler == nil {
 		return nil, errors.New("invalid connection limit or service")
@@ -56,7 +60,7 @@ func (s *Server) Snapshot() Snapshot {
 	return Snapshot{
 		Accepted: s.accepted.Load(), Rejected: s.rejected.Load(),
 		Authenticated: s.authenticated.Load(), Completed: s.completed.Load(),
-		Failed: s.failed.Load(), Active: s.active.Load(),
+		Failed: s.failed.Load(), Cancelled: s.cancelled.Load(), Active: s.active.Load(),
 		ToService: s.toService.Load(), FromService: s.fromService.Load(),
 	}
 }
@@ -104,10 +108,14 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 				return
 			}
 			s.authenticated.Add(1)
-			if err := s.handler(ctx, conn); err != nil {
-				s.failed.Add(1)
-			} else {
+			err = s.handler(ctx, conn)
+			switch {
+			case err == nil:
 				s.completed.Add(1)
+			case ctx.Err() != nil:
+				s.cancelled.Add(1)
+			default:
+				s.failed.Add(1)
 			}
 		}()
 	}
@@ -119,6 +127,9 @@ func Dial(ctx context.Context, endpoint string, config *tls.Config, dialer *net.
 	if config == nil || config.InsecureSkipVerify || config.ServerName == "" ||
 		config.RootCAs == nil || len(config.Certificates) == 0 {
 		return nil, errors.New("verified server name, CA and client certificate required")
+	}
+	if config.MaxVersion != 0 && config.MaxVersion < tls.VersionTLS13 {
+		return nil, errors.New("TLS 1.3 required")
 	}
 	cfg := config.Clone()
 	cfg.MinVersion = tls.VersionTLS13
