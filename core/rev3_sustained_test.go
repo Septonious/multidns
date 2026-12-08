@@ -92,7 +92,7 @@ func fillSustained(b []byte,seq uint64,direction byte){
  binary.BigEndian.PutUint64(b,seq)
  for i:=8;i<len(b);i++{b[i]=byte(seq*31+uint64(i)*17)^direction}
 }
-func sustainedWrite(conn net.Conn,enabled bool,start,end time.Time,direction byte,credit chan struct{}) sustainedResult{
+func sustainedWrite(conn net.Conn,enabled bool,start,end time.Time,direction byte,credit chan struct{},closeAfter <-chan struct{}) sustainedResult{
  time.Sleep(time.Until(start))
  var out sustainedResult
  timer:=time.NewTimer(max(0,time.Until(end)));defer timer.Stop()
@@ -113,6 +113,10 @@ func sustainedWrite(conn net.Conn,enabled bool,start,end time.Time,direction byt
   if e:=rev3Send(conn,buf[:n*sustainedRecordSize]);e!=nil{out.err=e;return out}
   out.total+=uint64(n*sustainedRecordSize)
  }
+ // The original proxy closes both sockets on downstream EOF. Keep the
+ // destination write side open until the upload sink has drained, so the
+ // historical arm is not terminated before its independent verification.
+ if closeAfter!=nil{<-closeAfter}
  cw,ok:=conn.(interface{CloseWrite()error});if !ok{out.err=fmt.Errorf("missing half close");return out}
  out.err=cw.CloseWrite();return out
 }
@@ -251,9 +255,10 @@ func TestRC9FullProxyComparison(t *testing.T){
  t.Logf("full_proxy_streams=%d batch_bytes=%d bounded_source_outstanding_bytes_per_stream=%d",streams,32*sustainedRecordSize,64*sustainedRecordSize)
  for _,v:=range pairs{
   upCredit,downCredit:=make(chan struct{},64),make(chan struct{},64)
-  go func(){upW<-sustainedWrite(v.client,upload,start,end,1,upCredit)}()
-  go func(){upR<-sustainedRead(v.server,end,1,upCredit)}()
-  go func(){downW<-sustainedWrite(v.server,download,start,end,2,downCredit)}()
+  uploadDone:=make(chan struct{})
+  go func(){upW<-sustainedWrite(v.client,upload,start,end,1,upCredit,nil)}()
+  go func(){result:=sustainedRead(v.server,end,1,upCredit);close(uploadDone);upR<-result}()
+  go func(){downW<-sustainedWrite(v.server,download,start,end,2,downCredit,uploadDone)}()
   go func(){downR<-sustainedRead(v.client,end,2,downCredit)}()
  }
  go func(){pings<-sustainedPing(ping,start,end)}()
