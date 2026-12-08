@@ -144,12 +144,13 @@ public class AppUiTest {
                       : i == 5
                           ? "Download limited"
                           : i == 6 ? "Recent loss" : i == 7 ? "Unavailable" : "Active")
-              .put("streams", i == 6 ? 12 : i == 7 ? 0 : 3)
+              .put("in_flight", i == 6 ? 12 : i == 7 ? 0 : 3)
+               .put("sample_age_ms", i == 5 ? 5000 : 100)
               .put("transport", i == 0 ? "tcp" : "udp")
               .put("rtt_ms", 43 + i * 4));
     TunnelService.stats =
         new JSONObject()
-            .put("transport_version", "0.3.8")
+            .put("transport_version", "2.0.0-rc8")
             .put("uploaded", 2200000)
             .put("downloaded", 6960000)
             .put("streams", 8)
@@ -172,8 +173,14 @@ public class AppUiTest {
     render(activity, "resolvers-live", 360, 800);
     java.util.Map<?, ?> rows = (java.util.Map<?, ?>) get(activity, "resolverCards");
     assertEquals(8, rows.size());
-    for (Object card : rows.values())
-      assertTrue(((TextView) get(card, "detail")).getText().toString().contains("streams"));
+    for (int i = 0; i < 8; i++) {
+      Object card = rows.get("192.0.2." + (i + 1) + ":53");
+      String detail = ((TextView) get(card, "detail")).getText().toString();
+      int expected = i == 6 ? 12 : i == 7 ? 0 : 3;
+      assertTrue("incorrect physical request count: " + detail,
+          detail.startsWith(expected + " active requests"));
+      if (i == 5) assertTrue("stale sample age missing: " + detail, detail.contains("5s ago"));
+    }
     assertTrue(
         ((TextView) get(rows.get("192.0.2.1:53"), "detail")).getText().toString().contains("TCP"));
     assertTrue(
@@ -259,7 +266,7 @@ public class AppUiTest {
               .put("endpoint", "192.0.2." + (i + 1) + ":53")
               .put("state", "yellow")
               .put("status", reasons[i])
-              .put("streams", 12)
+              .put("in_flight", 12)
               .put("rtt_ms", 44));
     TunnelService.stats = new JSONObject().put("resolvers", live).toString();
     page(activity, "diagnostics");
