@@ -46,7 +46,7 @@ func uploadCapacity(p Profile) int {
 	lo, hi := 0, 160
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		if _, err := query(frame{Op: opWrite, Data: make([]byte, mid)}, p); err == nil {
+		if _, err := capacityQuery(p, opWrite, mid); err == nil {
 			lo = mid
 		} else {
 			hi = mid - 1
@@ -56,19 +56,7 @@ func uploadCapacity(p Profile) int {
 }
 
 func downloadCapacity(p Profile) int {
-	request, _ := query(frame{Op: opRead}, p)
-	lo, hi := 0, chunkSize
-	for lo < hi {
-		mid := (lo + hi + 1) / 2
-		reply := response(request, frame{Op: opRead, Data: make([]byte, mid+1)}, p.Key)
-		packet, err := reply.Pack()
-		if err == nil && len(packet) <= 1232 {
-			lo = mid
-		} else {
-			hi = mid - 1
-		}
-	}
-	return lo
+	return downloadCapacityMTU(p, 1232)
 }
 
 type frame struct {
@@ -122,6 +110,7 @@ func unpack(b []byte, key string) (frame, error) {
 	return frame{XOR: b[1]&0x80 != 0, Op: b[1] & 0x7f, Session: binary.BigEndian.Uint64(b[2:10]), Stream: binary.BigEndian.Uint32(b[10:14]), Seq: binary.BigEndian.Uint32(b[14:18]), Ack: binary.BigEndian.Uint32(b[18:22]), Nonce: binary.BigEndian.Uint64(b[22:30]), Data: data}, nil
 }
 func query(f frame, p Profile) (*dns.Msg, error) {
+	if p.ProtocolVersion == 4 { return nil, fmt.Errorf("Rev4 requires a live authenticated session") }
 	if p.Obfuscation == "xor" {
 		f.XOR = true
 	}
@@ -158,6 +147,9 @@ func extract(m *dns.Msg, domain, key string) (frame, error) {
 	return unpack(b, key)
 }
 func response(req *dns.Msg, f frame, key string) *dns.Msg {
+	return responsePacket(req, f.pack(key))
+}
+func responsePacket(req *dns.Msg, raw []byte) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetReply(req)
 	m.Compress = true
@@ -165,7 +157,7 @@ func response(req *dns.Msg, f frame, key string) *dns.Msg {
 	if opt := req.IsEdns0(); opt != nil {
 		m.SetEdns0(min(opt.UDPSize(), 1232), false)
 	}
-	text := base64.RawStdEncoding.EncodeToString(f.pack(key))
+	text := base64.RawStdEncoding.EncodeToString(raw)
 	parts := []string{}
 	for len(text) > 0 {
 		n := min(240, len(text))
@@ -214,11 +206,12 @@ func (c *Client) readCapacity() int {
 	return downloadCapacityMTU(c.Profile, mtu)
 }
 func downloadCapacityMTU(p Profile, mtu int) int {
-	request, _ := query(frame{Op: opRead}, p)
+	request, e := capacityQuery(p, opRead, 0)
+	if e != nil { return 0 }
 	lo, hi := 0, chunkSize
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		packet, err := response(request, frame{Op: opRead, Data: make([]byte, mid+1)}, p.Key).Pack()
+		packet, err := capacityResponse(request, p, mid+1).Pack()
 		if err == nil && len(packet) <= mtu {
 			lo = mid
 		} else {

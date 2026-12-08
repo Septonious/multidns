@@ -37,6 +37,7 @@ type serverStream struct {
 	writeLimit uint32
 }
 type Server struct {
+	rev4 *rev4ServerState
 	Domain, Key string
 	mu          sync.Mutex
 	streams     map[streamKey]*serverStream
@@ -53,6 +54,7 @@ func NewServer(domain, key string) (*Server, error) {
 	return &Server{Domain: p.Domain, Key: key, streams: map[streamKey]*serverStream{}, slots: make(chan struct{}, 256), readSlots: make(chan struct{}, 192), readSize: downloadCapacity(p)}, nil
 }
 func (s *Server) ServeDNS(w dns.ResponseWriter, m *dns.Msg) {
+	if s.rev4 != nil { s.serveRev4(w, m); return }
 	f, e := extract(m, s.Domain, s.Key)
 	if e != nil {
 		r := new(dns.Msg)
@@ -297,6 +299,13 @@ func (st *serverStream) open(data []byte) {
 		c, e = net.DialTimeout(network, target, 10*time.Second)
 	}
 	st.mu.Lock()
+	if st.closed {
+		if c != nil { c.Close() }
+		st.err = net.ErrClosed
+		close(st.ready)
+		st.mu.Unlock()
+		return
+	}
 	st.conn = c
 	st.network = network
 	st.err = e
@@ -453,7 +462,8 @@ func (s *Server) Cleanup(ctx context.Context) {
 			}
 			s.mu.Unlock()
 			return
-		case <-t.C:
+		case now := <-t.C:
+			if s.rev4 != nil { s.pruneRev4(now) }
 			s.mu.Lock()
 			for k, st := range s.streams {
 				st.mu.Lock()

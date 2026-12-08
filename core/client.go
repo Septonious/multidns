@@ -48,6 +48,11 @@ type Stats struct {
 	Streams    int64  `json:"streams"`
 }
 type Client struct {
+	rev4Mu sync.Mutex
+	rev4 *rev4ClientSession
+	rev4Starting chan struct{}
+	rev4Hello *rev4ClientHello
+	rev4RetryAt time.Time
 	diagnostics             atomic.Bool
 	started                 time.Time
 	leasedData, leasedReads int
@@ -179,7 +184,7 @@ func (c *Client) Close() {
 	c.proxies.Range(func(key, value any) bool { key.(net.Conn).Close(); return true })
 }
 func (c *Client) Stats() Stats {
-	return Stats{SessionSeconds: time.Since(c.started).Seconds(), DataBudget: cap(c.dataSlots), DataInFlight: len(c.dataSlots), ReadInFlight: len(c.readSlots), ActiveUploads: c.activeUploads.Load(), UploadPayloadBytes: c.uploadSize, LoadedRTTLimitMS: c.Profile.LoadedRTTLimitMS, TransportVersion: "0.3.5", PeerUploadWindow: c.peerUploadWindow.Load(), Hedges: c.hedges.Load(), DataHedges: c.dataHedges.Load(), ControlHedges: c.controlHedges.Load(), Exchanges: c.exchanges.Load(), Timeouts: c.timeouts.Load(), DNSErrors: c.dnsErrors.Load(), InvalidReplies: c.invalidReplies.Load(), SocketErrors: c.socketErrors.Load(), NetworkChanges: c.networkChanges.Load(), Queries: c.queries.Load(), Replies: c.replies.Load(), Retries: c.retries.Load(), Waits: c.waits.Load(), Uploaded: c.uploaded.Load(), Downloaded: c.downloaded.Load(), Streams: c.streams.Load()}
+	return Stats{SessionSeconds: time.Since(c.started).Seconds(), DataBudget: cap(c.dataSlots), DataInFlight: len(c.dataSlots), ReadInFlight: len(c.readSlots), ActiveUploads: c.activeUploads.Load(), UploadPayloadBytes: c.uploadSize, LoadedRTTLimitMS: c.Profile.LoadedRTTLimitMS, TransportVersion: c.transportVersion(), PeerUploadWindow: c.peerUploadWindow.Load(), Hedges: c.hedges.Load(), DataHedges: c.dataHedges.Load(), ControlHedges: c.controlHedges.Load(), Exchanges: c.exchanges.Load(), Timeouts: c.timeouts.Load(), DNSErrors: c.dnsErrors.Load(), InvalidReplies: c.invalidReplies.Load(), SocketErrors: c.socketErrors.Load(), NetworkChanges: c.networkChanges.Load(), Queries: c.queries.Load(), Replies: c.replies.Load(), Retries: c.retries.Load(), Waits: c.waits.Load(), Uploaded: c.uploaded.Load(), Downloaded: c.downloaded.Load(), Streams: c.streams.Load()}
 }
 func (c *Client) StatsJSON() string {
 	c.adaptiveMu.Lock()
@@ -208,7 +213,7 @@ func freshNonce() uint64 {
 func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 	f.Session = c.session
 	f.Nonce = freshNonce()
-	m, e := query(f, c.Profile)
+	m, request, e := c.makeRPC(ctx, &f)
 	if e != nil {
 		return frame{}, e
 	}
@@ -364,7 +369,7 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 				err = dnsFailure{r.Rcode}
 			}
 			if err == nil {
-				answer, err = parseResponse(r, c.Profile.Key)
+				answer, err = c.parseRPC(r, f, request)
 				if err != nil {
 					err = fmt.Errorf("%w: %v", errInvalidReply, err)
 				}
@@ -470,6 +475,7 @@ func (c *Client) rpcACK(ctx context.Context, f frame, base int, ack func() uint3
 				}
 				return nil, net.ErrClosed
 			}
+			if errors.Is(e, errRev4Expired) { return nil, e }
 			c.retries.Add(1)
 			f.Retry = true
 			group = c.chooseGroup(group+1, f.Bulk, f.Op)

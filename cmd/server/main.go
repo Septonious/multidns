@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"github.com/Septonious/multidns/core"
 	"github.com/miekg/dns"
 	"log"
@@ -16,8 +17,29 @@ import (
 func main() {
 	addr := flag.String("listen", ":53", "DNS listen address")
 	domain := flag.String("domain", "", "delegated tunnel domain")
+	usersFile := flag.String("users-file", "", "Rev4 user registry JSON file")
+	legacy := flag.Bool("legacy-v1", false, "explicit historical V1 control mode")
+	version := flag.Bool("version", false, "print server version")
 	flag.Parse()
-	s, e := core.NewServer(*domain, os.Getenv("MULTIDNS_KEY"))
+	if *version { fmt.Println(core.TransportVersion); return }
+	users := os.Getenv("MULTIDNS_USERS_JSON")
+	if *usersFile != "" {
+		if users != "" { log.Fatal("configure exactly one Rev4 registry source") }
+		b, err := os.ReadFile(*usersFile)
+		if err != nil { log.Fatal(err) }
+		users = string(b)
+	}
+	var s *core.Server
+	var e error
+	revision := "v4"
+	if *legacy {
+		if users != "" { log.Fatal("legacy mode cannot use a Rev4 registry") }
+		s, e = core.NewServer(*domain, os.Getenv("MULTIDNS_KEY"))
+		revision = "v1 (explicit control)"
+	} else {
+		if os.Getenv("MULTIDNS_KEY") != "" { log.Fatal("remove legacy MULTIDNS_KEY before using Rev4") }
+		s, e = core.NewServerWithUsers(*domain, users)
+	}
 	if e != nil {
 		log.Fatal(e)
 	}
@@ -42,7 +64,7 @@ func main() {
 			cancel()
 		}
 	}()
-	log.Printf("MultiDNS protocol v1 authoritative server on %s for %s", *addr, *domain)
+	log.Printf("MultiDNS protocol %s authoritative server on %s for %s", revision, *addr, *domain)
 	if e := udp.ActivateAndServe(); e != nil {
 		log.Fatal(e)
 	}

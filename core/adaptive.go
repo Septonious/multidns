@@ -387,6 +387,7 @@ func (c *Client) chooseGroup(base int, bulk bool, operation ...byte) int {
 	return chosen
 }
 func (c *Client) measure(ctx context.Context, addr string) ResolverHealth {
+	if c.Profile.ProtocolVersion == 4 { return c.measureRev4(ctx, addr) }
 	h := ResolverHealth{Endpoint: addr, Checked: time.Now()}
 	var total time.Duration
 	success := 0

@@ -191,8 +191,14 @@ func scanOne(ctx context.Context, o ScanOptions, endpoint string, protector Prot
 	start := time.Now()
 	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(2*o.TimeoutMS)*time.Millisecond)
 	defer cancel()
-	e = c.Probe(probeCtx)
-	result.RTTMS = time.Since(start).Milliseconds()
+	if p.ProtocolVersion == 4 {
+		h := c.measure(probeCtx, endpoint)
+		if !h.Healthy { e = fmt.Errorf("authenticated resolver probe failed") }
+		result.RTTMS = int64(h.RTTMS)
+	} else {
+		e = c.Probe(probeCtx)
+		result.RTTMS = time.Since(start).Milliseconds()
+	}
 	result.Tunnel = e == nil
 	result.TXT = e == nil
 	network := "udp"

@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+
+	"github.com/Septonious/multidns/transport/v3/identity"
 )
 
 type Group struct {
@@ -30,6 +32,7 @@ type ResolverSettings struct {
 	RXWorkers int `json:"rx_workers,omitempty"`
 }
 type Profile struct {
+	ProtocolVersion int `json:"protocol_version,omitempty"`
 	LoadedRTTLimitMS int                         `json:"loaded_rtt_limit_ms,omitempty"`
 	ResolverSettings map[string]ResolverSettings `json:"resolver_settings,omitempty"`
 	LatencyTargetMS  int                         `json:"latency_target_ms,omitempty"`
@@ -77,6 +80,14 @@ func (p *Profile) Validate() error {
 				return fmt.Errorf("invalid domain")
 			}
 		}
+	}
+	if p.ProtocolVersion != 0 && p.ProtocolVersion != 1 && p.ProtocolVersion != 4 {
+		return fmt.Errorf("unsupported protocol version %d", p.ProtocolVersion)
+	}
+	if p.ProtocolVersion == 4 {
+		if _, e := identity.ParseUserID(p.ClientID); e != nil { return fmt.Errorf("Rev4 requires an eight-digit user ID (UID)") }
+		if _, e := identity.ParseCredential(p.Key); e != nil { return fmt.Errorf("Rev4 requires a nonzero 32-character hexadecimal credential") }
+		if p.Obfuscation == "xor" { return fmt.Errorf("Rev4 uses authenticated encryption, not XOR") }
 	}
 	if p.Obfuscation != "" && p.Obfuscation != "none" && p.Obfuscation != "xor" {
 		return fmt.Errorf("obfuscation must be none or xor")

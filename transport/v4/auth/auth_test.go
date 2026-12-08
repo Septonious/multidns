@@ -6,7 +6,7 @@ import (
  "time"
  "github.com/Septonious/multidns/transport/v3/identity"
  old "github.com/Septonious/multidns/transport/v2/session"
- "github.com/Septonious/multidns/transport/v2/wire"
+ "github.com/Septonious/multidns/transport/v4/wire"
 )
 
 func TestRev4AuthenticationDomainIsolation(t *testing.T) {

@@ -9,7 +9,7 @@ import (
  "errors"
  "time"
 
- "github.com/Septonious/multidns/transport/v2/wire"
+ "github.com/Septonious/multidns/transport/v4/wire"
  "github.com/Septonious/multidns/transport/v3/identity"
 )
 

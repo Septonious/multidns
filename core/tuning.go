@@ -91,7 +91,7 @@ func (c *Client) tuneTrial(ctx context.Context, addr, direction string, mtu, wor
 					f.Seq = 16
 					size = len(f.Data)
 				}
-				m, err := query(f, c.Profile)
+				m, request, err := c.makeRPC(ctx, &f)
 				if err != nil {
 					continue
 				}
@@ -103,7 +103,7 @@ func (c *Client) tuneTrial(ctx context.Context, addr, direction string, mtu, wor
 				if err != nil || reply.Truncated || reply.Rcode != dns.RcodeSuccess {
 					continue
 				}
-				answer, err := parseResponse(reply, c.Profile.Key)
+				answer, err := c.parseRPC(reply, f, request)
 				if err != nil || answer.Op != f.Op || answer.Nonce != f.Nonce || answer.Session != f.Session || !bytes.Equal(answer.Data, tuningData(f)) {
 					continue
 				}
