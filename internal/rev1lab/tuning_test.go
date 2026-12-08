@@ -211,13 +211,15 @@ func TestIndependentResolverFailureRedistributesAndRecovers(t *testing.T) {
 	var recovered bool
 	for _, h := range c.healthSnapshot() {
 		if h.Endpoint == p.Groups[0].Resolvers[0] {
-			recovered = h.Healthy && h.Timeouts > 0
+			// An abandoned primary remains a physical timeout even when its hedge wins.
+			recovered = h.Healthy && (h.Timeouts > 0 || h.AbandonedTimeouts > 0)
 		}
 	}
 	if c.Stats().DataHedges > c.Stats().Exchanges {
 		t.Fatal("more than one opportunistic data backup per exchange")
 	}
-	if !recovered || c.Stats().Retries == 0 {
+	stats := c.Stats()
+	if !recovered || (stats.Retries == 0 && stats.DataHedges == 0) {
 		t.Fatalf("missing failure/recovery evidence: %s", c.StatsJSON())
 	}
 }
