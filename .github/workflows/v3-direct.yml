@@ -1,0 +1,59 @@
+name: V3 direct carrier qualification
+on:
+ push:
+  branches: [transport-v3]
+ workflow_dispatch:
+permissions:
+ contents: read
+jobs:
+ qualification:
+  runs-on: ubuntu-24.04
+  steps:
+   - uses: actions/checkout@v4
+   - uses: actions/setup-go@v5
+     with:
+      go-version: '1.27.1'
+   - run: go test -race -count=1 -timeout=90s ./transport/v3/... ./cmd/v3-server ./cmd/v3-client
+   - run: go vet ./transport/v3/... ./cmd/v3-server ./cmd/v3-client
+   - run: go test -v -count=3 -timeout=90s -run '^TestQualification$' ./transport/v3/direct
+ binaries:
+  needs: qualification
+  runs-on: ubuntu-24.04
+  steps:
+   - uses: actions/checkout@v4
+   - uses: actions/setup-go@v5
+     with:
+      go-version: '1.27.1'
+   - run: |
+      mkdir -p dist-v3
+      for arch in amd64 arm64; do
+        for cmd in v3-server v3-client; do
+          CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -buildvcs=false -o "dist-v3/multidns-$cmd-linux-$arch" "./cmd/$cmd"
+        done
+      done
+      cp docs/V3_DIRECT.md dist-v3/
+      (cd dist-v3 && sha256sum multidns-* > SHA256SUMS)
+   - uses: actions/upload-artifact@v4
+     with:
+      name: multidns-v3-direct-linux-${{ github.sha }}
+      path: dist-v3/
+ android:
+  needs: qualification
+  runs-on: ubuntu-24.04
+  steps:
+   - uses: actions/checkout@v4
+   - uses: actions/setup-java@v4
+     with:
+      distribution: temurin
+      java-version: '17'
+   - run: |
+      sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+      "$sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0'
+   - run: |
+      cd android
+      ./gradlew --no-daemon -Pv3 :v3app:assembleDebug :v3app:lintDebug
+   - uses: actions/upload-artifact@v4
+     with:
+      name: multidns-v3-direct-android-${{ github.sha }}
+      path: android/v3app/build/outputs/apk/debug/v3app-debug.apk
+      if-no-files-found: error

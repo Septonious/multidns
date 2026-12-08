@@ -1,0 +1,190 @@
+// Package direct provides authenticated streams to an explicitly configured
+// application endpoint. It is not a DNS carrier and does not discover relays.
+package direct
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const ALPN = "multidns-direct/3"
+const Version = "3.0.0-rc1"
+
+type Snapshot struct {
+	Accepted uint64
+	Rejected uint64
+	Authenticated uint64
+	Completed uint64
+	Failed uint64
+	Active int64
+	ToService uint64
+	FromService uint64
+}
+
+type Server struct {
+	config *tls.Config
+	slots chan struct{}
+	handler func(context.Context, *tls.Conn) error
+	accepted, rejected, authenticated, completed, failed atomic.Uint64
+	active atomic.Int64
+	toService, fromService atomic.Uint64
+}
+
+func NewServer(config *tls.Config, limit int, handler func(context.Context, *tls.Conn) error) (*Server, error) {
+	if config == nil || config.ClientAuth != tls.RequireAndVerifyClientCert || config.ClientCAs == nil || len(config.Certificates) == 0 {
+		return nil, errors.New("mutual TLS server certificate and client CA required")
+	}
+	if limit < 1 || limit > 256 || handler == nil {
+		return nil, errors.New("invalid connection limit or service")
+	}
+	cfg := config.Clone()
+	cfg.MinVersion = tls.VersionTLS13
+	cfg.NextProtos = []string{ALPN}
+	// Disable resumption to ensure every connection is independently verified.
+	cfg.SessionTicketsDisabled = true
+	return &Server{config: cfg, slots: make(chan struct{}, limit), handler: handler}, nil
+}
+
+func (s *Server) Snapshot() Snapshot {
+	return Snapshot{
+		Accepted: s.accepted.Load(), Rejected: s.rejected.Load(),
+		Authenticated: s.authenticated.Load(), Completed: s.completed.Load(),
+		Failed: s.failed.Load(), Active: s.active.Load(),
+		ToService: s.toService.Load(), FromService: s.fromService.Load(),
+	}
+}
+
+// Serve owns the listener. Cancellation closes all accepted connections and
+// joins their handlers. Handlers must obey context and socket cancellation.
+func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer func() {
+		cancel()
+		stop()
+		_ = listener.Close()
+		workers.Wait()
+	}()
+	for {
+		raw, err := listener.Accept()
+		if err != nil {
+			if ctx.Err() != nil { return nil }
+			return err
+		}
+		s.accepted.Add(1)
+		select {
+		case s.slots <- struct{}{}:
+		default:
+			s.rejected.Add(1)
+			_ = raw.Close()
+			continue
+		}
+		s.active.Add(1)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			defer func() { <-s.slots; s.active.Add(-1) }()
+			defer raw.Close()
+			stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+			defer stop()
+			conn := tls.Server(raw, s.config)
+			handshake, done := context.WithTimeout(ctx, 5*time.Second)
+			err := conn.HandshakeContext(handshake)
+			done()
+			if err != nil || conn.ConnectionState().NegotiatedProtocol != ALPN {
+				s.rejected.Add(1)
+				return
+			}
+			s.authenticated.Add(1)
+			if err := s.handler(ctx, conn); err != nil {
+				s.failed.Add(1)
+			} else {
+				s.completed.Add(1)
+			}
+		}()
+	}
+}
+
+// Dial uses standard TLS authentication; there is no second encrypted frame
+// format. The supplied context governs establishment, not the stream lifetime.
+func Dial(ctx context.Context, endpoint string, config *tls.Config, dialer *net.Dialer) (*tls.Conn, error) {
+	if config == nil || config.InsecureSkipVerify || config.ServerName == "" ||
+		config.RootCAs == nil || len(config.Certificates) == 0 {
+		return nil, errors.New("verified server name, CA and client certificate required")
+	}
+	cfg := config.Clone()
+	cfg.MinVersion = tls.VersionTLS13
+	cfg.NextProtos = []string{ALPN}
+	if dialer == nil { dialer = &net.Dialer{Timeout: 5*time.Second} }
+	raw, err := dialer.DialContext(ctx, "tcp", endpoint)
+	if err != nil { return nil, err }
+	conn := tls.Client(raw, cfg)
+	handshake, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := conn.HandshakeContext(handshake); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	if conn.ConnectionState().NegotiatedProtocol != ALPN {
+		_ = raw.Close()
+		return nil, fmt.Errorf("direct carrier protocol mismatch")
+	}
+	return conn, nil
+}
+
+type countedWriter struct {
+	writer io.Writer
+	counter *atomic.Uint64
+}
+func (w countedWriter) Write(p []byte) (int,error) {
+	n, err := w.writer.Write(p)
+	if n > 0 { w.counter.Add(uint64(n)) }
+	return n,err
+}
+
+// BridgeFixed connects a verified stream to one configured loopback service.
+// The client never supplies a destination. Counters are socket-write receipts,
+// not proof that the destination application processed the bytes.
+func (s *Server) BridgeFixed(ctx context.Context, conn *tls.Conn, target string) error {
+	host, _, err := net.SplitHostPort(target)
+	if err != nil { return err }
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return errors.New("fixed service must be a literal loopback address")
+	}
+	dialer := net.Dialer{Timeout: 5*time.Second}
+	raw, err := dialer.DialContext(ctx, "tcp", target)
+	if err != nil { return err }
+	defer raw.Close()
+	return bridge(ctx, conn, raw, &s.toService, &s.fromService)
+}
+
+func bridge(ctx context.Context, a, b net.Conn, to, from *atomic.Uint64) error {
+	stop := context.AfterFunc(ctx, func() { _ = a.Close(); _ = b.Close() })
+	defer stop()
+	done := make(chan error, 2)
+	copyHalf := func(dst, src net.Conn, counter *atomic.Uint64) {
+		_, err := io.Copy(countedWriter{dst, counter}, src)
+		if err == nil {
+			if half, ok := dst.(interface{ CloseWrite() error }); ok {
+				err = half.CloseWrite()
+			} else { err = errors.New("connection lacks half-close") }
+		}
+		done <- err
+	}
+	go copyHalf(b, a, to)
+	go copyHalf(a, b, from)
+	first := <-done
+	if first != nil { _ = a.Close(); _ = b.Close() }
+	second := <-done
+	if first != nil { return first }
+	return second
+}
