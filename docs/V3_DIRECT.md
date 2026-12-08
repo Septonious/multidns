@@ -1,5 +1,10 @@
 # V3 direct carrier development candidate
 
+The branch is moving from the TLS prototype below to authenticated UDP.
+See the [rev3 UDP plan and checkpoint status](V3_UDP_PLAN.md) for the current
+design and remaining work. The rest of this document describes the earlier
+TLS checkpoint.
+
 This is a new, standalone application transport to an explicitly configured endpoint, not a higher-rate DNS tunnel. V1 and V2 remain historical implementations on their existing branches. The v3 binaries do not import the old core. There is no custom encryption layer: standard mutual TLS authenticates peers and provides integrity. Each connection is one independent full-duplex stream. The kernel TCP stack handles congestion and retransmission. The server bridges only to one configured literal loopback service; the peer cannot specify arbitrary destinations.
 
 Build the direct server and client from cmd/v3-server and cmd/v3-client. Both need operator-issued certificate material; the server must have a serverAuth certificate, and the client a clientAuth certificate. Trust is established by configured CA and hostname verification, not by accepting unverified certificates. The client transfers a file to the fixed service and writes its response to a new file. The separate Android v3 diagnostic app uses Android KeyChain for the client identity and an explicitly imported server CA. It sends a bounded echo payload to a controlled echo service. No VPN integration or ITOM adapter is included yet. No DNS forwarding or fallback is implemented by this carrier; DNS is not a bulk-data carrier here.
