@@ -193,7 +193,9 @@ func scanOne(ctx context.Context, o ScanOptions, endpoint string, protector Prot
 	defer cancel()
 	if p.ProtocolVersion == 4 {
 		h := c.measure(probeCtx, endpoint)
-		if !h.Healthy { e = fmt.Errorf("authenticated resolver probe failed") }
+		if !h.Healthy {
+			e = fmt.Errorf("authenticated resolver probe failed")
+		}
 		result.RTTMS = int64(h.RTTMS)
 		result.Transport = h.Transport
 	} else {

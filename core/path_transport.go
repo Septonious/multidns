@@ -9,7 +9,7 @@ import (
 )
 
 type pathReply struct {
-	generation uint64
+	generation     uint64
 	message        *dns.Msg
 	err            error
 	done           <-chan struct{}

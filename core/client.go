@@ -48,12 +48,12 @@ type Stats struct {
 	Streams    int64  `json:"streams"`
 }
 type Client struct {
-	readGuard receiveGuard
-	rev4Mu sync.Mutex
-	rev4 *rev4ClientSession
-	rev4Starting chan struct{}
-	rev4Hello *rev4ClientHello
-	rev4RetryAt time.Time
+	readGuard               receiveGuard
+	rev4Mu                  sync.Mutex
+	rev4                    *rev4ClientSession
+	rev4Starting            chan struct{}
+	rev4Hello               *rev4ClientHello
+	rev4RetryAt             time.Time
 	diagnostics             atomic.Bool
 	started                 time.Time
 	leasedData, leasedReads int
@@ -202,11 +202,11 @@ func (c *Client) StatsJSON() string {
 	c.adaptiveMu.Unlock()
 	b, _ := json.Marshal(struct {
 		Stats
-		Groups    []Group          `json:"groups"`
-		Resolvers []ResolverHealth `json:"resolvers"`
-		Spares    []string         `json:"spares"`
-		Queued    int              `json:"admission_queued"`
-		OldestMS  float64          `json:"oldest_admission_ms"`
+		Groups       []Group           `json:"groups"`
+		Resolvers    []ResolverHealth  `json:"resolvers"`
+		Spares       []string          `json:"spares"`
+		Queued       int               `json:"admission_queued"`
+		OldestMS     float64           `json:"oldest_admission_ms"`
 		ReceiveGuard receiveGuardStats `json:"receive_guard"`
 	}{c.Stats(), c.groupsSnapshot(), c.healthSnapshot(), spares, queued, oldestMS, guard})
 	return string(b)
@@ -483,7 +483,9 @@ func (c *Client) rpcACK(ctx context.Context, f frame, base int, ack func() uint3
 				}
 				return nil, net.ErrClosed
 			}
-			if errors.Is(e, errRev4Expired) { return nil, e }
+			if errors.Is(e, errRev4Expired) {
+				return nil, e
+			}
 			c.retries.Add(1)
 			f.Retry = true
 			group = c.chooseGroup(group+1, f.Bulk, f.Op)

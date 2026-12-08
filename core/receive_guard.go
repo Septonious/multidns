@@ -8,16 +8,16 @@ import "time"
 // bottleneck; persistent full-reply delay can be evidence of that bottleneck.
 // All fields are owned by Client.adaptiveMu.
 type receiveGuard struct {
-	limit, samples, high, low int
+	limit, samples, high, low  int
 	peakUsed, cuts, recoveries int
-	epoch, lastAdjustment time.Time
-	lastExcess float64
+	epoch, lastAdjustment      time.Time
+	lastExcess                 float64
 }
 
 type receiveGuardStats struct {
-	Limit int `json:"limit"`
-	Cuts int `json:"cuts"`
-	Recoveries int `json:"recoveries"`
+	Limit        int     `json:"limit"`
+	Cuts         int     `json:"cuts"`
+	Recoveries   int     `json:"recoveries"`
 	LastExcessMS float64 `json:"last_excess_ms"`
 }
 

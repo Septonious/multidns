@@ -110,7 +110,9 @@ func unpack(b []byte, key string) (frame, error) {
 	return frame{XOR: b[1]&0x80 != 0, Op: b[1] & 0x7f, Session: binary.BigEndian.Uint64(b[2:10]), Stream: binary.BigEndian.Uint32(b[10:14]), Seq: binary.BigEndian.Uint32(b[14:18]), Ack: binary.BigEndian.Uint32(b[18:22]), Nonce: binary.BigEndian.Uint64(b[22:30]), Data: data}, nil
 }
 func query(f frame, p Profile) (*dns.Msg, error) {
-	if p.ProtocolVersion == 4 { return nil, fmt.Errorf("Rev4 requires a live authenticated session") }
+	if p.ProtocolVersion == 4 {
+		return nil, fmt.Errorf("Rev4 requires a live authenticated session")
+	}
 	if p.Obfuscation == "xor" {
 		f.XOR = true
 	}
@@ -207,7 +209,9 @@ func (c *Client) readCapacity() int {
 }
 func downloadCapacityMTU(p Profile, mtu int) int {
 	request, e := capacityQuery(p, opRead, 0)
-	if e != nil { return 0 }
+	if e != nil {
+		return 0
+	}
 	lo, hi := 0, chunkSize
 	for lo < hi {
 		mid := (lo + hi + 1) / 2

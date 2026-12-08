@@ -21,23 +21,34 @@ func main() {
 	legacy := flag.Bool("legacy-v1", false, "explicit historical V1 control mode")
 	version := flag.Bool("version", false, "print server version")
 	flag.Parse()
-	if *version { fmt.Println(core.TransportVersion); return }
+	if *version {
+		fmt.Println(core.TransportVersion)
+		return
+	}
 	users := os.Getenv("MULTIDNS_USERS_JSON")
 	if *usersFile != "" {
-		if users != "" { log.Fatal("configure exactly one Rev4 registry source") }
+		if users != "" {
+			log.Fatal("configure exactly one Rev4 registry source")
+		}
 		b, err := os.ReadFile(*usersFile)
-		if err != nil { log.Fatal(err) }
+		if err != nil {
+			log.Fatal(err)
+		}
 		users = string(b)
 	}
 	var s *core.Server
 	var e error
 	revision := "v4"
 	if *legacy {
-		if users != "" { log.Fatal("legacy mode cannot use a Rev4 registry") }
+		if users != "" {
+			log.Fatal("legacy mode cannot use a Rev4 registry")
+		}
 		s, e = core.NewServer(*domain, os.Getenv("MULTIDNS_KEY"))
 		revision = "v1 (explicit control)"
 	} else {
-		if os.Getenv("MULTIDNS_KEY") != "" { log.Fatal("remove legacy MULTIDNS_KEY before using Rev4") }
+		if os.Getenv("MULTIDNS_KEY") != "" {
+			log.Fatal("remove legacy MULTIDNS_KEY before using Rev4")
+		}
 		s, e = core.NewServerWithUsers(*domain, users)
 	}
 	if e != nil {
@@ -56,7 +67,9 @@ func main() {
 	}
 	defer packet.Close()
 	listener, e := net.Listen("tcp", *addr)
-	if e != nil { log.Fatal(e) }
+	if e != nil {
+		log.Fatal(e)
+	}
 	defer listener.Close()
 	udp := &dns.Server{PacketConn: packet, Handler: s, UDPSize: 4096}
 	tcp := &dns.Server{Listener: listener, Handler: s, MaxTCPQueries: -1,

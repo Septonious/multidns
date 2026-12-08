@@ -37,8 +37,8 @@ type serverStream struct {
 	writeLimit uint32
 }
 type Server struct {
-	rev4 *rev4ServerState
-	closed bool
+	rev4        *rev4ServerState
+	closed      bool
 	Domain, Key string
 	mu          sync.Mutex
 	streams     map[streamKey]*serverStream
@@ -55,7 +55,10 @@ func NewServer(domain, key string) (*Server, error) {
 	return &Server{Domain: p.Domain, Key: key, streams: map[streamKey]*serverStream{}, slots: make(chan struct{}, 256), readSlots: make(chan struct{}, 192), readSize: downloadCapacity(p)}, nil
 }
 func (s *Server) ServeDNS(w dns.ResponseWriter, m *dns.Msg) {
-	if s.rev4 != nil { s.serveRev4(w, m); return }
+	if s.rev4 != nil {
+		s.serveRev4(w, m)
+		return
+	}
 	f, e := extract(m, s.Domain, s.Key)
 	if e != nil {
 		r := new(dns.Msg)
@@ -113,7 +116,10 @@ func (s *Server) handle(f frame) []byte {
 	}
 	k := streamKey{f.Session, f.Stream}
 	s.mu.Lock()
-	if s.closed { s.mu.Unlock(); return []byte{statusError} }
+	if s.closed {
+		s.mu.Unlock()
+		return []byte{statusError}
+	}
 	st := s.streams[k]
 	if st == nil && f.Op == opOpen {
 		if len(s.streams) >= maxStreams {
@@ -302,7 +308,9 @@ func (st *serverStream) open(data []byte) {
 	}
 	st.mu.Lock()
 	if st.closed {
-		if c != nil { c.Close() }
+		if c != nil {
+			c.Close()
+		}
 		st.err = net.ErrClosed
 		close(st.ready)
 		st.mu.Unlock()
@@ -452,7 +460,9 @@ func (s *Server) Cleanup(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			if s.rev4 != nil { s.closeRev4() }
+			if s.rev4 != nil {
+				s.closeRev4()
+			}
 			s.mu.Lock()
 			s.closed = true
 			for _, st := range s.streams {
@@ -467,7 +477,9 @@ func (s *Server) Cleanup(ctx context.Context) {
 			s.mu.Unlock()
 			return
 		case now := <-t.C:
-			if s.rev4 != nil { s.pruneRev4(now) }
+			if s.rev4 != nil {
+				s.pruneRev4(now)
+			}
 			s.mu.Lock()
 			for k, st := range s.streams {
 				st.mu.Lock()

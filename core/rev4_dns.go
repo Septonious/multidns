@@ -1,14 +1,14 @@
 package core
 
 import (
- "encoding/base64"
- "encoding/binary"
- "errors"
- "fmt"
- "strings"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"strings"
 
- "github.com/Septonious/multidns/transport/v4/wire"
- "github.com/miekg/dns"
+	"github.com/Septonious/multidns/transport/v4/wire"
+	"github.com/miekg/dns"
 )
 
 const TransportVersion = "4.0.0-rc11"
@@ -21,67 +21,111 @@ var errRev4Packet = errors.New("invalid Rev4 DNS packet")
 
 // The existing historical DNS TXT carrier is retained. The labels explicitly
 // separate new authentication/data from the legacy wire format.
-func rev4DNSQuery(domain, kind string, raw []byte) (*dns.Msg,error) {
- text := encoding.EncodeToString(raw)
- labels := []string{kind}
- for len(text)>0 {
-  n:=min(63,len(text)); labels=append(labels,text[:n]);text=text[n:]
- }
- name:=strings.Join(labels,".")+"."+domain+"."
- if len(name)>254 {return nil,fmt.Errorf("Rev4 request exceeds DNS name capacity")}
- m:=new(dns.Msg);m.SetQuestion(name,dns.TypeTXT);m.SetEdns0(1232,false)
- if _,err:=m.Pack();err!=nil{return nil,err}
- return m,nil
+func rev4DNSQuery(domain, kind string, raw []byte) (*dns.Msg, error) {
+	text := encoding.EncodeToString(raw)
+	labels := []string{kind}
+	for len(text) > 0 {
+		n := min(63, len(text))
+		labels = append(labels, text[:n])
+		text = text[n:]
+	}
+	name := strings.Join(labels, ".") + "." + domain + "."
+	if len(name) > 254 {
+		return nil, fmt.Errorf("Rev4 request exceeds DNS name capacity")
+	}
+	m := new(dns.Msg)
+	m.SetQuestion(name, dns.TypeTXT)
+	m.SetEdns0(1232, false)
+	if _, err := m.Pack(); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
-func rev4DNSExtract(m *dns.Msg,domain string)(string,[]byte,error) {
- if m==nil||m.Response||m.Opcode!=dns.OpcodeQuery||len(m.Question)!=1{return "",nil,errRev4Packet}
- q:=m.Question[0]
- if q.Qtype!=dns.TypeTXT||q.Qclass!=dns.ClassINET{return "",nil,errRev4Packet}
- name:=strings.ToLower(q.Name);suffix:="."+domain+"."
- if len(name)>254||!strings.HasSuffix(name,suffix){return "",nil,errRev4Packet}
- kind,encoded,ok:=strings.Cut(strings.TrimSuffix(name,suffix),".")
- if !ok||kind!=rev4HelloLabel&&kind!=rev4DataLabel&&kind!=rev4ProbeLabel{return "",nil,errRev4Packet}
- raw,e:=encoding.DecodeString(strings.ReplaceAll(encoded,".",""))
- if e!=nil||len(raw)==0{return "",nil,errRev4Packet}
- return kind,raw,nil
+func rev4DNSExtract(m *dns.Msg, domain string) (string, []byte, error) {
+	if m == nil || m.Response || m.Opcode != dns.OpcodeQuery || len(m.Question) != 1 {
+		return "", nil, errRev4Packet
+	}
+	q := m.Question[0]
+	if q.Qtype != dns.TypeTXT || q.Qclass != dns.ClassINET {
+		return "", nil, errRev4Packet
+	}
+	name := strings.ToLower(q.Name)
+	suffix := "." + domain + "."
+	if len(name) > 254 || !strings.HasSuffix(name, suffix) {
+		return "", nil, errRev4Packet
+	}
+	kind, encoded, ok := strings.Cut(strings.TrimSuffix(name, suffix), ".")
+	if !ok || kind != rev4HelloLabel && kind != rev4DataLabel && kind != rev4ProbeLabel {
+		return "", nil, errRev4Packet
+	}
+	raw, e := encoding.DecodeString(strings.ReplaceAll(encoded, ".", ""))
+	if e != nil || len(raw) == 0 {
+		return "", nil, errRev4Packet
+	}
+	return kind, raw, nil
 }
 
-func rev4DNSReply(m *dns.Msg,question string)([]byte,error) {
- if m==nil||!m.Response||m.Opcode!=dns.OpcodeQuery||m.Truncated||m.Rcode!=dns.RcodeSuccess||len(m.Question)!=1{return nil,errRev4Packet}
- q:=m.Question[0]
- if q.Qtype!=dns.TypeTXT||q.Qclass!=dns.ClassINET||!strings.EqualFold(q.Name,question){return nil,errRev4Packet}
- var raw []byte
- for _,rr:=range m.Answer {
-  t,ok:=rr.(*dns.TXT);if !ok||!strings.EqualFold(t.Hdr.Name,question)||t.Hdr.Class!=dns.ClassINET{continue}
-  if raw!=nil{return nil,errRev4Packet}
-  var e error;raw,e=base64.RawStdEncoding.DecodeString(strings.Join(t.Txt,""))
-  if e!=nil||len(raw)==0||len(raw)>wire.MaxPlaintext+wire.Overhead{return nil,errRev4Packet}
- }
- if raw==nil{return nil,errRev4Packet}
- return raw,nil
+func rev4DNSReply(m *dns.Msg, question string) ([]byte, error) {
+	if m == nil || !m.Response || m.Opcode != dns.OpcodeQuery || m.Truncated || m.Rcode != dns.RcodeSuccess || len(m.Question) != 1 {
+		return nil, errRev4Packet
+	}
+	q := m.Question[0]
+	if q.Qtype != dns.TypeTXT || q.Qclass != dns.ClassINET || !strings.EqualFold(q.Name, question) {
+		return nil, errRev4Packet
+	}
+	var raw []byte
+	for _, rr := range m.Answer {
+		t, ok := rr.(*dns.TXT)
+		if !ok || !strings.EqualFold(t.Hdr.Name, question) || t.Hdr.Class != dns.ClassINET {
+			continue
+		}
+		if raw != nil {
+			return nil, errRev4Packet
+		}
+		var e error
+		raw, e = base64.RawStdEncoding.DecodeString(strings.Join(t.Txt, ""))
+		if e != nil || len(raw) == 0 || len(raw) > wire.MaxPlaintext+wire.Overhead {
+			return nil, errRev4Packet
+		}
+	}
+	if raw == nil {
+		return nil, errRev4Packet
+	}
+	return raw, nil
 }
 
 // Exact QNAME/TXT capacity calculation without allocating packet numbers or
 // consuming session replay state. The previous codec remains the V1 control.
-func capacityQuery(p Profile,op byte,size int)(*dns.Msg,error) {
- if p.ProtocolVersion!=4{return query(frame{Op:op,Data:make([]byte,size)},p)}
- return rev4DNSQuery(p.Domain,rev4DataLabel,make([]byte,wire.Overhead+rev4RPCHeader+size))
+func capacityQuery(p Profile, op byte, size int) (*dns.Msg, error) {
+	if p.ProtocolVersion != 4 {
+		return query(frame{Op: op, Data: make([]byte, size)}, p)
+	}
+	return rev4DNSQuery(p.Domain, rev4DataLabel, make([]byte, wire.Overhead+rev4RPCHeader+size))
 }
-func capacityResponse(q *dns.Msg,p Profile,size int)*dns.Msg {
- if p.ProtocolVersion!=4{return response(q,frame{Op:opRead,Data:make([]byte,size)},p.Key)}
- return responsePacket(q,make([]byte,wire.Overhead+size))
+func capacityResponse(q *dns.Msg, p Profile, size int) *dns.Msg {
+	if p.ProtocolVersion != 4 {
+		return response(q, frame{Op: opRead, Data: make([]byte, size)}, p.Key)
+	}
+	return responsePacket(q, make([]byte, wire.Overhead+size))
 }
 
 func encodeRev4RPC(f frame) []byte {
- b:=make([]byte,rev4RPCHeader+len(f.Data))
- b[0]=f.Op;binary.BigEndian.PutUint32(b[1:5],f.Stream)
- binary.BigEndian.PutUint32(b[5:9],f.Seq);binary.BigEndian.PutUint32(b[9:13],f.Ack)
- copy(b[13:],f.Data);return b
+	b := make([]byte, rev4RPCHeader+len(f.Data))
+	b[0] = f.Op
+	binary.BigEndian.PutUint32(b[1:5], f.Stream)
+	binary.BigEndian.PutUint32(b[5:9], f.Seq)
+	binary.BigEndian.PutUint32(b[9:13], f.Ack)
+	copy(b[13:], f.Data)
+	return b
 }
-func decodeRev4RPC(b []byte,session uint64,packetSeq uint32)(frame,error) {
- if len(b)<rev4RPCHeader{return frame{},errRev4Packet}
- f:=frame{Op:b[0],Session:session,Stream:binary.BigEndian.Uint32(b[1:5]),Seq:binary.BigEndian.Uint32(b[5:9]),Ack:binary.BigEndian.Uint32(b[9:13]),Nonce:uint64(packetSeq),Data:b[13:]}
- if f.Op!=opProbe&&f.Op!=opTune&&(f.Op<opOpen||f.Op>opFlush||f.Stream==0){return frame{},errRev4Packet}
- return f,nil
+func decodeRev4RPC(b []byte, session uint64, packetSeq uint32) (frame, error) {
+	if len(b) < rev4RPCHeader {
+		return frame{}, errRev4Packet
+	}
+	f := frame{Op: b[0], Session: session, Stream: binary.BigEndian.Uint32(b[1:5]), Seq: binary.BigEndian.Uint32(b[5:9]), Ack: binary.BigEndian.Uint32(b[9:13]), Nonce: uint64(packetSeq), Data: b[13:]}
+	if f.Op != opProbe && f.Op != opTune && (f.Op < opOpen || f.Op > opFlush || f.Stream == 0) {
+		return frame{}, errRev4Packet
+	}
+	return f, nil
 }
