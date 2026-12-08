@@ -1,7 +1,7 @@
 name: Rev3 RC6 scheduler efficiency
 on:
   push:
-    branches: [transport-v3-dns]
+    branches: [transport-v3-rc6-historical]
   workflow_dispatch:
 permissions:
   contents: read

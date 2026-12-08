@@ -1,0 +1,7 @@
+# RC7 — transport progress and loss recovery
+
+Base 85507330e5e665e5b9842835042e9bdfe6a467ae. Field RC6 capture: 2.06 Mbps final DL, 0.34 Mbps instantaneous UL (test still running), 151/67/132 ms idle/DL/UL RTT. 260400/262144 queued reliable bytes unsent; no credit-blocked streams, no expired ranges. Lifetime 15309 physical queries over 62.848s; 945740 accepted bytes. The sample is truncated and not phase-aligned. It does not prove a specific cause of the upload stall.
+
+RC7 fixes actual transport state transitions: only the newest authenticated server sequence can update its remote-work hint; older authenticated data frames still apply normally. Exact recovery no longer repeats fully acknowledged reliable ranges; control and datagram recovery is unchanged. Check again before dispatch because work can become obsolete while waiting. The mux skips a stream whose frame cannot fit the remaining packet space rather than abandoning usable room. Add actual frame/empty packet and acknowledged-progress counters plus send-ready and flight-span diagnostics. The wire format, authentication, UDP/TCP compatibility and all configured admission and congestion protections are unchanged.
+
+Validation: deterministic Go unit tests for reordered hints, cumulative/selective ACK recovery and residual-space selection, full race/vet and local receiver-verified multi-stream upload qualification against frozen RC6. This is a progress/reliability patch, not proof of multi-Mbps upload on third-party DNS infrastructure. No external load tests.

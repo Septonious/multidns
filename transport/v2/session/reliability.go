@@ -118,6 +118,42 @@ func(m *Mux)hasSend(now time.Time)bool{
 	}
 	return false
 }
+// NeedsPacketRecovery conservatively checks whether a previously sent
+// packet still has reliable work. Selectively acknowledged DATA no longer
+// occupies the flight ranges. Control frames are retained because a lost
+// control message cannot be inferred delivered from local state alone.
+func(m *Mux)NeedsPacketRecovery(payload []byte)bool{
+ fs,e:=decodeFrames(payload);if e!=nil{return true}
+ m.mu.Lock();defer m.mu.Unlock()
+ for _,f:=range fs{
+  switch f.kind{
+  case dataFrame:
+   s:=m.streams[f.id];if s==nil||s.err!=nil{continue}
+   end:=f.offset+uint64(len(f.data))
+   for _,v:=range s.flights{if v.start<end&&v.end>f.offset{return true}}
+  case moreFrame:
+   // A demand hint is not reliable work.
+  case datagramFrame:
+   // Preserve the existing exact-packet recovery policy for datagrams.
+   return true
+  default:return true
+  }
+ }
+ return false
+}
+
+// A stream with a longer header must not strand a shorter frame behind it.
+// The check is read-only and mirrors the builder's minimum encoded size.
+func(s *Stream)fitsData(room int,now time.Time)bool{
+ if s.err!=nil{return false}
+ if r,_,ok:=s.rangeReady(now);ok{
+  return room>1+uvSize(uint64(s.id))+uvSize(r.start)
+ }
+ if len(s.dgTx)==0{return false}
+ d:=s.dgTx[0]
+ header:=1+uvSize(uint64(s.id))+uvSize(d.seq)+uvSize(uint64(d.offset))+uvSize(uint64(len(d.data)))
+ return room>=header&& (d.offset==len(d.data)||room>header)
+}
 func(m *Mux)HasSend(now time.Time)bool{
 	m.mu.Lock();defer m.mu.Unlock()
 	m.cleanup(now);return !m.closed&&m.hasSend(now)
@@ -166,7 +202,7 @@ func(m *Mux)Build(maxBytes int,now time.Time,rto time.Duration,hint bool)[]byte{
 		if m.smallRun<3{
 			for i:=0;i<n;i++{
 				index:=(start+i)%n;s:=m.streams[m.order[index]]
-				if s.dataReady(now)&&(s.txEnd-s.txBase<=2048||s.txBase<2048){
+				if s.fitsData(limit-len(out),now)&&(s.txEnd-s.txBase<=2048||s.txBase<2048){
 					chosen=index;m.smallRun++;break
 				}
 			}
@@ -174,7 +210,7 @@ func(m *Mux)Build(maxBytes int,now time.Time,rto time.Duration,hint bool)[]byte{
 		if chosen<0{
 			for i:=0;i<n;i++{
 				index:=(start+i)%n
-				if m.streams[m.order[index]].dataReady(now){chosen=index;break}
+				if m.streams[m.order[index]].fitsData(limit-len(out),now){chosen=index;break}
 			}
 			m.smallRun=0
 		}

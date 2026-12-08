@@ -360,13 +360,19 @@ type QueueSnapshot struct {
  ExpiredRanges int `json:"expired_ranges"`
  AbortingStreams int `json:"aborting_streams"`
  DatagramPendingBytes uint64 `json:"datagram_pending_bytes"`
+ SendReadyStreams int `json:"send_ready_streams"`
+ FlightSpanBlockedStreams int `json:"flight_span_blocked_streams"`
+ ReadyControlFrames int `json:"ready_control_frames"`
 }
 func(m *Mux)QueueSnapshot(now time.Time)QueueSnapshot{
  m.mu.Lock();defer m.mu.Unlock()
- var q QueueSnapshot
+ q:=QueueSnapshot{ReadyControlFrames:len(m.pending)}
  for _,s:=range m.streams{
   if s.retired{continue}
   if s.err!=nil{q.AbortingStreams++}
+  if s.dataReady(now){q.SendReadyStreams++}
+  if _,ok:=s.nextControl(now);ok{q.ReadyControlFrames++}
+  if s.err==nil&&s.txNext<min(s.txEnd,s.peerConsumed+window)&&len(s.flights)>=maxFlightSpans{q.FlightSpanBlockedStreams++}
   q.DatagramPendingBytes+=uint64(s.dgTxBytes)
   q.PendingBytes+=s.txEnd-s.txBase
   q.UnsentBytes+=s.txEnd-s.txNext

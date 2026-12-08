@@ -4,6 +4,7 @@ import (
  "bytes"
  "context"
  "encoding/base64"
+ "encoding/binary"
  "encoding/json"
  "errors"
  "fmt"
@@ -20,7 +21,7 @@ import (
  "github.com/miekg/dns"
 )
 
-const TransportVersion="3.0.0-rc6"
+const TransportVersion="3.0.0-rc7"
 const legacyTransportVersion="2.0.0-rc9"
 const maxPacketRetries=1
 
@@ -34,6 +35,11 @@ type Stats struct {
  LogicalDelivered uint64 `json:"logical_delivered"`
  DuplicateReplies uint64 `json:"duplicate_replies"`
  PacketRetries uint64 `json:"packet_retries"`
+ ObsoleteRetries uint64 `json:"obsolete_exact_retries"`
+ StaleRemoteHints uint64 `json:"stale_remote_hints"`
+ EmptyLogicalPackets uint64 `json:"empty_logical_packets"`
+ LogicalFrameBytes uint64 `json:"logical_frame_bytes"`
+ LastUploadProgressAgeMS int64 `json:"last_upload_progress_age_ms"`
  FailedPackets uint64 `json:"failed_packets"`
  NetworkChanges uint64 `json:"network_changes"`
  Uploaded uint64 `json:"uploaded"`
@@ -68,6 +74,8 @@ type Client struct {
  diagnostics atomic.Bool
  account session.Accounting
  queries,replies,logicalSent,logicalDelivered,duplicates,packetRetries,failedPackets,networkChanges,uploaded,downloaded,acked,consumed,abandoned atomic.Uint64
+ obsoleteRetries,staleRemoteHints,emptyLogicalPackets,logicalFrameBytes atomic.Uint64
+ lastUploadProgress atomic.Int64
 }
 
 type clientSession struct {
@@ -126,7 +134,8 @@ func(c *Client)Stats()Stats{
  c.mu.Lock();s:=c.active;c.mu.Unlock()
  n:=0;var q session.QueueSnapshot;if s!=nil{n=s.mux.Streams();q=s.mux.QueueSnapshot(time.Now())}
  version:=legacyTransportVersion;if c.Profile.ProtocolVersion==3{version=TransportVersion}
- return Stats{TransportVersion:version,SessionSeconds:time.Since(c.started).Seconds(),Queries:c.queries.Load(),Replies:c.replies.Load(),LogicalPackets:c.logicalSent.Load(),LogicalDelivered:c.logicalDelivered.Load(),DuplicateReplies:c.duplicates.Load(),PacketRetries:c.packetRetries.Load(),FailedPackets:c.failedPackets.Load(),NetworkChanges:c.networkChanges.Load(),Uploaded:c.uploaded.Load(),Downloaded:c.downloaded.Load(),Streams:n,UploadPayloadBytes:c.uploadSize,RaceWidth:c.raceWidth(),AckedBytes:c.acked.Load(),ConsumedBytes:c.consumed.Load(),AbandonedAttempts:c.abandoned.Load(),Queue:q,Accounting:c.account.Snapshot()}
+ age:=int64(-1);if at:=c.lastUploadProgress.Load();at!=0{age=max(0,time.Since(time.Unix(0,at)).Milliseconds())}
+ return Stats{TransportVersion:version,SessionSeconds:time.Since(c.started).Seconds(),Queries:c.queries.Load(),Replies:c.replies.Load(),LogicalPackets:c.logicalSent.Load(),LogicalDelivered:c.logicalDelivered.Load(),DuplicateReplies:c.duplicates.Load(),PacketRetries:c.packetRetries.Load(),ObsoleteRetries:c.obsoleteRetries.Load(),StaleRemoteHints:c.staleRemoteHints.Load(),EmptyLogicalPackets:c.emptyLogicalPackets.Load(),LogicalFrameBytes:c.logicalFrameBytes.Load(),LastUploadProgressAgeMS:age,FailedPackets:c.failedPackets.Load(),NetworkChanges:c.networkChanges.Load(),Uploaded:c.uploaded.Load(),Downloaded:c.downloaded.Load(),Streams:n,UploadPayloadBytes:c.uploadSize,RaceWidth:c.raceWidth(),AckedBytes:c.acked.Load(),ConsumedBytes:c.consumed.Load(),AbandonedAttempts:c.abandoned.Load(),Queue:q,Accounting:c.account.Snapshot()}
 }
 func(c *Client)StatsJSON()string{
  b,_:=json.Marshal(struct{Stats;scheduler.ControllerSnapshot;Groups []Group `json:"groups"`}{c.Stats(),c.controller.Snapshot(time.Now()),c.Profile.Groups})
@@ -284,11 +293,22 @@ func admissionWakeDelay(now,next time.Time,fallback time.Duration,precise bool)t
  return max(floor,min(fallback,next.Sub(now)))
 }
 
+// Server replies carry an authenticated, strictly increasing packet sequence.
+// An older reply can still deliver valid frames, but cannot overwrite a
+// newer demand hint. No extra wire field or exchange is introduced.
+type remoteDemand struct{ seen bool; seq uint32; more bool }
+func(d *remoteDemand)update(seq uint32,more bool)bool{
+ if d.seen&&seq<=d.seq{return false}
+ d.seen=true;d.seq=seq;d.more=more;return true
+}
+
 func(c *Client)run(s *clientSession){
  out:=make(chan attemptResult,c.Profile.MaxFlight)
  var retry []*packetWork
  physical,polls:=0,0
  ready,remoteMore:=false,false
+ var demand remoteDemand
+ rev3:=c.Profile.ProtocolVersion==3
  lastGood:=time.Now()
  var busySince time.Time
  lastSend:=time.Time{}
@@ -323,7 +343,13 @@ func(c *Client)run(s *clientSession){
      w.winner=r.packet;w.useful=useful
      c.logicalDelivered.Add(1);lastGood=now
      c.acked.Add(applied.Acked);c.consumed.Add(applied.Consumed)
-     remoteMore=applied.More
+     if applied.Acked>0||applied.Consumed>0{c.lastUploadProgress.Store(now.UnixNano())}
+     if rev3{
+      // OpenBound above has already authenticated this header and binding.
+      seq:=binary.BigEndian.Uint32(r.packet[wire.V3HeaderSize-4:wire.V3HeaderSize])
+      if !demand.update(seq,applied.More){c.staleRemoteHints.Add(1)}
+      remoteMore=demand.more
+     }else{remoteMore=applied.More}
      if useful||remoteMore{idlePoll=20*time.Millisecond;nextPoll=now}else{idlePoll=min(200*time.Millisecond,idlePoll+10*time.Millisecond);nextPoll=now.Add(idlePoll)}
      if !w.foreground{polls--}
      if !ready{ready=true;close(s.ready)}
@@ -338,7 +364,9 @@ func(c *Client)run(s *clientSession){
   // retransmission. Idle polls are expendable; missing reliable ranges are
   // recovered by the mux rather than unbounded packet replays.
   if w.retries<maxPacketRetries&&(w.foreground||w.probe)&&now.Sub(w.created)<4*time.Second{
-   retry=append(retry,w)
+   if rev3&&!w.probe&&!s.mux.NeedsPacketRecovery(w.payload){
+    c.obsoleteRetries.Add(1);c.failedPackets.Add(1)
+   }else{retry=append(retry,w)}
   }else{
    c.failedPackets.Add(1)
    s.mux.PacketFailed(w.payload,now)
@@ -356,6 +384,10 @@ func(c *Client)run(s *clientSession){
   select{case r:=<-out:handle(r);continue;default:}
   for len(retry)>0&&now.Sub(retry[0].created)>=4*time.Second{
    w:=retry[0];retry=retry[1:];c.failedPackets.Add(1);s.mux.PacketFailed(w.payload,now)
+  }
+  // A queued exact retry may have become obsolete while waiting for credit.
+  for rev3&&len(retry)>0&&!retry[0].probe&&!s.mux.NeedsPacketRecovery(retry[0].payload){
+   retry=retry[1:];c.obsoleteRetries.Add(1);c.failedPackets.Add(1)
   }
   foreground:=s.mux.HasSend(now)
   wantPoll:=c.controller.InitialSamplesPending()||(!ready&&polls==0)||(s.mux.Pending()&&(remoteMore||polls==0&&!now.Before(nextPoll)))||now.Sub(lastSend)>30*time.Second&&polls==0
@@ -383,6 +415,7 @@ func(c *Client)run(s *clientSession){
       return
      }
      c.logicalSent.Add(1)
+     c.logicalFrameBytes.Add(uint64(len(w.payload)));if len(w.payload)==0{c.emptyLogicalPackets.Add(1)}
     }
     if !w.foreground{polls++}
     physical+=len(as);lastSend=now
