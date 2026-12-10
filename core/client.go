@@ -104,6 +104,7 @@ type Client struct {
 	exchanges, timeouts, dnsErrors, invalidReplies, socketErrors, networkChanges atomic.Uint64
 	hedges                                                                       atomic.Uint64
 	peerUploadWindow                                                             atomic.Uint32
+	networkKind                                                                  atomic.Int32
 
 	dialer     *net.Dialer
 	ctx        context.Context

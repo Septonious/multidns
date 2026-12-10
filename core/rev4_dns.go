@@ -19,9 +19,14 @@ import (
 // rc1 upgraded-upload streams, nor with the 4.0.0-rc11 GCM wire). 4.1.0-rc3 makes
 // bulk dispatch loss-aware: rate-limited resolvers (low RTT, hard throughput cap)
 // are parked from the upload/download flood so their drops stop sawtoothing the
-// shared window. Wire format is unchanged from rc2; the bump tracks the client
-// routing behaviour and keeps the version pins in step.
-const TransportVersion = "4.1.0-rc3"
+// shared window. 4.1.0-rc4 hardens the mobile path: a bounded upload receive
+// buffer kills the post-test "phantom upload" backlog drain, the loss-aware
+// dispatch gains a quadratic penalty and a hysteretic park latch so a rate-limited
+// low-RTT path cannot leak back in, and a bearer signal lets cellular tolerate its
+// high baseline RTT (more delay slack for clean bulk paths, a tighter local buffer)
+// to lift the cellular upload ceiling. Wire format is unchanged from rc2; the bump
+// tracks client behaviour and keeps the version pins in step.
+const TransportVersion = "4.1.0-rc4"
 const rev4RPCHeader = 13
 const rev4HelloLabel = "h4"
 const rev4DataLabel = "r4"

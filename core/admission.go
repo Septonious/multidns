@@ -255,7 +255,12 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 					if !c.pathAvailableLocked(addr, op, bulk) {
 						continue
 					}
-					if c.pathRecentLoss(c.pathLocked(addr)) >= bulkLossGate {
+					// Update the per-path park latch with hysteresis here, once per
+					// pass, so the pick loop below only reads it: a path parks at
+					// bulkLossGate and stays parked until its loss falls under
+					// bulkUnparkGate, instead of flapping in and out each time its
+					// idle loss drifts across a single threshold.
+					if c.pathBulkParkedLocked(c.pathLocked(addr)) {
 						lossy++
 					} else {
 						healthy++
@@ -274,21 +279,22 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 				}
 				cost := rtt * (1 + float64(p.flight)/float64(max(1, p.limit)))
 				if bulk {
-					loss := c.pathRecentLoss(p)
-					if parkLossy && loss >= bulkLossGate {
+					if parkLossy && p.bulkParked {
 						continue
 					}
 					if c.dispatchDeficits == nil {
 						c.dispatchDeficits = map[string]float64{}
 					}
-					// Weight by delivered rate, not offered rate: a lossy path accrues
-					// deficit (and so earns dispatch turns) in proportion to what it
-					// actually lands, not to its deceptively low RTT.
-					deliver := 1 - loss
+					// Weight by delivered rate, not offered rate, and square the
+					// delivery factor so a low-RTT path cannot buy back a high drop
+					// rate: at 29% loss the deceptively low RTT was still winning
+					// turns under a linear factor. A path accrues deficit in
+					// proportion to what it actually lands.
+					deliver := 1 - c.pathRecentLoss(p)
 					if deliver < 0.05 {
 						deliver = 0.05
 					}
-					weight := float64(max(1, p.limit-p.flight)) * deliver / rtt
+					weight := float64(max(1, p.limit-p.flight)) * deliver * deliver / rtt
 					sum += weight
 					c.dispatchDeficits[addr] += weight
 					cost = -c.dispatchDeficits[addr]

@@ -38,6 +38,8 @@ type Engine struct {
 	diagWanted     bool
 	recorder       *core.DiagnosticsRecorder
 	recorderCancel context.CancelFunc
+
+	networkType string
 }
 
 // startRecordingLocked begins (or restarts) diagnostics sampling for the live
@@ -90,6 +92,22 @@ func (e *Engine) NetworkChanged() {
 		c.ResetSockets()
 	}
 }
+
+// SetNetworkType records the physical bearer ("cellular", "wifi", or "" for
+// unknown) so the transport can apply the small cellular-specific tuning. The
+// platform calls it at Start and on every handover; an empty or unrecognized
+// value restores the bearer-agnostic defaults. It also resets sockets, since a
+// bearer change means the previous sockets are bound to a gone interface.
+func (e *Engine) SetNetworkType(kind string) {
+	e.mu.Lock()
+	e.networkType = kind
+	c := e.client
+	e.mu.Unlock()
+	if c != nil {
+		c.SetBearer(kind)
+		c.ResetSockets()
+	}
+}
 func Validate(profile string) error { _, e := core.ParseProfile(profile); return e }
 func (e *Engine) Start(profile string, port int, protector Protector) error {
 	e.mu.Lock()
@@ -131,6 +149,10 @@ func (e *Engine) Start(profile string, port int, protector Protector) error {
 		clientCancel()
 		return err
 	}
+	e.mu.Lock()
+	kind := e.networkType
+	e.mu.Unlock()
+	c.SetBearer(kind)
 	c.SetDiagnostics(false)
 	if err = c.Probe(ctx); err != nil {
 		clientCancel()

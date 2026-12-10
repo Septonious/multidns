@@ -71,6 +71,31 @@ func TestBulkDispatchParksRateLimitedResolvers(t *testing.T) {
 	}
 }
 
+// A path that is lossy only when flooded must not flap back into bulk the moment
+// parking lets its measured loss decay: once parked it stays parked until loss
+// falls under the lower hysteresis edge, not merely back under the park gate.
+func TestBulkParkHysteresis(t *testing.T) {
+	c := uploadWindowClient(t, 1, 20)
+	addr := c.groups[0].Resolvers[0]
+	check := func() bool {
+		c.adaptiveMu.Lock()
+		defer c.adaptiveMu.Unlock()
+		return c.pathBulkParkedLocked(c.pathLocked(addr))
+	}
+	seedLoss(c, addr, 0.30, 30) // over the 12% gate
+	if !check() {
+		t.Fatal("30% loss should park")
+	}
+	seedLoss(c, addr, 0.10, 30) // between 8% and 12%: still parked by latch
+	if !check() {
+		t.Fatal("10% loss should stay parked (hysteresis band)")
+	}
+	seedLoss(c, addr, 0.03, 30) // under the 8% unpark edge
+	if check() {
+		t.Fatal("3% loss should unpark")
+	}
+}
+
 // The gate must never starve upload when too few clean paths remain: if lossy
 // resolvers are the only meaningful capacity, they are still used.
 func TestBulkDispatchKeepsLossyWhenNoCleanCapacity(t *testing.T) {

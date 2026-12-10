@@ -112,6 +112,10 @@ public final class TunnelService extends VpnService {
       engine = Mobile.newEngine();
       connectivity = getSystemService(ConnectivityManager.class);
       network = preferredPhysicalNetwork();
+      // Record the starting bearer before Start so the transport applies any
+      // cellular-specific tuning from the first query; the engine holds it until
+      // the client exists. Handovers refresh it through useNetwork below.
+      engine.setNetworkType(bearerOf(network));
       callback =
           new ConnectivityManager.NetworkCallback() {
             @Override
@@ -301,8 +305,23 @@ public final class TunnelService extends VpnService {
       return;
     }
     final Engine current = engine;
-    if (current != null) new Thread(current::networkChanged, "multidns-rebind").start();
+    if (current != null) {
+      final String bearer = bearerOf(next);
+      // setNetworkType rebinds sockets like networkChanged and also updates the
+      // bearer, so the new physical network's tuning takes effect on handover.
+      new Thread(() -> current.setNetworkType(bearer), "multidns-rebind").start();
+    }
     if (tun != null) state = "Connected";
+  }
+
+  private String bearerOf(Network n) {
+    if (n == null || connectivity == null) return "";
+    NetworkCapabilities caps = connectivity.getNetworkCapabilities(n);
+    if (caps == null) return "";
+    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return "cellular";
+    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "wifi";
+    return "";
   }
 
   boolean protectFD(int fd) {

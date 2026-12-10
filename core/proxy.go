@@ -11,6 +11,34 @@ import (
 	"time"
 )
 
+// Upload-side local receive-buffer bounds. These cap how much un-tunnelled upload
+// data the kernel will accept from the local app ahead of the tunnel, which is
+// what backpressure needs to reach the app. They are generous relative to the
+// tunnel's few-Mbps rate (so they never throttle it) but small relative to the
+// tens of MiB a speed test would otherwise buffer. Cellular is tighter because
+// carrier buffers are deeper and its higher RTT makes a long queue hurt more.
+const (
+	localUploadRcvBuf         = 256 << 10
+	localUploadRcvBufCellular = 128 << 10
+)
+
+// boundLocalUploadBuffer caps the local socket's receive buffer so the app cannot
+// run far ahead of the tunnel on upload. It is a best-effort hint: a conn that
+// does not expose SetReadBuffer (or a platform that ignores the request) is left
+// as-is.
+func (c *Client) boundLocalUploadBuffer(conn net.Conn) {
+	type readBuffered interface{ SetReadBuffer(int) error }
+	rb, ok := conn.(readBuffered)
+	if !ok {
+		return
+	}
+	size := localUploadRcvBuf
+	if c.onCellular() {
+		size = localUploadRcvBufCellular
+	}
+	_ = rb.SetReadBuffer(size)
+}
+
 // ServeSOCKS serves a loopback SOCKS5 proxy, including RFC1928 UDP associations.
 func (c *Client) ServeSOCKS(l net.Listener) error {
 	go func() { <-c.ctx.Done(); l.Close() }()
@@ -140,6 +168,15 @@ func (c *Client) handleSOCKS(conn net.Conn) {
 	}
 	conn.SetDeadline(time.Time{})
 	remote.SetDeadline(time.Time{})
+	// Bound how far the local application may run ahead of the tunnel on the
+	// upload path. A fast local socket (loopback from the tun, or a desktop app)
+	// will otherwise pour tens of MiB into the kernel receive buffer in seconds;
+	// the tunnel then drains that backlog for ~45s after the transfer's own UI
+	// says it finished (the "phantom upload"), and interactive upload sits behind
+	// a multi-MiB queue. A small SO_RCVBUF makes TCP flow control push back on the
+	// app at the tunnel's real rate. Cellular, with deeper carrier buffers and a
+	// higher base RTT, gets a tighter bound.
+	c.boundLocalUploadBuffer(conn)
 	done := make(chan struct{})
 	go func() {
 		if tunnel, ok := remote.(*Conn); ok && tunnel.queuedACK {

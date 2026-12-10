@@ -424,3 +424,49 @@ rc3:
 Not wire-breaking: the frame format is unchanged from rc2. The version bump to rc3
 tracks the client routing behaviour and keeps the packaging/version pins in step.
 A fully healthy pool (loss = 0) dispatches exactly as before.
+
+## Appendix E — Mobile hardening (4.1.0-rc4)
+
+rc3 field data (two bearers, same pool): WiFi upload cleared the gate at 6.58 Mbps
+(timeouts fell from rc2's 3–7% to <1%), confirming the loss-aware routing. Three
+issues remained, all addressed here.
+
+### 1. Phantom upload (local bufferbloat)
+
+After a speed test's upload phase ended — even after its app was closed — upload
+continued ~45 s at 2–7 Mbps. Counters proved it genuine in-order data draining
+(+18–23 MB, retries <1%), not a loop: a fast local socket poured tens of MB into
+the local tun→hev→SOCKS→kernel buffer chain far faster than the few-Mbps tunnel
+drained it, and the backlog drained long after the UI "finished". Fix: bound the
+SOCKS-accepted upload socket's receive buffer (`SO_RCVBUF`), so TCP flow control
+pushes back on the app at the tunnel's real rate. The bound propagates up the whole
+local chain (a full receive window stalls hev, which stalls the tun queue, which
+stalls the app). 256 KiB default, 128 KiB on cellular. The hev internal
+`tcp-buffer-size` knob was considered but left alone — its support is unverified and
+the receive-buffer bound already applies the backpressure.
+
+### 2. Routing leak
+
+One resolver held 29% loss yet still drew ~6.4k upload queries, because the linear
+delivery penalty was out-weighed by its low RTT, and the park gate (`healthy ≥
+lossy`) flapped when lossy paths momentarily tied the clean count. Fix: square the
+delivery factor in the dispatch weight, and latch parking with hysteresis — a path
+parks at ≥12% loss and is only readmitted under 8%, so a resolver that is lossy only
+when flooded does not flap back the instant parking lets its measured loss decay.
+
+### 3. Cellular upload ceiling (RTT-bound)
+
+Cellular upload sat ~3.1 Mbps with timeouts <2% — not loss-bound but RTT-bound: its
+44–72 ms base RTT (≈2× WiFi) halves queries/sec at equal in-flight, and the soft
+delay cut (`txRTT > minRTT + 30 ms`) read baseline carrier latency as queue growth
+and capped per-path windows, so summed write capacity (and thus the upload window)
+stayed low. Fix: a **bearer signal** (`cellular`/`wifi`/unknown), plumbed from
+Android's `ConnectivityManager` through the mobile engine and refreshed on handover.
+On a clean (`≤2%` loss) cellular path carrying bulk, the delay-cut latency target is
+widened ×3 (`minRTT + ~90 ms`), letting the window grow over the carrier's baseline
+RTT. Loss cuts and the absolute loaded-RTT guard still bound it, and local
+bufferbloat is bounded by (1), so the latency downside is contained. WiFi,
+interactive, and lossy paths are unchanged.
+
+Not wire-breaking: frame format unchanged from rc2. A WiFi/unknown-bearer session
+with a healthy pool behaves exactly as rc3 did.
