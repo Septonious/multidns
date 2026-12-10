@@ -65,3 +65,17 @@ for a burst of timeouts, the end of the download for a rate near 15 Mbps where
 capacity allows, and loaded latency and byte integrity throughout. The
 15 Mbps budget is a ceiling. Physical-bearer performance and readiness for
 ITOM still require these field measurements.
+
+| Local run | MiB per direction | Download Mbps | Upload Mbps | TX credits entering upload |
+| --- | ---: | ---: | ---: | ---: |
+| RC6 control | 8 | 65.28 | 3.88 | 834 |
+| RC7 during development | 8 | 14.83 | 8.44 | 240 |
+| RC7 final scheduler | 16 | 14.83 | 5.95 | 240 |
+| RC7 on the GitHub runner | 8 | 14.91 | 9.57 | 240 |
+
+All listed runs transferred identical payloads with zero timeouts and
+retries. A separate 16 MiB RC6 control exceeded the 40-second transfer
+deadline. The local gate verifies byte integrity and the upper bound.
+Upload goodput remains workload-dependent. The Go race suite and vet passed.
+The packaged Linux client and server exchanged 32 KiB in each direction
+using RC7 on both ends and with RC6 on either end.
