@@ -75,8 +75,11 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 		}
 		addr := testDNS(b, dns.HandlerFunc(func(w dns.ResponseWriter, m *dns.Msg) {
 			n := pathQueries[i].Add(1)
-			if i == 0 && offline.Load() || dropEvery > 0 && n%uint64(dropEvery) == 0 {
+			if i == 0 && offline.Load() {
 				pathDrops.Add(1)
+				return
+			}
+			if dropEvery > 0 && n%uint64(dropEvery) == 0 {
 				return
 			}
 			if delay > 0 {

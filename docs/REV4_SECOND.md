@@ -90,11 +90,28 @@ upload averages at 8, 24 and 48 paths were 3.31, 10.94 and 12.13 Mbps.
 Path count helped while per-path capacity was scarce. It provided no
 guarantee of additional throughput at a shared bottleneck.
 
-A 60-second run with 48 paths and eight active streams delivered 11.46 Mbps
-down and 13.00 Mbps up simultaneously. The lowest one-second rates were
-10.56 and 10.57 Mbps. Loaded RTT was 21.35 ms median, 34.05 ms p95,
-47.22 ms p99, and 106.9 ms maximum with zero failed echoes or retries.
-All 48 paths carried traffic.
+### Loaded application RTT and bidirectional goodput
+
+These runs used 48 paths, eight simultaneous bidirectional SOCKS streams,
+and one authenticated session. Minimum rates are computed over consecutive
+one-second intervals. The echo samples RTT on a separate SOCKS stream while
+both directions are saturated. All active path groups were used.
+
+| Fixture | Seconds | Average down/up Mbps | Worst 1s down/up Mbps | Median/p95/p99/max RTT ms |
+| --- | ---: | ---: | ---: | ---: |
+| 15–19 ms, paired groups | 60 | 11.46 / 13.00 | 10.56 / 10.57 | 21.35 / 34.05 / 47.22 / 106.9 |
+| 15–19 ms, qualification repeat | 60 | 11.59 / 13.49 | 10.01 / 10.46 | 21.10 / 31.56 / 44.42 / 72.85 |
+| 30–34 ms, singleton groups | 30 | 12.15 / 10.20 | 11.31 / 8.23 | 41.19 / 60.92 / 79.94 / 107.2 |
+| 15–19 ms, one path outage and periodic loss | 30 | 11.01 / 12.44 | 9.18 / 10.06 | 22.05 / 38.84 / 56.48 / 91.05 |
+| 15–19 ms, loss and outage repeat | 30 | 11.39 / 13.41 | 10.58 / 11.96 | 20.70 / 30.26 / 42.86 / 71.09 |
+
+No echo failed in any of these runs. The clean runs registered zero retries
+and timeouts. The loss fixture dropped every 1,000th query on each path and
+withdrew one path for 10 seconds. The path recovered in both runs. In the
+repeat, it received 2,124 queries after 64 queries were dropped during its
+outage. The slower test and first outage run dipped below 10 Mbps in some
+intervals. The maximum RTT exceeded 100 ms in the first clean run and the
+slower fixture.
 
 To enforce the local qualification gate, require every sampled second to
 deliver 10 Mbps in each direction and loaded echo p99 below 100 ms.
@@ -109,3 +126,6 @@ Set `MULTIDNS_DUPLEX_PATH_WORKERS` to cap each path, or
 the run and verify that it recovers. These are isolated loopback results.
 Sustained throughput and loaded latency on the deployed server and Android
 resolver pool remain unmeasured.
+
+`go test -race -p=1 -count=1 -timeout=300s ./...` and `go vet ./...` passed
+with Go 1.25.3. Tests and benchmarks ran on the two-CPU workspace.
