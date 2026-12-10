@@ -178,13 +178,49 @@ manual tuning run.
    backs off on live loss. (This is a wire addition and the second decision worth a
    human confirming before implementation.)
 
+### Configuration & distribution model (accepted — build target)
+
+The standalone MultiDNS app no longer takes a manual server + resolver entry.
+Instead:
+
+- **Server import link, per user.** The user pastes one link that encodes the
+  server (domain/endpoint), their user identity (ITOM-compatible UID + credential
+  from `transport/v3/identity` — reused, not new), and a **hardcoded bootstrap
+  resolver list**. Parsing the link yields a ready `Profile`. This is the only
+  thing the user configures.
+- **The resolver list is server-owned.** The link's hardcoded resolvers are a
+  bootstrap so the client can connect immediately; the authoritative list lives on
+  the server and is fetched **every startup**. Likewise the qualification caches.
+- **Never deferred, never blocking.** On connect the client boots on the link's
+  bootstrap resolvers at once, fetches the server's current list + caches
+  concurrently, and applies the delta by surgically re-seating only the resolvers
+  that changed (added/removed/re-rated) — the user's tunnel is up before the fetch
+  returns. If the fetch fails, the client keeps running on the bootstrap list and
+  its last-known local cache.
+- **Caches are built on demand, not every startup.** Fetching the server cache
+  every startup does not mean *re-probing* every startup: the client probes a
+  resolver only on a cache miss (server had no entry and none is stored locally) or
+  on the instability trigger, then reports the result upstream so the server cache
+  and other clients inherit it.
+
+So "updated every startup" = the client pulls the current server-owned list+cache
+each connect and applies it live; "never deferred" = applied as it arrives over an
+immediate background fetch, not postponed; "not re-probed every startup" = probing
+is still lazy (miss/instability only).
+
+This makes gap 5 (server→client list + cache distribution) a MultiDNS build target,
+not just an ITOM-future item — it reuses the ITOM-compatible identity but is a
+MultiDNS server/client feature. The ITOM product (IMAP transport) remains on hold;
+only its identity format is reused here.
+
 ### Suggested landing order
 
-4 (budget sums ceilings — safe, immediate) → 1+3 (fast auto-probe + cache/prune,
-client-only, no wire change) → 2 (auto-apply policy, client-only) → 5 (ITOM
-distribution, wire addition, land last with its own version gate). Items 1–4 are
-client-local and fully testable here; item 5 coordinates with the ITOM server and
-should be reviewed before build.
+4 (budget sums ceilings — safe, immediate; **done**) → 1+3 (fast auto-probe +
+cache/prune, client-only, no wire change) → 2 (auto-apply policy, client-only) →
+import-link codec (client config) → 5 (server-owned list + cache distribution,
+wire addition, with its own version gate) → app wiring. Items 1–4 are client-local
+and fully testable here; the distribution frame is the one wire addition and lands
+behind the `4.1.0-rc1` gate.
 
 ### Future extension — dynamic requalification feedback loop
 
