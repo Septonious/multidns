@@ -138,10 +138,13 @@ manual tuning run.
 
 ### The five gaps to close
 
-1. **Fast automatic probe.** Add a fast variant of `FindOptimalParameters`
-   (fewer sizes, short counts, resolvers probed in parallel, bounded wall-clock)
-   that runs on startup for any pooled resolver with no cached settings, and when
-   a resolver is added. Keep the existing thorough sweep for explicit tuning.
+1. **Fast automatic probe, built only on demand.** Add a fast variant of
+   `FindOptimalParameters` (fewer sizes, short counts, resolvers probed in
+   parallel, bounded wall-clock). It runs **only** in two cases: the cache has no
+   entry for a resolver (first time that resolver is seen), or the instability
+   trigger below fires for it. Never a blanket re-probe on connect — a normal
+   connect inherits existing values and probes nothing. Keep the existing thorough
+   sweep for explicit tuning.
 2. **Auto-apply as advisory ceiling.** Today tuning is "recommendations, never
    silent edits." The user explicitly wants automation, so reverse that *for the
    learned values only*: apply measured settings as the **starting ceiling**, with
@@ -149,11 +152,14 @@ manual tuning run.
    loss. Settings are advisory ceilings, never floors — this honours both "squeeze
    the maximum" and "be careful not to overload it." (This policy reversal is the
    first decision worth a human confirming.)
-3. **Cache keyed by address, invalidate on removal.** `ResolverSettings` already
-   is the cache; add: load persisted settings at startup, probe only addresses
-   missing from it, and **prune entries for addresses no longer in the pool** so
-   the cache lives exactly "until the resolver leaves the list." Consider a small
-   freshness stamp so a resolver whose network moved can be re-probed.
+3. **Server is the authoritative store; client cache is a warm fallback.** Both
+   the resolver list and the per-resolver qualification caches live on the server,
+   keyed by resolver address. On connect the client receives the current list and
+   cache and uses them as-is. The client-side `ResolverSettings` map is a warm
+   fallback for first contact or offline use, not the source of truth. An entry is
+   built only on a miss (resolver absent from the cache) or the instability trigger;
+   it lives "until the resolver leaves the list," so pruning follows the server's
+   list. A small freshness stamp lets a resolver whose network moved be re-probed.
 4. **Budget sums learned ceilings.** The 0.4.0 scaling budget (workstream 1)
    currently sizes the aggregate from a `64·n` heuristic. Change it to sum
    `pathCeiling(addr)` over the pool: this degenerates to the present behaviour
@@ -161,16 +167,16 @@ manual tuning run.
    learned limits are what the scaling budget sums over." Small, testable, and the
    natural coupling of #1 and #4. **Safe to land ahead of the rest** because it is
    backward-compatible with an empty cache.
-5. **ITOM server-side precompute + distribution.** For ITOM, the server already
-   knows the resolver pool and can run qualification once centrally, then hand each
-   new client a `map[string]ResolverSettings` so clients skip startup probing. The
-   `HelloV4` handshake already carries a client→server `Receive` limit; the
-   symmetric server→client capability blob is the vehicle. Deliver it either in the
-   profile the client already receives, or as an additive, **versioned, optional**
-   field in `WelcomeV4`/a post-handshake control frame — same discipline as the
-   envelope change: additive, version-gated, advisory, and a client still backs off
-   on live loss. (This is a wire addition and the second decision worth a human
-   confirming before implementation.)
+5. **ITOM server-side precompute + distribution.** The server owns the resolver
+   list and runs qualification centrally, then hands each client the list plus a
+   `map[string]ResolverSettings` so clients skip probing entirely on the normal
+   path. The `HelloV4` handshake already carries a client→server `Receive` limit;
+   the symmetric server→client list+cache blob is the vehicle. Deliver it either in
+   the profile the client already receives, or as an additive, **versioned,
+   optional** field in `WelcomeV4`/a post-handshake control frame — same discipline
+   as the envelope change: additive, version-gated, advisory, and a client still
+   backs off on live loss. (This is a wire addition and the second decision worth a
+   human confirming before implementation.)
 
 ### Suggested landing order
 
@@ -217,13 +223,13 @@ builds on gaps 1–5; not part of the initial 0.4.0 cut.)
 
 Keep the client side fast and simple:
 
-- **Refresh on every connect.** The client pulls current qualification values at
-  each session initialization (every time the user presses connect), not only on
-  first-ever startup. Because the server has precomputed the fleet profiles
-  (gap 5), this is just the handshake/profile the client already receives — no
-  probing delay on connect. The local cache is a warm fallback for offline/first
-  contact and for values the server has not got, not the source of truth once a
-  session is up.
+- **Inherit on connect; never re-probe on connect.** At each session
+  initialization (every time the user presses connect) the client receives the
+  server's current resolver list and qualification cache and uses them as-is. It
+  runs no requalification sweep on the connect path — that would add a probing
+  delay for no reason when the server already holds current values. Probing is
+  built lazily only on a cache miss or the instability trigger (gap 1), so a normal
+  connect is just: receive list + cache, apply, go.
 - **Server-initiated mid-session update.** During an active session the server may
   send a small control message carrying revised per-resolver settings (the merged
   fleet correction from the requalification loop above). It is an additive,
