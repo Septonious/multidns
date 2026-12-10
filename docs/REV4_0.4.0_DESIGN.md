@@ -103,3 +103,79 @@ target ≥10 Mbps bidirectional with stable latency.
 `TransportVersion` is now `4.1.0-rc1` (was `4.0.0-rc11`). The envelope change is
 not wire-compatible with GCM Rev4 peers, so this is a minor bump (Rev4 identity
 retained, lighter wire + scaling). Server and client must update together.
+
+---
+
+## Appendix A — Workstream 4 design: cached per-resolver qualification
+
+This is the detailed plan for workstream 4, the piece to build carefully. The
+headline finding from grounding it in the existing code: **the measurement
+already exists and the application path is already wired.** Workstream 4 is
+automation, caching, budget-coupling and (for ITOM) distribution — not a new
+probing engine. This keeps it low-risk.
+
+### What already exists (build on, do not rewrite)
+
+- `ResolverSettings{MTU, UploadMTU, TXWorkers, RXWorkers}` per resolver, stored
+  in `Profile.ResolverSettings[addr]` and already JSON-persisted with the profile.
+  `config.go` normalises/prunes it on load.
+- `Client.FindOptimalParameters` (`core/tuning.go`) already measures, per
+  resolver, over an authenticated `opTune` probe with deterministic incompressible
+  payload: the largest full-success **reply size** (sweep 512/768/900/1024/1232 —
+  this is workstream 2, done per-resolver and already reaching the 1232 ceiling),
+  the largest reliable **upload size**, and the best stable **TX and RX worker
+  counts** by ramping 1→64 and rejecting the first step that adds loss or crosses
+  the loaded-RTT knee (`stableWithin`). Output: `map[string]ResolverSettings`.
+- Application is already wired: `pathCeiling(addr)` returns
+  `max(TXWorkers, RXWorkers)` as the per-path AIMD ceiling when known (else 64);
+  `readCapacity`/`downloadCapacityMTU` and `udp_transport` honour `MTU`; bulk and
+  admission read the settings. **Populating `ResolverSettings[addr]` is sufficient
+  to make every live controller use the learned limits.**
+
+So workstream 2 is effectively subsumed here: per-resolver reply-size is already
+measured; it just needs to be auto-applied via the cache instead of requiring a
+manual tuning run.
+
+### The five gaps to close
+
+1. **Fast automatic probe.** Add a fast variant of `FindOptimalParameters`
+   (fewer sizes, short counts, resolvers probed in parallel, bounded wall-clock)
+   that runs on startup for any pooled resolver with no cached settings, and when
+   a resolver is added. Keep the existing thorough sweep for explicit tuning.
+2. **Auto-apply as advisory ceiling.** Today tuning is "recommendations, never
+   silent edits." The user explicitly wants automation, so reverse that *for the
+   learned values only*: apply measured settings as the **starting ceiling**, with
+   the live AIMD controllers and guards still free to back off below them on real
+   loss. Settings are advisory ceilings, never floors — this honours both "squeeze
+   the maximum" and "be careful not to overload it." (This policy reversal is the
+   first decision worth a human confirming.)
+3. **Cache keyed by address, invalidate on removal.** `ResolverSettings` already
+   is the cache; add: load persisted settings at startup, probe only addresses
+   missing from it, and **prune entries for addresses no longer in the pool** so
+   the cache lives exactly "until the resolver leaves the list." Consider a small
+   freshness stamp so a resolver whose network moved can be re-probed.
+4. **Budget sums learned ceilings.** The 0.4.0 scaling budget (workstream 1)
+   currently sizes the aggregate from a `64·n` heuristic. Change it to sum
+   `pathCeiling(addr)` over the pool: this degenerates to the present behaviour
+   when uncached (ceiling defaults to 64) and becomes exact once probed — "these
+   learned limits are what the scaling budget sums over." Small, testable, and the
+   natural coupling of #1 and #4. **Safe to land ahead of the rest** because it is
+   backward-compatible with an empty cache.
+5. **ITOM server-side precompute + distribution.** For ITOM, the server already
+   knows the resolver pool and can run qualification once centrally, then hand each
+   new client a `map[string]ResolverSettings` so clients skip startup probing. The
+   `HelloV4` handshake already carries a client→server `Receive` limit; the
+   symmetric server→client capability blob is the vehicle. Deliver it either in the
+   profile the client already receives, or as an additive, **versioned, optional**
+   field in `WelcomeV4`/a post-handshake control frame — same discipline as the
+   envelope change: additive, version-gated, advisory, and a client still backs off
+   on live loss. (This is a wire addition and the second decision worth a human
+   confirming before implementation.)
+
+### Suggested landing order
+
+4 (budget sums ceilings — safe, immediate) → 1+3 (fast auto-probe + cache/prune,
+client-only, no wire change) → 2 (auto-apply policy, client-only) → 5 (ITOM
+distribution, wire addition, land last with its own version gate). Items 1–4 are
+client-local and fully testable here; item 5 coordinates with the ITOM server and
+should be reviewed before build.
