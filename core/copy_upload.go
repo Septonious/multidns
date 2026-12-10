@@ -51,6 +51,7 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 	var block []byte
 	var sourceErr error
 	var total int64
+	startSeq := s.writeSeq
 	next, acknowledged, completed := 0, 0, 0
 	active := false
 	setActive := func(on bool) {
@@ -82,7 +83,11 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 				// opWrite carries no selective-ACK in Rev4.2: it only ever acked the
 				// download direction, which the continuous opRead flow already covers,
 				// so leaving it off keeps every upload query at the 7-byte RPC header.
-				_, err := s.client.rpc(ctx, frame{Op: opWrite, Stream: s.id, Seq: seq, Data: data, Bulk: bulk}, s.base)
+				f := frame{Op: opWrite, Stream: s.id, Seq: seq, Data: data, Bulk: bulk}
+				if s.client.Profile.ProtocolVersion == 4 && f.Bulk {
+					f.foreground = func() bool { return s.writeHead.Load() == seq }
+				}
+				_, err := s.client.rpc(ctx, f, s.base)
 				results <- completion{index, size, err}
 			}()
 		}
@@ -121,6 +126,7 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 			}
 			delete(pending, acknowledged)
 			acknowledged++
+			s.writeHead.Store(startSeq + uint32(acknowledged))
 			total += int64(r.size)
 			s.client.uploaded.Add(uint64(r.size))
 			s.traffic.Add(uint64(r.size))

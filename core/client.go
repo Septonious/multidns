@@ -48,6 +48,10 @@ type Stats struct {
 	Streams    int64  `json:"streams"`
 }
 type Client struct {
+	orderedHedges                               int
+	txPacer, rxPacer                            directionPacer
+	admissionTimer                              *time.Timer
+	admissionWakeAt                             time.Time
 	readGuard                                   receiveGuard
 	replayReplies, invalidEnvelopes, invalidDNS atomic.Uint64
 	rev4Mu                                      sync.Mutex
@@ -61,7 +65,7 @@ type Client struct {
 	writeGuard                                  receiveGuard
 
 	dataHedges, controlHedges atomic.Uint64
-	flowFlight                map[flowKey]int
+	flowCredits               map[flowKey]*flowCredit
 	activeReaders             map[uint32]time.Time
 	activeUploads             atomic.Int64
 
@@ -214,6 +218,8 @@ func (c *Client) StatsJSON() string {
 	spares := append([]string(nil), c.spares...)
 	queued := len(c.admissions)
 	guard := c.readGuard.snapshot(c.receiveLimitLocked())
+	writeGuard := c.writeGuard.snapshot(c.transmitLimitLocked())
+	rateDelayed := [2]uint64{c.rxPacer.delayed, c.txPacer.delayed}
 	oldestMS := 0.0
 	for _, a := range c.admissions {
 		oldestMS = max(oldestMS, float64(time.Since(a.started).Microseconds())/1000)
@@ -221,14 +227,17 @@ func (c *Client) StatsJSON() string {
 	c.adaptiveMu.Unlock()
 	b, _ := json.Marshal(struct {
 		Stats
-		Groups        []Group           `json:"groups"`
-		Resolvers     []ResolverHealth  `json:"resolvers"`
-		Spares        []string          `json:"spares"`
-		Queued        int               `json:"admission_queued"`
-		OldestMS      float64           `json:"oldest_admission_ms"`
-		ReceiveGuard  receiveGuardStats `json:"receive_guard"`
-		InvalidDetail invalidReplyStats `json:"invalid_reply_detail"`
-	}{c.Stats(), c.groupsSnapshot(), c.healthSnapshot(), spares, queued, oldestMS, guard, c.invalidReplyStats()})
+		Groups              []Group           `json:"groups"`
+		Resolvers           []ResolverHealth  `json:"resolvers"`
+		Spares              []string          `json:"spares"`
+		Queued              int               `json:"admission_queued"`
+		OldestMS            float64           `json:"oldest_admission_ms"`
+		ReceiveGuard        receiveGuardStats `json:"receive_guard"`
+		TransmitGuard       receiveGuardStats `json:"transmit_guard"`
+		ReceivePacingWaits  uint64            `json:"receive_pacing_waits,omitempty"`
+		TransmitPacingWaits uint64            `json:"transmit_pacing_waits,omitempty"`
+		InvalidDetail       invalidReplyStats `json:"invalid_reply_detail"`
+	}{c.Stats(), c.groupsSnapshot(), c.healthSnapshot(), spares, queued, oldestMS, guard, writeGuard, rateDelayed[0], rateDelayed[1], c.invalidReplyStats()})
 	return string(b)
 }
 func freshNonce() uint64 {
@@ -250,16 +259,32 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 		f frame
 		e error
 	}
-	groups := c.groupsSnapshot()
-	targets := c.raceTargets(groups[group%len(groups)], f.isBulk())
+	adaptiveData := c.Profile.Adaptive && (f.Op == opRead || f.Op == opWrite)
+	var targets []string
+	if !adaptiveData {
+		groups := c.groupsSnapshot()
+		targets = c.raceTargets(groups[group%len(groups)], f.isBulk())
+	}
+	bytes := 0
+	if c.Profile.ProtocolVersion == 4 {
+		switch f.Op {
+		case opWrite:
+			bytes = len(f.Data)
+		case opRead:
+			bytes = f.readSize
+			if bytes == 0 {
+				bytes = chunkSize
+			}
+		}
+	}
 	hedgeDelay := time.Duration(0)
 	if c.Profile.Adaptive && f.Op != opRead && f.Op != opWrite {
 		targets, hedgeDelay = c.controlTargets(targets)
 	}
 	var primaryRelease func()
-	if c.Profile.Adaptive && (f.Op == opRead || f.Op == opWrite) {
+	if adaptiveData {
 		var primary string
-		primary, primaryRelease, e = c.acquirePriorityPath(ctx, targets, f.Op, f.Bulk, f.Stream, f.foreground)
+		primary, primaryRelease, e = c.acquirePriorityPath(ctx, targets, f.Op, f.Bulk, f.Stream, f.foreground, bytes)
 		if e != nil {
 			return frame{}, e
 		}
@@ -294,8 +319,9 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 			if index == 0 && primaryRelease != nil {
 				release = primaryRelease
 			} else if index > 0 && primaryRelease != nil {
-				addr, release, err = c.tryAlternative(targets[0], f.Op, f.Stream)
-			} else {
+				addr, release, err = c.tryAlternative(targets[0], f.Op, f.Stream, bytes,
+					c.Profile.ProtocolVersion == 4 && !f.isBulk())
+			} else if err = c.waitDirection(raceCtx, f.Op, bytes, f.isBulk()); err == nil {
 				release, err = c.acquirePath(raceCtx, addr, f.Op)
 			}
 			if err != nil {
@@ -415,6 +441,13 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 				} else if f.Op == opWrite {
 					size = len(f.Data)
 				}
+			}
+			if err == nil && f.Op == opRead && bytes > size {
+				c.adaptiveMu.Lock()
+				c.rxPacer.refill(time.Now())
+				c.rxPacer.bytes = min(directionBurst, c.rxPacer.bytes+float64(bytes-size))
+				c.wakeAdmissionsLocked()
+				c.adaptiveMu.Unlock()
 			}
 			// A tiny WAIT is not evidence that this path can carry large replies.
 			if attempt.fallback && f.Op == opRead && (err != nil || size > 0) {
@@ -562,12 +595,13 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 	if network == "udp" {
 		data = []byte("udp:" + address)
 	}
-	opened, e := c.rpc(ctx, frame{Op: opOpen, Stream: id, Seq: queuedWriteACK | extendedUploadWindow | uint32(c.readCapacity())<<8, Data: data}, base)
+	readSize := c.readCapacity()
+	opened, e := c.rpc(ctx, frame{Op: opOpen, Stream: id, Seq: queuedWriteACK | extendedUploadWindow | uint32(readSize)<<8, Data: data}, base)
 	if e != nil {
 		return nil, e
 	}
 	streamCtx, cancel := context.WithCancel(c.ctx)
-	s := &Conn{client: c, id: id, base: base, ctx: streamCtx, cancel: cancel, queuedACK: len(opened) == 1 && opened[0]&byte(queuedWriteACK) != 0}
+	s := &Conn{client: c, id: id, base: base, readSize: readSize, ctx: streamCtx, cancel: cancel, queuedACK: len(opened) == 1 && opened[0]&byte(queuedWriteACK) != 0}
 	s.writeLimit = 64
 	if s.queuedACK && opened[0]&byte(extendedUploadWindow) != 0 {
 		s.writeLimit = largeUploadWindow
@@ -601,6 +635,7 @@ type Conn struct {
 
 	queuedACK  bool
 	writeLimit int
+	readSize   int
 	readWake   chan struct{}
 	traffic    atomic.Uint64
 
@@ -612,6 +647,7 @@ type Conn struct {
 	readMu, writeMu, deadlineMu sync.Mutex
 	readDeadline, writeDeadline time.Time
 	readSeq                     atomic.Uint32
+	writeHead                   atomic.Uint32
 	headSeq                     atomic.Uint32 // next chunk required by ordered delivery
 	writeSeq                    uint32
 	reads                       chan readResult
@@ -713,7 +749,7 @@ func (s *Conn) prefetch() {
 				defer stop()
 				requestCtx = limited
 			}
-			f := frame{Op: opRead, Stream: s.id, Seq: seq,
+			f := frame{Op: opRead, Stream: s.id, Seq: seq, readSize: s.readSize,
 				Bulk: s.traffic.Load() >= 4096 && seq != epoch, wake: s.activityChannel}
 			if s.client.Profile.ProtocolVersion == 4 && f.Bulk {
 				// A queued speculative request may become the required head
@@ -843,6 +879,7 @@ func (s *Conn) Write(b []byte) (int, error) {
 	window := s.window(opWrite)
 	results := make(chan completion, largeUploadWindow)
 	pending := make(map[int]completion, window)
+	startSeq := s.writeSeq
 	next, acknowledged, completed, offset, total := 0, 0, 0, 0, 0
 	for offset < len(b) || acknowledged < next {
 		window = s.window(opWrite)
@@ -858,7 +895,11 @@ func (s *Conn) Write(b []byte) (int, error) {
 			go func() {
 				// Rev4.2 upload frames omit the selective-ACK (download-only, and
 				// carried redundantly on opRead), keeping the RPC header at 7 bytes.
-				_, err := s.client.rpc(ctx, frame{Op: opWrite, Stream: s.id, Seq: seq, Data: data, Bulk: len(b) > 1024 && s.traffic.Load() >= 4096}, s.group(seq, opWrite))
+				f := frame{Op: opWrite, Stream: s.id, Seq: seq, Data: data, Bulk: len(b) > 1024 && s.traffic.Load() >= 4096}
+				if s.client.Profile.ProtocolVersion == 4 && f.Bulk {
+					f.foreground = func() bool { return s.writeHead.Load() == seq }
+				}
+				_, err := s.client.rpc(ctx, f, s.group(seq, opWrite))
 				results <- completion{index, size, err}
 			}()
 		}
@@ -879,6 +920,7 @@ func (s *Conn) Write(b []byte) (int, error) {
 			}
 			delete(pending, acknowledged)
 			acknowledged++
+			s.writeHead.Store(startSeq + uint32(acknowledged))
 			total += result.size
 			s.client.uploaded.Add(uint64(result.size))
 			s.traffic.Add(uint64(result.size))

@@ -43,6 +43,7 @@ func (c *Client) ResetSockets() {
 	if c.Profile.ProtocolVersion == 4 {
 		c.adaptiveMu.Lock()
 		c.readGuard = receiveGuard{}
+		c.writeGuard = receiveGuard{}
 		for _, p := range c.paths {
 			p.probeFloor = 0
 			p.rx.minimum, p.rx.rtt, p.rx.variance = 0, 0, 0

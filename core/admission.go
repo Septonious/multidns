@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"time"
 )
 
@@ -16,6 +17,8 @@ type admission struct {
 	op         byte
 	started    time.Time
 	foreground func() bool
+	bytes      int
+	credit     *flowCredit
 }
 
 func (a *admission) isBulk() bool {
@@ -32,7 +35,54 @@ func (c *Client) wakeAdmissionsLocked() {
 		default:
 		}
 	}
+	c.armAdmissionTimerLocked()
 }
+
+func (c *Client) armAdmissionTimerLocked() {
+	if len(c.admissions) == 0 || c.ctx.Err() != nil {
+		if c.admissionTimer != nil {
+			c.admissionTimer.Stop()
+			c.admissionTimer = nil
+		}
+		return
+	}
+	now := time.Now()
+	delay := 20 * time.Millisecond
+	for _, p := range []*directionPacer{&c.txPacer, &c.rxPacer} {
+		if !p.wakeAt.IsZero() {
+			delay = min(delay, max(time.Millisecond, p.wakeAt.Sub(now)))
+		}
+	}
+	at := now.Add(delay)
+	if c.admissionTimer != nil {
+		if !at.Before(c.admissionWakeAt) {
+			return
+		}
+		c.admissionTimer.Stop()
+	}
+	c.admissionWakeAt = at
+	if delay < 20*time.Millisecond && c.diagnostics.Load() {
+		for _, p := range []*directionPacer{&c.txPacer, &c.rxPacer} {
+			if !p.wakeAt.IsZero() && !p.wakeAt.After(at) {
+				p.delayed++
+			}
+		}
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		c.adaptiveMu.Lock()
+		defer c.adaptiveMu.Unlock()
+		if c.admissionTimer != timer {
+			return
+		}
+		c.admissionTimer = nil
+		if c.ctx.Err() == nil && len(c.admissions) > 0 {
+			c.wakeAdmissionsLocked()
+		}
+	})
+	c.admissionTimer = timer
+}
+
 func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 	// Reserve global credits in the fair queue, before assigning a resolver.
 	// Otherwise unsent reads can occupy path leases behind the global RX cap.
@@ -68,7 +118,7 @@ func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 	settings := c.resolverSettings(addr)
 	// Small windows retain all their credits; larger windows keep one position
 	// available for a short foreground request.
-	limit := p.limit
+	limit := c.sharedPathLimitLocked(p)
 	if p.preferTCP {
 		limit = min(limit, 5)
 	}
@@ -93,12 +143,30 @@ func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 		}
 		return p.reads < rx
 	}
+	if c.Profile.ProtocolVersion == 4 {
+		tx := p.limit
+		if bulk && tx > 8 {
+			tx--
+		}
+		if p.flight-p.reads >= tx {
+			return false
+		}
+	}
 	if p.preferTCP && p.flight-p.reads >= 4 {
 		return false
 	}
 	return settings.TXWorkers == 0 || p.flight-p.reads < settings.TXWorkers
 }
 func (c *Client) leasePathLocked(addr string, op byte, bulk bool) func() {
+	p := c.reservePathLocked(addr, op, bulk)
+	return func() {
+		c.adaptiveMu.Lock()
+		c.releasePathLocked(p, op, bulk)
+		c.adaptiveMu.Unlock()
+	}
+}
+
+func (c *Client) reservePathLocked(addr string, op byte, bulk bool) *pathState {
 	p := c.pathLocked(addr)
 	c.leasedData++
 	p.flight++
@@ -111,24 +179,27 @@ func (c *Client) leasePathLocked(addr string, op byte, bulk bool) func() {
 	} else if op == opWrite {
 		c.leasedWrites++
 	}
-	return func() {
-		c.adaptiveMu.Lock()
-		p.flight--
-		c.leasedData--
-		if bulk {
-			p.bulk--
-		}
-		if op == opRead {
-			p.reads--
-			c.leasedReads--
-		} else if op == opWrite {
-			c.leasedWrites--
-		}
-		p.signal()
-		c.wakeAdmissionsLocked()
-		c.adaptiveMu.Unlock()
-	}
+	return p
 }
+
+func (c *Client) releasePathLocked(p *pathState, op byte, bulk bool) {
+	p.flight--
+	c.leasedData--
+	if bulk {
+		p.bulk--
+	}
+	if op == opRead {
+		p.reads--
+		c.leasedReads--
+	} else if op == opWrite {
+		c.leasedWrites--
+	}
+	if p.waiting > 0 {
+		p.signal()
+	}
+	c.wakeAdmissionsLocked()
+}
+
 func (c *Client) tryPath(addr string, op byte, streams ...uint32) (func(), error) {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
@@ -139,21 +210,25 @@ func (c *Client) tryPath(addr string, op byte, streams ...uint32) (func(), error
 	if len(streams) > 0 {
 		stream = streams[0]
 	}
-	return c.leaseFlowLocked(addr, op, true, stream), nil
+	return c.leaseFlowLocked(addr, op, true, stream, false), nil
 }
 
-// Opportunistic redundancy never jumps ahead of queued unique work, and its
-// physical lease is held until the original DNS exchange has actually ended.
-func (c *Client) tryAlternative(primary string, op byte, stream uint32) (string, func(), error) {
+// Bulk redundancy yields to queued unique work. A few ordered heads can
+// use the foreground reserve to prevent a single drop from stalling a flow.
+func (c *Client) tryAlternative(primary string, op byte, stream uint32, bytes int, foreground bool) (string, func(), error) {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
-	if len(c.admissions) > 0 {
+	if foreground && c.orderedHedges >= 8 || !foreground && len(c.admissions) > 0 {
+		return "", nil, errPathBusy
+	}
+	pacer := c.directionPacer(op)
+	if pacer != nil && bytes > 0 && pacer.wait(time.Now(), bytes, !foreground) > 0 {
 		return "", nil, errPathBusy
 	}
 	best, cost := "", math.MaxFloat64
 	for _, g := range c.groups {
 		for _, addr := range g.Resolvers {
-			if addr == primary || !c.pathAvailableLocked(addr, op, true) {
+			if addr == primary || !c.pathAvailableLocked(addr, op, !foreground) {
 				continue
 			}
 			p := c.pathLocked(addr)
@@ -175,7 +250,13 @@ func (c *Client) tryAlternative(primary string, op byte, stream uint32) (string,
 	if best == "" {
 		return "", nil, errPathBusy
 	}
-	return best, c.leaseFlowLocked(best, op, true, stream), nil
+	if pacer != nil {
+		pacer.bytes -= float64(bytes)
+	}
+	if foreground {
+		c.orderedHedges++
+	}
+	return best, c.leaseFlowLocked(best, op, !foreground, stream, foreground), nil
 }
 
 // One shared admission queue with per-flow fairness replaces hundreds of requests
@@ -189,9 +270,15 @@ func (c *Client) acquireAnyPath(ctx context.Context, preferred []string, op byte
 	return c.acquirePriorityPath(ctx, preferred, op, bulk, stream, nil)
 }
 
-func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op byte, bulk bool, stream uint32, foreground func() bool) (string, func(), error) {
+func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op byte, bulk bool, stream uint32, foreground func() bool, charge ...int) (string, func(), error) {
 	a := &admission{wake: make(chan struct{}, 1), stream: stream, bulk: bulk, op: op, started: time.Now(), foreground: foreground}
+	if len(charge) > 0 {
+		a.bytes = charge[0]
+	}
 	c.adaptiveMu.Lock()
+	key := flowKey{stream, op}
+	a.credit = c.flowCreditLocked(key)
+	a.credit.waiters++
 	c.admissions = append(c.admissions, a)
 	if op == opWrite {
 		c.waitingWrites++
@@ -200,12 +287,18 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 	remove := func() {
 		for i, v := range c.admissions {
 			if v == a {
-				c.admissions = append(c.admissions[:i], c.admissions[i+1:]...)
+				copy(c.admissions[i:], c.admissions[i+1:])
+				c.admissions[len(c.admissions)-1] = nil
+				c.admissions = c.admissions[:len(c.admissions)-1]
 				break
 			}
 		}
 		if op == opWrite {
 			c.waitingWrites--
+		}
+		a.credit.waiters--
+		if a.credit.flight == 0 && a.credit.waiters == 0 {
+			delete(c.flowCredits, key)
 		}
 		c.admissionChoiceValid = false
 	}
@@ -228,18 +321,17 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 		chosen := ""
 		best := math.MaxFloat64
 		sum := 0.0
+		if p := c.directionPacer(op); turn && p != nil && a.bytes > 0 && p.wait(time.Now(), a.bytes, bulk) > 0 {
+			turn = false
+			c.wakeAdmissionsLocked()
+		}
 		if turn {
-			candidates := append([]string(nil), preferred...)
-			seen := map[string]bool{}
-			for _, addr := range candidates {
-				seen[addr] = true
-			}
-			// Affinity is a preference, never a reason to idle available healthy paths.
+			var inline [100]string
+			candidates := append(inline[:0], preferred...)
 			for _, group := range c.groups {
 				for _, addr := range group.Resolvers {
-					if !seen[addr] {
+					if !slices.Contains(preferred, addr) {
 						candidates = append(candidates, addr)
-						seen[addr] = true
 					}
 				}
 			}
@@ -249,7 +341,7 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 			// every path. Park chronically lossy paths from bulk dispatch while clean
 			// paths can carry it — they stay available for foreground and hedges.
 			parkLossy := false
-			if bulk {
+			if bulk && op == opWrite {
 				healthy, lossy := 0, 0
 				for _, addr := range candidates {
 					if !c.pathAvailableLocked(addr, op, bulk) {
@@ -308,8 +400,11 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 			if bulk {
 				c.dispatchDeficits[chosen] -= sum
 			}
+			if pacer := c.directionPacer(op); pacer != nil {
+				pacer.bytes -= float64(a.bytes)
+			}
+			release := c.leaseFlowLocked(chosen, op, bulk, stream, false)
 			remove()
-			release := c.leaseFlowLocked(chosen, op, bulk, stream)
 			c.wakeAdmissionsLocked()
 			if h := c.health[chosen]; h != nil && c.diagnostics.Load() {
 				ms := float64(time.Since(a.started).Microseconds()) / 1000
@@ -320,16 +415,13 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 			return chosen, release, nil
 		}
 		wake := a.wake
+		c.armAdmissionTimerLocked()
 		c.adaptiveMu.Unlock()
-		// A short wake also bounds priority aging when no exchange completes.
-		timer := time.NewTimer(20 * time.Millisecond)
 		select {
 		case <-wake:
 		case <-ctx.Done():
 		case <-c.ctx.Done():
-		case <-timer.C:
 		}
-		timer.Stop()
 		c.adaptiveMu.Lock()
 	}
 }
@@ -342,8 +434,8 @@ func (c *Client) nextAdmissionLocked() *admission {
 	if c.admissionChoiceValid && now.Sub(c.admissionChoiceAt) < 10*time.Millisecond {
 		return c.admissionChoice
 	}
-	available := map[int]bool{}
-	checked := map[int]bool{}
+	var available, checked [16]bool
+	c.txPacer.wakeAt, c.rxPacer.wakeAt = time.Time{}, time.Time{}
 	ready := func(a *admission) bool {
 		class := int(a.op) * 2
 		bulk := a.isBulk()
@@ -366,16 +458,31 @@ func (c *Client) nextAdmissionLocked() *admission {
 	var chosen *admission
 	best := int(^uint(0) >> 1)
 	for _, a := range c.admissions {
-		if !ready(a) {
-			continue
+		if p := c.directionPacer(a.op); p != nil && a.bytes > 0 {
+			if delay := p.wait(now, a.bytes, a.isBulk()); delay > 0 {
+				at := now.Add(delay)
+				if p.wakeAt.IsZero() || at.Before(p.wakeAt) {
+					p.wakeAt = at
+				}
+				continue
+			}
 		}
-		score := 2 * c.flowFlight[flowKey{a.stream, a.op}]
+		credit := a.credit
+		if credit == nil {
+			credit = c.flowCredits[flowKey{a.stream, a.op}]
+		}
+		score := 0
+		if credit != nil {
+			score = 2 * credit.flight
+		}
 		if a.isBulk() && now.Sub(a.started) < 50*time.Millisecond {
 			score++
 		}
-		if chosen == nil || score < best {
-			chosen = a
-			best = score
+		if score < best && ready(a) {
+			chosen, best = a, score
+			if score == 0 {
+				break
+			}
 		}
 	}
 
@@ -385,30 +492,46 @@ func (c *Client) nextAdmissionLocked() *admission {
 	return chosen
 }
 
-func (c *Client) leaseFlowLocked(addr string, op byte, bulk bool, stream uint32) func() {
-	release := c.leasePathLocked(addr, op, bulk)
-	if c.flowFlight == nil {
-		c.flowFlight = map[flowKey]int{}
+type flowCredit struct {
+	flight  int
+	waiters int
+}
+
+func (c *Client) flowCreditLocked(key flowKey) *flowCredit {
+	if c.flowCredits == nil {
+		c.flowCredits = make(map[flowKey]*flowCredit)
 	}
+	credit := c.flowCredits[key]
+	if credit == nil {
+		credit = new(flowCredit)
+		c.flowCredits[key] = credit
+	}
+	return credit
+}
+
+func (c *Client) leaseFlowLocked(addr string, op byte, bulk bool, stream uint32, hedge bool) func() {
+	p := c.reservePathLocked(addr, op, bulk)
 	key := flowKey{stream, op}
-	c.flowFlight[key]++
-	p := c.pathLocked(addr)
+	credit := c.flowCreditLocked(key)
+	credit.flight++
 	if p.streams == nil {
 		p.streams = map[uint32]int{}
 	}
 	p.streams[stream]++
 	return func() {
 		c.adaptiveMu.Lock()
-		c.flowFlight[key]--
+		credit.flight--
+		if hedge {
+			c.orderedHedges--
+		}
 		p.streams[stream]--
 		if p.streams[stream] == 0 {
 			delete(p.streams, stream)
 		}
-		if c.flowFlight[key] == 0 {
-			delete(c.flowFlight, key)
+		if credit.flight == 0 && credit.waiters == 0 {
+			delete(c.flowCredits, key)
 		}
-		c.wakeAdmissionsLocked()
+		c.releasePathLocked(p, op, bulk)
 		c.adaptiveMu.Unlock()
-		release()
 	}
 }

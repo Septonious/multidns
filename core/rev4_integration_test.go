@@ -20,7 +20,7 @@ import (
 const rev4TestKey = "00112233445566778899aabbccddeeff"
 const rev4SecondKey = "112233445566778899aabbccddeeff00"
 
-func rev4TestServer(t *testing.T) *Server {
+func rev4TestServer(t testing.TB) *Server {
 	t.Helper()
 	s, e := NewServerWithUsers("t.test", fmt.Sprintf("{\"10000001\":\"%s\",\"10000002\":\"%s\"}", rev4TestKey, rev4SecondKey))
 	if e != nil {

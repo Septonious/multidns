@@ -19,9 +19,9 @@ func TestLightSummaryCountsUniqueResolverStreamsWithoutDebugSerialization(t *tes
 	addr := p.Groups[0].Resolvers[0]
 	c.recordStart(addr)
 	c.adaptiveMu.Lock()
-	one := c.leaseFlowLocked(addr, opWrite, true, 1)
-	read := c.leaseFlowLocked(addr, opRead, false, 1)
-	two := c.leaseFlowLocked(addr, opWrite, true, 2)
+	one := c.leaseFlowLocked(addr, opWrite, true, 1, false)
+	read := c.leaseFlowLocked(addr, opRead, false, 1, false)
+	two := c.leaseFlowLocked(addr, opWrite, true, 2, false)
 	c.adaptiveMu.Unlock()
 	check := func(want int) {
 		t.Helper()

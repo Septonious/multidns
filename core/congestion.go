@@ -114,7 +114,7 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 		// WAIT is not a congestion sample, but it can cautiously restore the
 		// startup floor when real queued work is starved after an old loss cut.
 		startup := min(c.pathCeiling(addr), max(2, min(8, c.Profile.Window)))
-		if (p.waiting > 0 || len(c.admissions) > 0) && p.limit < startup && now.Sub(p.lastCut) > time.Second && now.Sub(p.lastIdleGrowth) > 500*time.Millisecond {
+		if (c.Profile.ProtocolVersion != 4 || op == opWrite) && (p.waiting > 0 || len(c.admissions) > 0) && p.limit < startup && now.Sub(p.lastCut) > time.Second && now.Sub(p.lastIdleGrowth) > 500*time.Millisecond {
 			p.limit++
 			p.recoveries++
 			p.lastIdleGrowth = now
@@ -272,6 +272,16 @@ func (c *Client) writeDelayTargetMS(p *pathState) float64 {
 		target *= cellularBulkDelaySlack
 	}
 	return target
+}
+
+// A busy downloader can increase its read window independently. The larger
+// directional window determines the shared wire ceiling, while each direction
+// still has to earn its own credits.
+func (c *Client) sharedPathLimitLocked(p *pathState) int {
+	if c.Profile.ProtocolVersion == 4 {
+		return max(p.limit, c.readLimitLocked(p)+2)
+	}
+	return p.limit
 }
 
 func (c *Client) pathCeiling(addr string) int {

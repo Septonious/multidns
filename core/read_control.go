@@ -20,6 +20,9 @@ func (c *Client) readLimitLocked(p *pathState) int {
 	if p.preferTCP {
 		return 1
 	}
+	if c.Profile.ProtocolVersion == 4 {
+		return min(32, max(2, p.rx.limit))
+	}
 	return min(32, max(1, p.limit-2), max(2, p.rx.limit))
 }
 
@@ -88,7 +91,7 @@ func (c *Client) updateReadCapacityLocked(addr string, p *pathState, size int, e
 		}
 		r.successes = 0
 		// Shared total capacity still grows for a download-only session.
-		if p.limit < c.pathCeiling(addr) && now.Sub(p.lastCut) >= 200*time.Millisecond {
+		if c.Profile.ProtocolVersion != 4 && p.limit < c.pathCeiling(addr) && now.Sub(p.lastCut) >= 200*time.Millisecond {
 			p.limit++
 		}
 		p.signal()

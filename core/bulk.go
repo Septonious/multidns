@@ -92,7 +92,7 @@ func (c *Client) dataCapacity(op byte) int {
 				continue
 			}
 			path := c.pathLocked(addr)
-			limit := path.limit
+			limit := c.sharedPathLimitLocked(path)
 			settings := c.resolverSettings(addr)
 			if op == opRead {
 				if time.Now().Before(path.readRetryAt) || time.Now().Before(path.rx.retryAt) {
@@ -106,7 +106,7 @@ func (c *Client) dataCapacity(op byte) int {
 					limit = min(limit, settings.RXWorkers)
 				}
 			} else {
-				limit = max(1, limit-path.reads)
+				limit = min(path.limit, max(1, limit-path.reads))
 				if path.preferTCP {
 					limit = min(limit, 4)
 				}
@@ -117,8 +117,12 @@ func (c *Client) dataCapacity(op byte) int {
 			capacity += limit
 		}
 	}
-	if op == opRead && c.Profile.ProtocolVersion == 4 {
-		capacity = min(capacity, c.receiveLimitLocked())
+	if c.Profile.ProtocolVersion == 4 {
+		if op == opRead {
+			capacity = min(capacity, c.receiveLimitLocked())
+		} else {
+			capacity = min(capacity, c.transmitLimitLocked())
+		}
 	}
 	return min(cap(c.dataSlots), capacity)
 }

@@ -117,7 +117,7 @@ func TestPacingCancellationDoesNotLeakWireCredits(t *testing.T) {
 		for _, p := range c.paths {
 			flight += p.flight
 		}
-		flows := len(c.flowFlight)
+		flows := len(c.flowCredits)
 		c.adaptiveMu.Unlock()
 		if flight == 0 && flows == 0 {
 			break
