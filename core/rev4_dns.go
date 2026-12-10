@@ -11,7 +11,11 @@ import (
 	"github.com/miekg/dns"
 )
 
-const TransportVersion = "4.0.0-rc11"
+// 4.1.0-rc1 carries the MAC-only envelope (transport/v4/wire): HMAC-SHA256
+// authentication + replay + request binding, no GCM confidentiality, 24-byte
+// overhead. It does not interoperate with the 4.0.0-rc11 GCM wire; client and
+// server must run the same revision.
+const TransportVersion = "4.1.0-rc1"
 const rev4RPCHeader = 13
 const rev4HelloLabel = "h4"
 const rev4DataLabel = "r4"

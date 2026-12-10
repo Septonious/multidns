@@ -63,18 +63,29 @@ target ≥10 Mbps bidirectional with stable latency.
 ## Workstreams (all land in 0.4.0)
 
 1. **Resolver-scaling budget** (`core/client.go`, `admission.go`, guards): the
-   change above. Headline throughput unlock. [in progress]
-2. **Larger downstream replies**: probe per-resolver max usable TXT/EDNS reply
-   size and raise downstream payload from 768 B toward the ~1232 B EDNS ceiling
-   (multi-record if needed), negotiated by an additive capability bit. Higher
-   bytes-per-read multiplies download at fixed concurrency.
-3. **MAC-only envelope** (`transport/v4/wire`, `core/rev4_dns.go`): replace
-   AES-128-GCM (16-byte tag, 32-byte overhead) with an HMAC-authenticated
-   envelope (8-byte truncated tag, 24-byte overhead), plaintext payload + optional
-   zero-byte XOR obfuscation. Keeps UID/session identity, replay window and
-   request binding. Removes per-packet AES → CPU headroom for higher concurrency.
-   NOTE: no tunnel-payload confidentiality; application TLS still protects content;
-   XOR is anti-fingerprint only. This is a deliberate per-user requirement.
+   change above. Headline throughput unlock. [DONE — commit d85aef7]
+2. **Larger downstream replies**: FOLDED into workstream 4. The real EDNS-framed
+   ceiling is only ~835 B vs 768 B today (base64 ×1.333 + per-TXT length bytes +
+   echoed QNAME + RR/OPT headers against the 1232 B budget) — ~8% download, 0%
+   upload, and a blind global `chunkSize` bump perturbs a field-tuned constant and
+   risks middlebox truncation that loopback cannot measure. The right home is
+   per-resolver reply-size probing (workstream 4): learn each resolver's real max
+   reply size and use it, rather than globally raising a validated constant.
+3. **MAC-only envelope** (`transport/v4/wire`, `core/rev4_dns.go`): [DONE]
+   AES-128-GCM (16-byte tag, 32-byte overhead) is replaced by an HMAC-SHA256
+   authenticated envelope (8-byte truncated tag, **24-byte overhead**). HMAC is
+   keyed by the first 16 bytes of the per-direction handshake-derived key, so the
+   auth handshake (`transport/v4/auth`) is unchanged and client/server stay in
+   step. Payload is XOR-masked in place with a per-packet mask (domain-separated
+   SHA256 over key‖nonce-prefix‖packet-number), encrypt-then-MAC so the tag covers
+   the obfuscated wire bytes. Keeps UID/session identity, 8192-entry replay window
+   and request binding. The −8 bytes/frame land directly on the QNAME-bound upload
+   budget (`uploadCapacity` reserves `wire.Overhead`); per-packet AES is gone.
+   The wire deliberately does NOT interoperate with the GCM RC11 wire — guarded by
+   `TestRev4MacOnlyDivergesFromGcm`. NOTE: no tunnel-payload confidentiality;
+   application TLS still protects content; the XOR mask is anti-fingerprint only
+   (keeps wire bytes high-entropy, as GCM did for free). Deliberate per-user
+   requirement ("minimise encryption … we don't need it").
 4. **Cached per-resolver capability probing + qualification**: a fast automatic
    probe sweep that learns each resolver's limits — max sustainable in-flight /
    QPS, max reply size, loss/latency knee — run on first startup and whenever a
@@ -89,6 +100,6 @@ target ≥10 Mbps bidirectional with stable latency.
 
 ## Versioning
 
-`TransportVersion` moves from `4.0.0-rc11`. The envelope change is not
-wire-compatible with GCM Rev4 peers, so this is a minor bump: `4.1.0-rc1`
-(Rev4 identity retained, lighter wire + scaling). Server and client update together.
+`TransportVersion` is now `4.1.0-rc1` (was `4.0.0-rc11`). The envelope change is
+not wire-compatible with GCM Rev4 peers, so this is a minor bump (Rev4 identity
+retained, lighter wire + scaling). Server and client must update together.
