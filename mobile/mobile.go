@@ -251,3 +251,21 @@ func (e *Engine) CancelParameterTest() {
 }
 
 func NormalizeResolver(endpoint string) (string, error) { return core.Endpoint(endpoint) }
+
+// ProfileFromLink decodes a multidns:// import link into a profile JSON string
+// the app can store and hand to Start/Validate. The link carries the tunnel
+// server, the user's identity and a bootstrap resolver list; the authoritative
+// resolver list and qualification caches are server-owned and refreshed after
+// connect. On a malformed link the error carries no detail, since the link holds
+// a secret credential.
+func ProfileFromLink(link string) (string, error) {
+	p, err := core.ParseImportLink(link)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}

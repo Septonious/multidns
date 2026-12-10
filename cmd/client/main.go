@@ -14,13 +14,19 @@ import (
 
 func main() {
 	path := flag.String("profile", "profile.json", "profile JSON")
+	link := flag.String("link", "", "multidns:// import link (overrides -profile)")
 	addr := flag.String("listen", "127.0.0.1:1080", "SOCKS5 listen address")
 	flag.Parse()
-	b, e := os.ReadFile(*path)
-	if e != nil {
-		log.Fatal(e)
+	var p core.Profile
+	var e error
+	if *link != "" {
+		p, e = core.ParseImportLink(*link)
+	} else {
+		var b []byte
+		if b, e = os.ReadFile(*path); e == nil {
+			p, e = core.ParseProfile(string(b))
+		}
 	}
-	p, e := core.ParseProfile(string(b))
 	if e != nil {
 		log.Fatal(e)
 	}
