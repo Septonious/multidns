@@ -342,3 +342,25 @@ This keeps the common case trivial (connect → inherit server values) and the l
 case minimal (change a few resolvers without a reconnect storm), while all the
 heavy measurement stays on the server or in the background loop, never on the
 connect path.
+
+## Appendix B — Exportable diagnostics archive
+
+Field testing needs the detail of `StatsJSON` in a form a tester can capture and
+hand back, over time rather than a single frame. The client carries a bounded
+`DiagnosticsRecorder` (a time-ordered ring of `StatsJSON` snapshots) that samples
+while diagnostics capture is on. Export assembles a ZIP via
+`Client.WriteDiagnosticsArchive`:
+
+- `manifest.json` — schema version, build/platform/transport, session length and a
+  **credential-redacted** profile (domain, UID, resolver list — never the key).
+- `timeline.jsonl` — one `StatsJSON` snapshot per line, stamped with elapsed ms, so
+  per-resolver capacity / loss / goodput can be plotted across the session.
+- `final.json` — the last full snapshot.
+- `summary.txt` — a human-readable throughput + per-resolver table that auto-flags
+  the likely limiter (small upstream payload, in-flight far below budget, read
+  capacity collapse, lossy resolvers).
+
+Surfaces: `Engine.ExportDiagnosticsBytes` (Android SAF writes the bytes to a chosen
+`.zip`; the Resolvers screen's Debug card has an **Export diagnostics (.zip)**
+button) and the Linux `multidns-client -diag`, which records and writes an archive
+on `SIGUSR1` and at exit. No snapshot or manifest ever serializes `Profile.Key`.

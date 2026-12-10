@@ -2,13 +2,23 @@
 package mobile
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/Septonious/multidns/core"
 	"net"
+	"os"
 	"sync"
 	"time"
+)
+
+// diagSampleIntervalSeconds and diagSampleCapacity bound the in-memory
+// diagnostics timeline: a sample every few seconds, retaining roughly the last
+// half hour so an export shows how capacity evolved without unbounded growth.
+const (
+	diagSampleIntervalSeconds = 2
+	diagSampleCapacity        = 900
 )
 
 type Protector interface{ Protect(fd int) bool }
@@ -24,6 +34,51 @@ type Engine struct {
 	startCancel   context.CancelFunc
 	generation    uint64
 	stopped       bool
+
+	diagWanted     bool
+	recorder       *core.DiagnosticsRecorder
+	recorderCancel context.CancelFunc
+}
+
+// startRecordingLocked begins (or restarts) diagnostics sampling for the live
+// client. Caller holds e.mu. Each start resets the timeline.
+func (e *Engine) startRecordingLocked() {
+	if e.client == nil || e.recorderCancel != nil {
+		return
+	}
+	rec := core.NewDiagnosticsRecorder(diagSampleCapacity)
+	ctx, cancel := context.WithCancel(context.Background())
+	e.recorder = rec
+	e.recorderCancel = cancel
+	go e.recordLoop(ctx, rec)
+}
+
+// stopRecordingLocked halts the sampler but keeps the collected timeline so a
+// later export still sees it. Caller holds e.mu.
+func (e *Engine) stopRecordingLocked() {
+	if e.recorderCancel != nil {
+		e.recorderCancel()
+		e.recorderCancel = nil
+	}
+}
+
+func (e *Engine) recordLoop(ctx context.Context, rec *core.DiagnosticsRecorder) {
+	t := time.NewTicker(diagSampleIntervalSeconds * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			e.mu.Lock()
+			c := e.client
+			e.mu.Unlock()
+			if c == nil {
+				return
+			}
+			rec.Record(c.StatsJSON())
+		}
+	}
 }
 
 func NewEngine() *Engine { return &Engine{} }
@@ -97,6 +152,10 @@ func (e *Engine) Start(profile string, port int, protector Protector) error {
 		return context.Canceled
 	}
 	e.client, e.listener = c, l
+	if e.diagWanted {
+		c.SetDiagnostics(true)
+		e.startRecordingLocked()
+	}
 	e.mu.Unlock()
 	go c.ServeSOCKS(l)
 	return nil
@@ -106,6 +165,7 @@ func (e *Engine) Stop() {
 	e.stopped = true
 	cancel, c, l := e.startCancel, e.client, e.listener
 	latencyCancel := e.latencyCancel
+	e.stopRecordingLocked()
 	e.startCancel, e.client, e.listener = nil, nil, nil
 	e.generation++
 	e.mu.Unlock()
@@ -142,11 +202,68 @@ func (e *Engine) DebugStats() string {
 }
 func (e *Engine) SetDiagnostics(enabled bool) {
 	e.mu.Lock()
-	c := e.client
-	e.mu.Unlock()
-	if c != nil {
-		c.SetDiagnostics(enabled)
+	defer e.mu.Unlock()
+	e.diagWanted = enabled
+	if e.client != nil {
+		e.client.SetDiagnostics(enabled)
 	}
+	if enabled {
+		e.startRecordingLocked()
+	} else {
+		e.stopRecordingLocked()
+	}
+}
+
+// ExportDiagnostics writes a shareable diagnostics archive (ZIP) to destPath
+// and returns that path. The archive holds a manifest, the recorded timeline,
+// the final snapshot and a human-readable summary; the user credential is never
+// included. appVersion labels the build; note is a free-form tester remark.
+func (e *Engine) ExportDiagnostics(destPath, appVersion, note string) (string, error) {
+	e.mu.Lock()
+	c := e.client
+	rec := e.recorder
+	e.mu.Unlock()
+	if c == nil {
+		return "", fmt.Errorf("not connected")
+	}
+	var samples []core.DiagSample
+	if rec != nil {
+		samples = rec.Samples()
+	}
+	f, err := os.Create(destPath)
+	if err != nil {
+		return "", err
+	}
+	if err := c.WriteDiagnosticsArchive(f, "android", appVersion, note, samples); err != nil {
+		f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return destPath, nil
+}
+
+// ExportDiagnosticsBytes returns a shareable diagnostics archive (ZIP) as bytes,
+// for callers that write to a stream rather than a path (e.g. Android's Storage
+// Access Framework). The user credential is never included.
+func (e *Engine) ExportDiagnosticsBytes(appVersion, note string) ([]byte, error) {
+	e.mu.Lock()
+	c := e.client
+	rec := e.recorder
+	e.mu.Unlock()
+	if c == nil {
+		return nil, fmt.Errorf("not connected")
+	}
+	var samples []core.DiagSample
+	if rec != nil {
+		samples = rec.Samples()
+	}
+	var buf bytes.Buffer
+	if err := c.WriteDiagnosticsArchive(&buf, "android", appVersion, note, samples); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 func (e *Engine) Scan(options string, protector Protector, events Events) error {
 	var o core.ScanOptions

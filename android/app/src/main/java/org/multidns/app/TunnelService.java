@@ -23,6 +23,16 @@ public final class TunnelService extends VpnService {
     if (!enabled) debugStats = "{}";
   }
 
+  // exportDiagnostics builds a shareable diagnostics archive (ZIP) from the live
+  // session. The archive never contains the user credential. Returns the raw
+  // bytes for the caller to write to a chosen destination.
+  static byte[] exportDiagnostics(String note) throws Exception {
+    TunnelService live = instance;
+    if (live == null || live.engine == null)
+      throw new Exception("Connect before exporting diagnostics");
+    return live.engine.exportDiagnosticsBytes(BuildConfig.VERSION_NAME, note == null ? "" : note);
+  }
+
   static volatile TunnelService instance;
   private volatile boolean stopping;
   private Engine engine;

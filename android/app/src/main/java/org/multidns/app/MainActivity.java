@@ -32,7 +32,7 @@ public final class MainActivity extends Activity {
   private final LinkedHashMap<String, JSONObject> latencyRows = new LinkedHashMap<>();
   private LatencyTester latencyTester;
   private Boolean resolverLive;
-  private Button latencyButton, cancelLatency, debugCopy;
+  private Button latencyButton, cancelLatency, debugCopy, debugExport;
   private final ArrayList<ImageView> navIcons = new ArrayList<>();
 
   private boolean editing;
@@ -41,7 +41,7 @@ public final class MainActivity extends Activity {
   private CheckBox txtFilter, nsFilter;
   private final Handler handler = new Handler(Looper.getMainLooper());
   private String pendingProfile, exportText;
-  private boolean exportingScan;
+  private boolean exportingScan, exportingDiag;
   private boolean latencyRunning;
   private boolean scanRefreshing;
   private long statsAt, statsUploaded, statsDownloaded;
@@ -1165,10 +1165,27 @@ public final class MainActivity extends Activity {
     text(debug, "Detailed transport data. Off by default.").setTextColor(Ui.MUTED);
     debugCopy = button(debug, "Copy debug report", () -> copyDebug(TunnelService.debugStats));
     debugCopy.setEnabled(toggle.isChecked() && !TunnelService.debugStats.equals("{}"));
+    debugExport =
+        button(
+            debug,
+            "Export diagnostics (.zip)",
+            () -> {
+              if (!connected()) {
+                error("Connect before exporting diagnostics");
+                return;
+              }
+              exportingDiag = true;
+              createDocument(
+                  "multidns-diagnostics-" + System.currentTimeMillis() + ".zip",
+                  "application/zip",
+                  44);
+            });
+    debugExport.setEnabled(toggle.isChecked() && connected());
     toggle.setOnCheckedChangeListener(
         (v, on) -> {
           TunnelService.diagnostics(this, on);
           debugCopy.setEnabled(on && !TunnelService.debugStats.equals("{}"));
+          debugExport.setEnabled(on && connected());
         });
     updateResolverCards();
   }
@@ -1770,6 +1787,13 @@ public final class MainActivity extends Activity {
           } else out.write(exportText.getBytes(StandardCharsets.UTF_8));
         }
         Toast.makeText(this, "Exported", Toast.LENGTH_SHORT).show();
+      } else if (request == 44 && data != null) {
+        exportingDiag = false;
+        byte[] archive = TunnelService.exportDiagnostics("");
+        try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+          out.write(archive);
+        }
+        Toast.makeText(this, "Diagnostics exported", Toast.LENGTH_SHORT).show();
       }
     } catch (Exception e) {
       error(e.getMessage());
