@@ -265,7 +265,7 @@ func (c *Client) exchangeDNSTracked(ctx context.Context, m *dns.Msg, addr, netwo
 		}
 	}()
 	m = m.Copy()
-	if setting := c.Profile.ResolverSettings[addr]; setting.MTU > 0 {
+	if setting := c.resolverSettings(addr); setting.MTU > 0 {
 		m.SetEdns0(uint16(setting.MTU), false)
 	}
 	m.Id = id

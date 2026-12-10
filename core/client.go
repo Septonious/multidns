@@ -73,6 +73,12 @@ type Client struct {
 	sockets      map[string]*resolverSocket
 	socketsEpoch uint64
 
+	// qualified is a copy-on-write overlay of learned per-resolver settings that
+	// background qualification publishes atomically. Readers consult it before the
+	// static Profile. The pointed-to map is never mutated after it is stored, so
+	// hot-path reads are lock-free; writers build a new map and swap it in.
+	qualified atomic.Pointer[map[string]ResolverSettings]
+
 	adaptiveMu       sync.Mutex
 	groups           []Group
 	health           map[string]*ResolverHealth

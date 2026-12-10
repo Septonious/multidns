@@ -244,7 +244,7 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 }
 
 func (c *Client) pathCeiling(addr string) int {
-	settings := c.Profile.ResolverSettings[addr]
+	settings := c.resolverSettings(addr)
 	if settings.TXWorkers > 0 && settings.RXWorkers > 0 {
 		return max(2, max(settings.TXWorkers, settings.RXWorkers))
 	}

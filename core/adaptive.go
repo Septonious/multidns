@@ -120,7 +120,7 @@ func (c *Client) healthSnapshot() []ResolverHealth {
 	out := []ResolverHealth{}
 	for _, h := range c.health {
 		copy := *h
-		settings := c.Profile.ResolverSettings[h.Endpoint]
+		settings := c.resolverSettings(h.Endpoint)
 		copy.MTU = settings.MTU
 		if copy.MTU == 0 {
 			copy.MTU = 1232
