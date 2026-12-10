@@ -230,6 +230,19 @@ Keep the client side fast and simple:
   delay for no reason when the server already holds current values. Probing is
   built lazily only on a cache miss or the instability trigger (gap 1), so a normal
   connect is just: receive list + cache, apply, go.
+- **Do not gate startup on the cache fetch — overlap them.** Receiving the server
+  cache must not delay resolvers coming up. Values rarely all change between
+  sessions, so bring **every** resolver up immediately using its last-known local
+  values (or the 64/48 defaults for a never-seen one), and fetch the server
+  cache concurrently. When it arrives, diff it against what each resolver is
+  already running and re-seat **only** the ones whose values actually differ, via
+  the same surgical per-resolver reconnect used for mid-session updates — every
+  unchanged path, and the user's tunnelled streams, stay up untouched. The connect
+  path therefore has zero network round-trip on the critical path: the tunnel is
+  usable the moment resolvers boot, and the (usually small) cache delta is applied
+  in the background. This makes connect-time inheritance and mid-session updates
+  one mechanism: "apply a cache delta with surgical reconnect," run once at boot
+  against local values and again whenever the server pushes a change.
 - **Server-initiated mid-session update.** During an active session the server may
   send a small control message carrying revised per-resolver settings (the merged
   fleet correction from the requalification loop above). It is an additive,
