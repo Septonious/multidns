@@ -57,6 +57,46 @@ func TestPoolBudgetScalesWithResolvers(t *testing.T) {
 	}
 }
 
+// TestPoolBudgetSumsLearnedCeilings guards workstream-4 coupling: the aggregate
+// budget sums each resolver's measured per-path ceiling (TXWorkers upstream,
+// RXWorkers downstream). Unprobed resolvers reproduce the 64/48 heuristic;
+// qualified weak resolvers tighten the budget to measured capacity so the pool
+// is not over-admitted. Slots-level, no network.
+func TestPoolBudgetSumsLearnedCeilings(t *testing.T) {
+	res := make([]string, 0, 48)
+	for i := 0; i < 48; i++ {
+		res = append(res, fmt.Sprintf("127.0.0.1:%d", 6000+i))
+	}
+	base := func(settings map[string]ResolverSettings) (dataCap, readCap int) {
+		p := Profile{Domain: "t.test", Key: "0123456789abcdef0123456789abcdef", Adaptive: true,
+			Groups: []Group{{Name: "g", Resolvers: res}}, TimeoutMS: 150, Window: 8, ResolverSettings: settings}
+		c, e := NewClient(p, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer c.Close()
+		return cap(c.dataSlots), cap(c.readSlots)
+	}
+	// Unprobed: must equal the plain heuristic (64*n / 48*n within the caps).
+	ud, ur := base(nil)
+	if ud != min(2048, 64*48) || ur != min(1024, 48*48) {
+		t.Fatalf("unprobed budget must match heuristic: data=%d read=%d", ud, ur)
+	}
+	// Every resolver qualified weak (TX=8, RX=6): budget drops to the measured
+	// sum (48*8=384 data, 48*6=288 read), well under the unprobed sizing.
+	weak := map[string]ResolverSettings{}
+	for _, a := range res {
+		weak[a] = ResolverSettings{MTU: 768, UploadMTU: 100, TXWorkers: 8, RXWorkers: 6}
+	}
+	wd, wr := base(weak)
+	if wd != 384 || wr != 288 {
+		t.Fatalf("qualified-weak budget must sum measured ceilings: data=%d read=%d", wd, wr)
+	}
+	if !(wd < ud && wr < ur) {
+		t.Fatalf("measured weak pool must tighten below heuristic: weak(%d,%d) heuristic(%d,%d)", wd, wr, ud, ur)
+	}
+}
+
 // TestTransmitLimitGuard verifies the new pool-wide upload guard: with no
 // adjustment it permits the full hard budget, and once it has cut it caps
 // admission at the reduced limit without ever exceeding the hard budget.

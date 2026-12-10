@@ -2,6 +2,31 @@ package core
 
 import "time"
 
+// poolConcurrencyBudget sums each resolver's learned per-path ceiling to size
+// the aggregate upload and read budgets. A resolver qualified by the capability
+// probe (workstream 4) contributes exactly the in-flight it was measured to
+// sustain -- TXWorkers upstream, RXWorkers downstream -- so the global budget
+// tracks earned capacity and a weak resolver is not over-admitted. An unprobed
+// resolver falls back to the pool heuristic (64 upload / 48 read), which makes
+// the sum reproduce the plain 64*n / 48*n sizing until the cache is populated.
+// This is the coupling between the scaling budget (workstream 1) and the per-
+// resolver profiles: the learned limits are what the budget sums over.
+func poolConcurrencyBudget(p Profile) (dataSum, readSum int) {
+	for _, addr := range p.ResolverPool() {
+		s := p.ResolverSettings[addr]
+		tx, rx := 64, 48
+		if s.TXWorkers > 0 {
+			tx = max(2, s.TXWorkers)
+		}
+		if s.RXWorkers > 0 {
+			rx = max(2, s.RXWorkers)
+		}
+		dataSum += tx
+		readSum += rx
+	}
+	return dataSum, readSum
+}
+
 // transmitLimitLocked bounds concurrent upload exchanges across the whole pool,
 // mirroring receiveLimitLocked for reads. Upload concurrency may grow with pool
 // capacity (cap(dataSlots)), while writeGuard cuts it on sustained aggregate

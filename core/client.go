@@ -126,9 +126,13 @@ func NewClientContext(parent context.Context, p Profile, protector Protector) (*
 		// directional aggregate guards (receiveGuard/writeGuard) keep this from
 		// flooding a recursor or a shared upstream: growth is earned per path, and
 		// sustained aggregate ACK-RTT excess cuts the directional budget.
-		n := len(p.ResolverPool())
-		dataBudget = min(2048, max(240, 64*n))
-		readBudget = min(1024, max(160, 48*n))
+		// Sum each resolver's learned per-path ceiling (or the 64/48 heuristic
+		// when unprobed) so the aggregate tracks earned capacity rather than a
+		// flat multiple of pool size. Floors keep a small pool workable; caps
+		// stop a very large pool from over-committing memory.
+		dataSum, readSum := poolConcurrencyBudget(p)
+		dataBudget = min(2048, max(240, dataSum))
+		readBudget = min(1024, max(160, readSum))
 		globalBudget = dataBudget + 16
 	}
 	c := &Client{started: time.Now(), Profile: p, dialer: &net.Dialer{Timeout: 10 * time.Second}, ctx: ctx, cancel: cancel, slots: make(chan struct{}, globalBudget), names: map[string]nameEntry{}, sockets: map[string]*resolverSocket{}}
