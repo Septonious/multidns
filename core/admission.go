@@ -61,6 +61,13 @@ func (c *Client) globalAvailableLocked(op byte, bulk bool) bool {
 	if limit > 0 && c.leasedData >= limit {
 		return false
 	}
+	if op == opWrite && c.Profile.ProtocolVersion == 4 && cap(c.dataSlots) > 0 {
+		tx := c.transmitAdmissionLimitLocked()
+		if bulk && tx >= 16 {
+			tx -= min(4, tx/16)
+		}
+		return c.leasedData-c.leasedReads < tx
+	}
 	if op == opRead && cap(c.readSlots) > 0 {
 		limit := c.receiveAdmissionLimitLocked()
 		if bulk && c.Profile.ProtocolVersion == 4 && limit >= 16 {
@@ -74,7 +81,7 @@ func (c *Client) globalAvailableLocked(op byte, bulk bool) bool {
 // Return the exact directional headroom used for both eligibility and
 // weighted distribution. A slow or recovering path can borrow fewer credits.
 func (c *Client) pathSpareLocked(addr string, p *pathState, health *ResolverHealth, op byte, bulk bool, now time.Time) int {
-	if now.Before(p.retryAt) || health != nil && !health.Healthy && p.flight > 0 {
+	if now.Before(p.retryAt) || health != nil && !health.Healthy {
 		return 0
 	}
 	limit := p.limit
@@ -172,18 +179,22 @@ func (c *Client) tryPath(addr string, op byte, streams ...uint32) (func(), error
 	if len(streams) > 0 {
 		stream = streams[0]
 	}
-	return c.leaseFlowLocked(addr, op, true, stream), nil
+	return c.leaseFlowLocked(addr, op, true, stream, false), nil
 }
 
-// Opportunistic redundancy never jumps ahead of queued unique work, and its
-// physical lease is held until the original DNS exchange has actually ended.
-func (c *Client) tryAlternative(primary string, op byte, stream uint32) (string, func(), error) {
+// Bulk redundancy yields to queued unique work. A bounded number of ordered
+// heads can use the interactive reserve so loss cannot stall short transfers.
+func (c *Client) tryAlternative(primary string, op byte, stream uint32, interactive bool) (string, func(), error) {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
-	if len(c.admissions) > 0 {
+	if interactive {
+		if c.interactiveHedges >= 8 {
+			return "", nil, errPathBusy
+		}
+	} else if len(c.admissions) > 0 {
 		return "", nil, errPathBusy
 	}
-	if !c.globalAvailableLocked(op, true) {
+	if !c.globalAvailableLocked(op, !interactive) {
 		return "", nil, errPathBusy
 	}
 	best, cost := "", math.MaxFloat64
@@ -195,7 +206,7 @@ func (c *Client) tryAlternative(primary string, op byte, stream uint32) (string,
 				continue
 			}
 			p := c.pathLocked(addr)
-			if c.pathSpareLocked(addr, p, h, op, true, now) <= 0 {
+			if c.pathSpareLocked(addr, p, h, op, !interactive, now) <= 0 {
 				continue
 			}
 			v := dispatchRTT(p, h, op) * (1 + float64(p.flight)/float64(max(1, p.limit)))
@@ -207,7 +218,10 @@ func (c *Client) tryAlternative(primary string, op byte, stream uint32) (string,
 	if best == "" {
 		return "", nil, errPathBusy
 	}
-	return best, c.leaseFlowLocked(best, op, true, stream), nil
+	if interactive {
+		c.interactiveHedges++
+	}
+	return best, c.leaseFlowLocked(best, op, !interactive, stream, interactive), nil
 }
 
 // One shared admission queue with per-flow fairness replaces hundreds of requests
@@ -312,7 +326,7 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 			if bulk {
 				chosenPath.dispatchDebt[dir] -= sum
 			}
-			release := c.leaseFlowLocked(chosen, op, bulk, stream)
+			release := c.leaseFlowLocked(chosen, op, bulk, stream, false)
 			remove()
 			c.wakeAdmissionsLocked()
 			if h := c.health[chosen]; h != nil && c.diagnostics.Load() {
@@ -416,7 +430,7 @@ func (c *Client) flowCreditLocked(key flowKey) *flowCredit {
 	return credit
 }
 
-func (c *Client) leaseFlowLocked(addr string, op byte, bulk bool, stream uint32) func() {
+func (c *Client) leaseFlowLocked(addr string, op byte, bulk bool, stream uint32, interactiveHedge bool) func() {
 	p := c.reservePathLocked(addr, op, bulk)
 	key := flowKey{stream, op}
 	credit := c.flowCreditLocked(key)
@@ -428,6 +442,9 @@ func (c *Client) leaseFlowLocked(addr string, op byte, bulk bool, stream uint32)
 	return func() {
 		c.adaptiveMu.Lock()
 		credit.flight--
+		if interactiveHedge {
+			c.interactiveHedges--
+		}
 		p.streams[stream]--
 		if p.streams[stream] == 0 {
 			delete(p.streams, stream)

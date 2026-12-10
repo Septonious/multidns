@@ -57,7 +57,8 @@ type Client struct {
 	rev4RetryAt                                 time.Time
 	diagnostics                                 atomic.Bool
 	started                                     time.Time
-	leasedData, leasedReads                     int
+	leasedData, leasedReads, interactiveHedges  int
+	writeGuard                                  receiveGuard
 
 	dataHedges, controlHedges atomic.Uint64
 	flowCredits               map[flowKey]*flowCredit
@@ -122,6 +123,12 @@ func NewClientContext(parent context.Context, p Profile, protector Protector) (*
 		// Only independent path credits grow: idle polls retain their global cap.
 		// A large pool must not inherit the same TX ceiling as four groups.
 		dataBudget = min(512, max(240, 64*len(p.ResolverPool())))
+		if p.ProtocolVersion == 4 {
+			// Keep room for the bandwidth-delay product of many independent
+			// paths. Per-path controllers and the aggregate write guard own
+			// the usable capacity inside this safety ceiling.
+			dataBudget = min(1024, max(dataBudget, 32*len(p.ResolverPool())))
+		}
 		globalBudget, readBudget = dataBudget+16, 160
 	}
 	c := &Client{started: time.Now(), Profile: p, dialer: &net.Dialer{Timeout: 10 * time.Second}, ctx: ctx, cancel: cancel, slots: make(chan struct{}, globalBudget), names: map[string]nameEntry{}, sockets: map[string]*resolverSocket{}}
@@ -195,7 +202,8 @@ func (c *Client) StatsJSON() string {
 	c.adaptiveMu.Lock()
 	spares := append([]string(nil), c.spares...)
 	queued := len(c.admissions)
-	guard := c.readGuard.snapshot(c.receiveLimitLocked())
+	readGuard := c.readGuard.snapshot(c.receiveAdmissionLimitLocked())
+	writeGuard := c.writeGuard.snapshot(c.transmitAdmissionLimitLocked())
 	oldestMS := 0.0
 	for _, a := range c.admissions {
 		oldestMS = max(oldestMS, float64(time.Since(a.started).Microseconds())/1000)
@@ -209,8 +217,9 @@ func (c *Client) StatsJSON() string {
 		Queued        int               `json:"admission_queued"`
 		OldestMS      float64           `json:"oldest_admission_ms"`
 		ReceiveGuard  receiveGuardStats `json:"receive_guard"`
+		TransmitGuard receiveGuardStats `json:"transmit_guard"`
 		InvalidDetail invalidReplyStats `json:"invalid_reply_detail"`
-	}{c.Stats(), c.groupsSnapshot(), c.healthSnapshot(), spares, queued, oldestMS, guard, c.invalidReplyStats()})
+	}{c.Stats(), c.groupsSnapshot(), c.healthSnapshot(), spares, queued, oldestMS, readGuard, writeGuard, c.invalidReplyStats()})
 	return string(b)
 }
 func freshNonce() uint64 {
@@ -265,7 +274,7 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 		if index == 0 && primaryRelease != nil {
 			release = primaryRelease
 		} else if index > 0 && primaryRelease != nil {
-			addr, release, err = c.tryAlternative(targets[0], f.Op, f.Stream)
+			addr, release, err = c.tryAlternative(targets[0], f.Op, f.Stream, c.Profile.ProtocolVersion == 4 && !f.isBulk())
 		} else {
 			release, err = c.acquirePath(raceCtx, addr, f.Op)
 		}

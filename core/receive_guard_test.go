@@ -281,3 +281,35 @@ func TestRev4InvalidReplyClassification(t *testing.T) {
 		t.Fatal("incorrect invalid reply classification", got)
 	}
 }
+
+func TestRev4DuplexKeepsDirectionalAndInteractiveCredits(t *testing.T) {
+	p := rev4TestProfile("127.0.0.1:53")
+	c, err := NewClient(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.activeUploads.Store(1)
+	c.adaptiveMu.Lock()
+	c.readGuard.duplexBaseMS = 15
+	fast := c.receiveAdmissionLimitLocked()
+	c.readGuard.duplexBaseMS = 36
+	slow := c.receiveAdmissionLimitLocked()
+	c.readGuard.limit = 24
+	if slow <= fast || c.receiveAdmissionLimitLocked() != 24 {
+		t.Error("duplex read allowance did not track RTT within the congestion guard")
+	}
+	c.writeGuard.limit = 32
+	c.leasedData, c.leasedReads = 30, 0
+	if c.globalAvailableLocked(opWrite, true) || !c.globalAvailableLocked(opWrite, false) || !c.globalAvailableLocked(opRead, true) {
+		t.Error("shared write limit did not preserve read and interactive capacity")
+	}
+	c.leasedData, c.leasedReads = 0, 0
+	c.adaptiveMu.Unlock()
+	c.ResetSockets()
+	c.adaptiveMu.Lock()
+	defer c.adaptiveMu.Unlock()
+	if c.readGuard.limit != 0 || c.readGuard.duplexBaseMS != 0 || c.writeGuard.limit != 0 {
+		t.Error("shared controller retained obsolete network feedback")
+	}
+}

@@ -49,6 +49,9 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 	window := time.Duration(duplexEnv(b, "MULTIDNS_DUPLEX_SECONDS", 10, 3, 60)) * time.Second
 	delayMS := duplexEnv(b, "MULTIDNS_DUPLEX_DELAY_MS", 15, 0, 100)
 	dropEvery := duplexEnv(b, "MULTIDNS_DUPLEX_DROP_EVERY", 0, 0, 10000)
+	qualify := duplexEnv(b, "MULTIDNS_DUPLEX_QUALIFY", 0, 0, 1) != 0
+	outage := duplexEnv(b, "MULTIDNS_DUPLEX_OUTAGE", 0, 0, 1) != 0
+	pathWorkers := duplexEnv(b, "MULTIDNS_DUPLEX_PATH_WORKERS", 0, 0, 32)
 	groupSize := duplexEnv(b, "MULTIDNS_DUPLEX_GROUP_SIZE", 2, 1, 4)
 	server, err := NewServerWithUsers("t.atmosl.ink", fmt.Sprintf("{\"10000001\":\"%s\"}", rev4TestKey))
 	if err != nil {
@@ -61,7 +64,10 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 	p.Domain = server.Domain
 	p.TimeoutMS = 800
 	p.Groups = nil
+	p.ResolverSettings = make(map[string]ResolverSettings)
 	pathQueries := make([]atomic.Uint64, pathCount)
+	var offline atomic.Bool
+	var pathDrops atomic.Uint64
 	for i := range pathCount {
 		delay := time.Duration(delayMS) * time.Millisecond
 		if delay > 0 {
@@ -69,7 +75,8 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 		}
 		addr := testDNS(b, dns.HandlerFunc(func(w dns.ResponseWriter, m *dns.Msg) {
 			n := pathQueries[i].Add(1)
-			if dropEvery > 0 && n%uint64(dropEvery) == 0 {
+			if i == 0 && offline.Load() || dropEvery > 0 && n%uint64(dropEvery) == 0 {
+				pathDrops.Add(1)
 				return
 			}
 			if delay > 0 {
@@ -77,6 +84,9 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 			}
 			server.ServeDNS(w, m)
 		}))
+		if pathWorkers > 0 {
+			p.ResolverSettings[addr] = ResolverSettings{TXWorkers: pathWorkers, RXWorkers: pathWorkers}
+		}
 		if i%groupSize == 0 {
 			p.Groups = append(p.Groups, Group{})
 		}
@@ -206,6 +216,7 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 			_, rerr := io.ReadFull(echo, reply[:])
 			if werr != nil || rerr != nil || reply[0] != data[0] {
 				missed++
+				b.Logf("echo failed at %v: write=%v read=%v", time.Since(at), werr, rerr)
 				return
 			}
 			samples = append(samples, float64(time.Since(t0))/float64(time.Millisecond))
@@ -213,6 +224,7 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 		}
 	}()
 	minUpload, minDownload := 1e9, 1e9
+	var outageDrops, recoveryStarted uint64
 	blockAt, bu, bd := at, u0, d0
 	for i := time.Second; i <= window; i += time.Second {
 		time.Sleep(time.Until(at.Add(i)))
@@ -222,6 +234,15 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 		minUpload = min(minUpload, float64(us-bu)*8e-6/blockElapsed)
 		minDownload = min(minDownload, float64(ds-bd)*8e-6/blockElapsed)
 		blockAt, bu, bd = now, us, ds
+		if outage && i == (window/3).Truncate(time.Second) {
+			outageDrops = pathDrops.Load()
+			offline.Store(true)
+		}
+		if outage && i == (window*2/3).Truncate(time.Second) {
+			outageDrops = pathDrops.Load() - outageDrops
+			recoveryStarted = pathQueries[0].Load()
+			offline.Store(false)
+		}
 	}
 	elapsed := blockAt.Sub(at).Seconds()
 	upload := float64(bu-u0) * 8e-6 / elapsed
@@ -237,7 +258,22 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 		maxQueries = max(maxQueries, n)
 		totalQueries += n
 	}
+	recoveryQueries := pathQueries[0].Load() - recoveryStarted
 	<-echoDone
+	if outage {
+		b.ReportMetric(float64(outageDrops), "outage-drops")
+		b.ReportMetric(float64(recoveryQueries), "recovered-path-queries")
+		var recovered bool
+		for _, h := range c.healthSnapshot() {
+			if h.Endpoint == p.Groups[0].Resolvers[0] {
+				recovered = h.Healthy && h.Recoveries > 0
+				break
+			}
+		}
+		if !recovered || outageDrops == 0 || recoveryQueries == 0 {
+			b.Errorf("path outage did not recover: recovered=%v dropped=%d recovery queries=%d", recovered, outageDrops, recoveryQueries)
+		}
+	}
 	sort.Float64s(samples)
 	b.ReportMetric(upload, "upload-Mbps")
 	b.ReportMetric(download, "download-Mbps")
@@ -265,8 +301,12 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 		b.ReportMetric(samples[(n-1)*95/100], "app-p95-ms")
 		b.ReportMetric(samples[(n-1)*99/100], "app-p99-ms")
 		b.ReportMetric(samples[n-1], "app-max-ms")
+		if qualify && (minUpload < 10 || minDownload < 10 || samples[(n-1)*99/100] >= 100) {
+			b.Errorf("duplex qualification failed: worst 1s down/up %.2f/%.2f Mbps, p99 echo %.1f ms",
+				minDownload, minUpload, samples[(n-1)*99/100])
+		}
 	}
 	if corrupt.Load() != 0 || bu == u0 || bd == d0 || len(samples) == 0 || missed > 0 {
-		b.Fatalf("no traffic or invalid bytes: up=%d down=%d corrupt=%d samples=%d echo failures=%d", bu-u0, bd-d0, corrupt.Load(), len(samples), missed)
+		b.Fatalf("invalid measurement: up=%d down=%d corrupt=%d samples=%d echo failures=%d", bu-u0, bd-d0, corrupt.Load(), len(samples), missed)
 	}
 }

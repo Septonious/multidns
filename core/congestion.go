@@ -199,6 +199,19 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 			p.txVariance = .75*p.txVariance + .25*absFloat(rtt-p.txRTT)
 			p.txRTT = .875*p.txRTT + .125*rtt
 		}
+		if c.Profile.ProtocolVersion == 4 {
+			// ACKs have no deliberate server wait. Use a sustained pool-wide
+			// signal so a shared link cannot be overloaded by healthy paths.
+			base := p.probeFloor
+			if base == 0 {
+				base = p.minRTT
+			}
+			c.writeGuard.observeBase(base)
+			target := min(20, float64(c.Profile.LatencyTargetMS))
+			if c.writeGuard.observe(now, now.Add(-elapsed), max(0, p.txRTT-base), target, c.leasedData-c.leasedReads, cap(c.dataSlots)) {
+				c.wakeAdmissionsLocked()
+			}
+		}
 		// A variance allowance cannot override the absolute loaded-RTT guard.
 		hard := c.writeRTTLimit()
 		if p.txRTT > hard && now.Sub(p.lastCut) > 200*time.Millisecond && !now.Add(-elapsed).Before(p.lastCut) {

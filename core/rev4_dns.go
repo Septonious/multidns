@@ -22,22 +22,30 @@ var errRev4Packet = errors.New("invalid Rev4 DNS packet")
 // The existing historical DNS TXT carrier is retained. The labels explicitly
 // separate new authentication/data from the legacy wire format.
 func rev4DNSQuery(domain, kind string, raw []byte) (*dns.Msg, error) {
-	text := encoding.EncodeToString(raw)
-	labels := []string{kind}
-	for len(text) > 0 {
-		n := min(63, len(text))
-		labels = append(labels, text[:n])
-		text = text[n:]
-	}
-	name := strings.Join(labels, ".") + "." + domain + "."
-	if len(name) > 254 {
+	encodedLen := encoding.EncodedLen(len(raw))
+	nameLen := len(kind) + encodedLen + (encodedLen+62)/63 + len(domain) + 2
+	if nameLen > 254 {
 		return nil, fmt.Errorf("Rev4 request exceeds DNS name capacity")
 	}
+	var encoded [254]byte
+	encoding.Encode(encoded[:encodedLen], raw)
+	var name strings.Builder
+	name.Grow(nameLen)
+	name.WriteString(kind)
+	for i := 0; i < encodedLen; i += 63 {
+		name.WriteByte('.')
+		name.Write(encoded[i:min(i+63, encodedLen)])
+	}
+	name.WriteByte('.')
+	name.WriteString(domain)
+	name.WriteByte('.')
 	m := new(dns.Msg)
-	m.SetQuestion(name, dns.TypeTXT)
+	m.SetQuestion(name.String(), dns.TypeTXT)
 	m.SetEdns0(1232, false)
-	if _, err := m.Pack(); err != nil {
-		return nil, err
+	// The profile validates the domain; this also checks callers outside it
+	// without packing and allocating a second copy of every request.
+	if _, ok := dns.IsDomainName(m.Question[0].Name); !ok {
+		return nil, fmt.Errorf("invalid Rev4 DNS query name")
 	}
 	return m, nil
 }

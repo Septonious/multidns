@@ -165,7 +165,7 @@ func responsePacket(req *dns.Msg, raw []byte) *dns.Msg {
 		m.SetEdns0(min(opt.UDPSize(), 1232), false)
 	}
 	text := base64.RawStdEncoding.EncodeToString(raw)
-	parts := []string{}
+	parts := make([]string, 0, (len(text)+239)/240)
 	for len(text) > 0 {
 		n := min(240, len(text))
 		parts = append(parts, text[:n])

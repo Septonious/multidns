@@ -114,8 +114,12 @@ func (c *Client) dataCapacity(op byte) int {
 			capacity += limit
 		}
 	}
-	if op == opRead && c.Profile.ProtocolVersion == 4 {
-		capacity = min(capacity, c.receiveAdmissionLimitLocked())
+	if c.Profile.ProtocolVersion == 4 {
+		if op == opRead {
+			capacity = min(capacity, c.receiveAdmissionLimitLocked())
+		} else {
+			capacity = min(capacity, c.transmitAdmissionLimitLocked())
+		}
 	}
 	return min(cap(c.dataSlots), capacity)
 }
@@ -125,6 +129,20 @@ func (c *Client) dataCapacity(op byte) int {
 func (c *Client) hedgeDelay(addr string, op byte, bulk bool) time.Duration {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
+	if c.Profile.ProtocolVersion == 4 && !bulk {
+		p, h := c.pathLocked(addr), c.health[addr]
+		base := p.probeFloor
+		if base == 0 {
+			base = p.minRTT
+		}
+		if base > 0 {
+			return time.Duration(max(25, base+max(12, 4*p.txVariance)) * float64(time.Millisecond))
+		}
+		if h != nil && h.RTTMS > 0 {
+			return time.Duration(max(25, h.RTTMS+max(12, 4*h.RTTVarianceMS)) * float64(time.Millisecond))
+		}
+		return 60 * time.Millisecond
+	}
 	delay := 100 * time.Millisecond
 	if h := c.health[addr]; h != nil && h.RTTMS > 0 {
 		delay = time.Duration(h.RTTMS+max(h.RTTMS*.5, 4*h.RTTVarianceMS)) * time.Millisecond

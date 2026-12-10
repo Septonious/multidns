@@ -199,7 +199,11 @@ func (s *Server) handle(f frame) []byte {
 		if _, ok := st.writes[f.Seq]; !ok {
 			st.writes[f.Seq] = append([]byte(nil), f.Data...)
 		}
-		st.signal() // The writer drains the bounded, ordered queue outside st.mu.
+		// If there is a gap, only the missing chunk can wake the writer.
+		// When one write is already pending, its completion checks for more.
+		if f.Seq == st.nextWrite {
+			st.signal()
+		}
 		if st.queuedACK {
 			return []byte{statusOK}
 		}

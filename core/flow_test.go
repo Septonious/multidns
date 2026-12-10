@@ -18,7 +18,7 @@ func TestAdmissionSharesCreditsBetweenFlows(t *testing.T) {
 	addr := p.Groups[0].Resolvers[0]
 	c.adaptiveMu.Lock()
 	c.pathLocked(addr).limit = 8
-	release := c.leaseFlowLocked(addr, opWrite, true, 1)
+	release := c.leaseFlowLocked(addr, opWrite, true, 1, false)
 	old := &admission{stream: 1, op: opWrite, bulk: true, started: time.Now().Add(-time.Second)}
 	fresh := &admission{stream: 2, op: opWrite, started: time.Now()}
 	c.admissions = []*admission{old, fresh}

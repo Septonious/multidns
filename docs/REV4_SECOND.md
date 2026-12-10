@@ -49,7 +49,7 @@ Delay is 15–19 ms per resolver exchange, with no deliberately injected loss
 in these runs. Peak and minimum one-second rates still vary. A measurement-end
 deadline counted as an echo failure in the first timer experiment; the
 measurement harness now gives the last in-flight echo its normal deadline.
-These are preliminary comparisons. The 10 Mbps upload gate is still open.
+These are preliminary comparisons from before the duplex scheduler changes.
 
 ## Duplex scheduler checkpoint
 
@@ -72,3 +72,40 @@ The last run sustained both targets across all one-second intervals, used all
 failures, retries, or timeouts. Its median echo RTT was 26.31 ms.
 Payload verification now checks deterministic byte streams across read
 boundaries. Group size is configurable with `MULTIDNS_DUPLEX_GROUP_SIZE`.
+
+## Budget scaling and comparison with Claude's branch
+
+Claude's `transport-rev4-0.4.0` increased the shared credit ceilings
+(`d85aef7`) and moved to a new MAC-only envelope (`51c0eaa`).
+`rev4-second` retains RC11 AES-GCM wire compatibility. Its upload ceiling
+can grow from 512 to 1,024 credits for larger pools. The operating limits
+use the estimated bandwidth-delay product and independent congestion
+feedback for each direction. Failed paths stop receiving data assignments
+until an authenticated probe recovers them. A small reserved hedge budget
+lets an ordered head use another path before a full retransmission timeout.
+
+In the 15–19 ms fixture, 8 and 24 uncapped paths had nearly identical
+13 Mbps upload. With each path limited to 16 concurrent exchanges, the
+upload averages at 8, 24 and 48 paths were 3.31, 10.94 and 12.13 Mbps.
+Path count helped while per-path capacity was scarce. It provided no
+guarantee of additional throughput at a shared bottleneck.
+
+A 60-second run with 48 paths and eight active streams delivered 11.46 Mbps
+down and 13.00 Mbps up simultaneously. The lowest one-second rates were
+10.56 and 10.57 Mbps. Loaded RTT was 21.35 ms median, 34.05 ms p95,
+47.22 ms p99, and 106.9 ms maximum with zero failed echoes or retries.
+All 48 paths carried traffic.
+
+To enforce the local qualification gate, require every sampled second to
+deliver 10 Mbps in each direction and loaded echo p99 below 100 ms.
+
+```sh
+GOMAXPROCS=2 MULTIDNS_DUPLEX_SECONDS=60 MULTIDNS_DUPLEX_QUALIFY=1 \
+  go test ./core -run '^$' -bench '^BenchmarkRev4Duplex/paths-48$' -benchtime=1x
+```
+
+Set `MULTIDNS_DUPLEX_PATH_WORKERS` to cap each path, or
+`MULTIDNS_DUPLEX_OUTAGE=1` to take one path offline for the middle third of
+the run and verify that it recovers. These are isolated loopback results.
+Sustained throughput and loaded latency on the deployed server and Android
+resolver pool remain unmeasured.
