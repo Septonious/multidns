@@ -212,3 +212,32 @@ shares, never raise load on it. Server-side, treat client reports as advisory
 input to an aggregate (e.g. median/quantile across reporters), never a single
 client's word, so one client cannot move the fleet cache on its own. (Future —
 builds on gaps 1–5; not part of the initial 0.4.0 cut.)
+
+#### Refresh cadence and mid-session updates
+
+Keep the client side fast and simple:
+
+- **Refresh on every connect.** The client pulls current qualification values at
+  each session initialization (every time the user presses connect), not only on
+  first-ever startup. Because the server has precomputed the fleet profiles
+  (gap 5), this is just the handshake/profile the client already receives — no
+  probing delay on connect. The local cache is a warm fallback for offline/first
+  contact and for values the server has not got, not the source of truth once a
+  session is up.
+- **Server-initiated mid-session update.** During an active session the server may
+  send a small control message carrying revised per-resolver settings (the merged
+  fleet correction from the requalification loop above). It is an additive,
+  version-gated, authenticated control frame — same discipline as every other
+  Rev4.1 wire addition.
+- **Surgical reconnect — affected resolvers only.** Applying an update must not
+  bounce the tunnel. Only resolvers whose settings actually changed re-establish
+  (re-open their socket / re-seat their path ceiling and reply-size); every other
+  path, and the user's TCP streams over the tunnel, stay up untouched. New ceilings
+  apply to subsequent admissions; in-flight exchanges on the affected paths drain
+  normally. The aggregate budget is recomputed from the new summed ceilings
+  (`poolConcurrencyBudget`) when a path re-seats.
+
+This keeps the common case trivial (connect → inherit server values) and the live
+case minimal (change a few resolvers without a reconnect storm), while all the
+heavy measurement stays on the server or in the background loop, never on the
+connect path.
