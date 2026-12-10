@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"time"
 )
 
@@ -32,6 +33,19 @@ func (c *Client) wakeAdmissionsLocked() {
 		default:
 		}
 	}
+	if len(c.admissions) > 0 && c.admissionTimer == nil && c.ctx.Err() == nil {
+		// One timer covers cooldown expiry and aging when no exchange can
+		// make progress. Waiting chunks sleep until selected or canceled.
+		c.admissionTimer = time.AfterFunc(20*time.Millisecond, func() {
+			c.adaptiveMu.Lock()
+			defer c.adaptiveMu.Unlock()
+			c.admissionTimer = nil
+			if c.ctx.Err() == nil && len(c.admissions) > 0 {
+				c.wakeAdmissionsLocked()
+			}
+		})
+	}
+
 }
 func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 	// Reserve global credits in the fair queue, before assigning a resolver.
@@ -45,7 +59,7 @@ func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 		return false
 	}
 	if op == opRead && cap(c.readSlots) > 0 {
-		limit := c.receiveLimitLocked()
+		limit := c.receiveAdmissionLimitLocked()
 		if bulk && c.Profile.ProtocolVersion == 4 && limit >= 16 {
 			limit -= min(4, limit/16)
 		}
@@ -95,7 +109,7 @@ func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 	}
 	return settings.TXWorkers == 0 || p.flight-p.reads < settings.TXWorkers
 }
-func (c *Client) leasePathLocked(addr string, op byte, bulk bool) func() {
+func (c *Client) reservePathLocked(addr string, op byte, bulk bool) *pathState {
 	p := c.pathLocked(addr)
 	c.leasedData++
 	p.flight++
@@ -106,22 +120,32 @@ func (c *Client) leasePathLocked(addr string, op byte, bulk bool) func() {
 		p.reads++
 		c.leasedReads++
 	}
+	return p
+}
+
+func (c *Client) releasePathLocked(p *pathState, op byte, bulk bool) {
+	p.flight--
+	c.leasedData--
+	if bulk {
+		p.bulk--
+	}
+	if op == opRead {
+		p.reads--
+		c.leasedReads--
+	}
+	p.signal()
+	c.wakeAdmissionsLocked()
+}
+
+func (c *Client) leasePathLocked(addr string, op byte, bulk bool) func() {
+	p := c.reservePathLocked(addr, op, bulk)
 	return func() {
 		c.adaptiveMu.Lock()
-		p.flight--
-		c.leasedData--
-		if bulk {
-			p.bulk--
-		}
-		if op == opRead {
-			p.reads--
-			c.leasedReads--
-		}
-		p.signal()
-		c.wakeAdmissionsLocked()
+		c.releasePathLocked(p, op, bulk)
 		c.adaptiveMu.Unlock()
 	}
 }
+
 func (c *Client) tryPath(addr string, op byte, streams ...uint32) (func(), error) {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
@@ -222,17 +246,19 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 		best := math.MaxFloat64
 		sum := 0.0
 		if turn {
-			candidates := append([]string(nil), preferred...)
-			seen := map[string]bool{}
-			for _, addr := range candidates {
-				seen[addr] = true
-			}
-			// Affinity is a preference, never a reason to idle available healthy paths.
-			for _, group := range c.groups {
-				for _, addr := range group.Resolvers {
-					if !seen[addr] {
-						candidates = append(candidates, addr)
-						seen[addr] = true
+			var inline [100]string
+			candidates := inline[:0]
+			if len(preferred) == 0 {
+				for _, g := range c.groups {
+					candidates = append(candidates, g.Resolvers...)
+				}
+			} else {
+				candidates = append(candidates, preferred...)
+				for _, g := range c.groups {
+					for _, addr := range g.Resolvers {
+						if !slices.Contains(preferred, addr) {
+							candidates = append(candidates, addr)
+						}
 					}
 				}
 			}
@@ -277,15 +303,11 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 		}
 		wake := a.wake
 		c.adaptiveMu.Unlock()
-		// A short wake also bounds priority aging when no exchange completes.
-		timer := time.NewTimer(20 * time.Millisecond)
 		select {
 		case <-wake:
 		case <-ctx.Done():
 		case <-c.ctx.Done():
-		case <-timer.C:
 		}
-		timer.Stop()
 		c.adaptiveMu.Lock()
 	}
 }
@@ -298,10 +320,12 @@ func (c *Client) nextAdmissionLocked() *admission {
 	if c.admissionChoiceValid && now.Sub(c.admissionChoiceAt) < 10*time.Millisecond {
 		return c.admissionChoice
 	}
-	available := map[int]bool{}
-	checked := map[int]bool{}
+	var available, checked [4]bool
 	ready := func(a *admission) bool {
-		class := int(a.op) * 2
+		class := 0
+		if a.op == opRead {
+			class = 2
+		}
 		bulk := a.isBulk()
 		if bulk {
 			class++
@@ -342,13 +366,12 @@ func (c *Client) nextAdmissionLocked() *admission {
 }
 
 func (c *Client) leaseFlowLocked(addr string, op byte, bulk bool, stream uint32) func() {
-	release := c.leasePathLocked(addr, op, bulk)
+	p := c.reservePathLocked(addr, op, bulk)
 	if c.flowFlight == nil {
 		c.flowFlight = map[flowKey]int{}
 	}
 	key := flowKey{stream, op}
 	c.flowFlight[key]++
-	p := c.pathLocked(addr)
 	if p.streams == nil {
 		p.streams = map[uint32]int{}
 	}
@@ -363,8 +386,8 @@ func (c *Client) leaseFlowLocked(addr string, op byte, bulk bool, stream uint32)
 		if c.flowFlight[key] == 0 {
 			delete(c.flowFlight, key)
 		}
-		c.wakeAdmissionsLocked()
+		// Publish both credits before handing off to another waiter.
+		c.releasePathLocked(p, op, bulk)
 		c.adaptiveMu.Unlock()
-		release()
 	}
 }

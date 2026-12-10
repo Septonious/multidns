@@ -64,6 +64,7 @@ type Client struct {
 	activeReaders             map[uint32]time.Time
 	activeUploads             atomic.Int64
 
+	admissionTimer       *time.Timer
 	admissionChoice      *admission
 	admissionChoiceAt    time.Time
 	admissionChoiceValid bool
@@ -232,14 +233,18 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 		f frame
 		e error
 	}
-	groups := c.groupsSnapshot()
-	targets := c.raceTargets(groups[group%len(groups)], f.isBulk())
+	var targets []string
+	adaptiveData := c.Profile.Adaptive && (f.Op == opRead || f.Op == opWrite)
+	if !adaptiveData {
+		groups := c.groupsSnapshot()
+		targets = c.raceTargets(groups[group%len(groups)], f.isBulk())
+	}
 	hedgeDelay := time.Duration(0)
 	if c.Profile.Adaptive && f.Op != opRead && f.Op != opWrite {
 		targets, hedgeDelay = c.controlTargets(targets)
 	}
 	var primaryRelease func()
-	if c.Profile.Adaptive && (f.Op == opRead || f.Op == opWrite) {
+	if adaptiveData {
 		var primary string
 		primary, primaryRelease, e = c.acquirePriorityPath(ctx, targets, f.Op, f.Bulk, f.Stream, f.foreground)
 		if e != nil {

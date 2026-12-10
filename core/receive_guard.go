@@ -33,6 +33,17 @@ func (c *Client) receiveLimitLocked() int {
 	return min(hard, c.readGuard.limit)
 }
 
+// Uploads consume more DNS exchanges per delivered byte than downloads.
+// Give concurrent bulk writers room while allowing the read budget to borrow
+// the full learned capacity when there is no upload demand.
+func (c *Client) receiveAdmissionLimitLocked() int {
+	limit := c.receiveLimitLocked()
+	if c.Profile.ProtocolVersion == 4 && c.Profile.Adaptive && c.activeUploads.Load() > 0 {
+		limit = min(limit, 48)
+	}
+	return limit
+}
+
 func (c *Client) observeReceiveDelayLocked(p *pathState, elapsed time.Duration, now time.Time) {
 	// Full replies can include up to 80 ms of historical server long-poll
 	// wait. Discount it conservatively; tiny WAITs and canceled work never

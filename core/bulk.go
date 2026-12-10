@@ -80,14 +80,11 @@ func (c *Client) bulkTargets(targets []string, op byte, bulk ...bool) ([]string,
 func (c *Client) dataCapacity(op byte) int {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
-	seen := map[string]bool{}
+	now := time.Now()
+	activeUploads := c.activeUploads.Load() > 0
 	capacity := 0
 	for _, g := range c.groups {
 		for _, addr := range g.Resolvers {
-			if seen[addr] {
-				continue
-			}
-			seen[addr] = true
 			if h := c.health[addr]; h != nil && !h.Healthy {
 				continue
 			}
@@ -95,11 +92,11 @@ func (c *Client) dataCapacity(op byte) int {
 			limit := path.limit
 			settings := c.Profile.ResolverSettings[addr]
 			if op == opRead {
-				if time.Now().Before(path.readRetryAt) || time.Now().Before(path.rx.retryAt) {
+				if now.Before(path.readRetryAt) || now.Before(path.rx.retryAt) {
 					continue
 				}
 				limit = min(c.readLimitLocked(path), max(1, limit-(path.flight-path.reads)))
-				if c.activeUploads.Load() > 0 {
+				if activeUploads {
 					limit = min(limit, max(1, path.limit/2))
 				}
 				if settings.RXWorkers > 0 {
@@ -118,7 +115,7 @@ func (c *Client) dataCapacity(op byte) int {
 		}
 	}
 	if op == opRead && c.Profile.ProtocolVersion == 4 {
-		capacity = min(capacity, c.receiveLimitLocked())
+		capacity = min(capacity, c.receiveAdmissionLimitLocked())
 	}
 	return min(cap(c.dataSlots), capacity)
 }
