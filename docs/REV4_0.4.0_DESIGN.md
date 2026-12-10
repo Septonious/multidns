@@ -215,12 +215,50 @@ only its identity format is reused here.
 
 ### Suggested landing order
 
-4 (budget sums ceilings — safe, immediate; **done**) → 1+3 (fast auto-probe +
-cache/prune, client-only, no wire change) → 2 (auto-apply policy, client-only) →
-import-link codec (client config) → 5 (server-owned list + cache distribution,
-wire addition, with its own version gate) → app wiring. Items 1–4 are client-local
-and fully testable here; the distribution frame is the one wire addition and lands
-behind the `4.1.0-rc1` gate.
+4 (budget sums ceilings — safe, immediate; **done**) → import-link codec (client
+config; **done**) → 5 (server-owned list + cache distribution, wire addition, with
+its own version gate) → 1+2 (active qualification, scoped per the findings below) →
+app wiring.
+
+### Implementation status and anchors (as built so far)
+
+**Done & CI-green on `transport-rev4-0.4.0`:** WS1 scaling, WS3 MAC-only envelope,
+gap 4 (`poolConcurrencyBudget` sums `pathCeiling`), the WS8 overlay
+(`core/qualification.go`: `resolverSettings(addr)` + `qualified atomic.Pointer`,
+six readers rerouted), and the import link (`core/link.go`,
+`mobile.ProfileFromLink`, `multidns-client -link` / `-make-link`). The standalone
+VPN is field-testable now: mint a link, import, connect; it gets scaling + envelope.
+
+**Two findings that re-scope active qualification (gaps 1–2):**
+
+- Reply/upload size is a single *global* value per client (`readCapacity` and
+  `uploadSize` take the pool-min MTU; the client sends `readCapacity()` at stream
+  open and the server caps `st.readSize` to it). It is already maxed (1232) by
+  default, so per-resolver `MTU` probing can only *lower* the whole pool to its
+  weakest member — double-edged, not a win. Active reply-size probing is therefore
+  **not** worth doing globally; only per-resolver *concurrency* (`TXWorkers`/
+  `RXWorkers`, which feed `pathCeiling` per path and the budget) is purely additive.
+- The per-path AIMD already ramps toward the ceiling and backs off on loss, so the
+  active qualifier's remaining value is faster convergence + precise budget + a
+  persistable record — useful but incremental, against the cost of a background
+  prober on the live client. Scope active qualification to concurrency only, gated
+  behind an explicit `EnableQualification()` (so tests/scan/latency clients are
+  never perturbed), and persist its results as the warm-fallback cache.
+
+**Anchor for gap 5 (server-owned list + cache distribution):** the live re-seat
+machinery already exists — `maintain()` (`core/adaptive.go`) re-measures health
+every 2 s and calls `regroup()` (rebuilds `c.groups`/`c.spares` from
+`healthSnapshot()` under `adaptiveMu`) when `Profile.Automatic` is set. So the
+distribution layer does **not** need bespoke live-mutation: add an `opCatalog`
+(next free Rev4 op after `opTune`=9) request/response carrying the server's
+authoritative resolver list + cache JSON; on the client, merge the list into the
+health universe and the cache into the overlay, set `Automatic` so the existing
+`maintain`→`regroup` loop folds the changes in on its next tick, and treat any
+catalog failure as non-fatal (keep the bootstrap list). The server gains an
+admin-configured resolver list (a `cmd/server` flag/env) and an `opCatalog`
+handler in `rev4_server.go`. This is the one remaining wire addition; it is behavior-
+changing (enables `Automatic` grouping) and server-side, so it is built as its own
+version-gated unit rather than rushed, exactly as the envelope change was.
 
 ### Future extension — dynamic requalification feedback loop
 
