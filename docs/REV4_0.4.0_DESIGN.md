@@ -179,3 +179,36 @@ client-only, no wire change) → 2 (auto-apply policy, client-only) → 5 (ITOM
 distribution, wire addition, land last with its own version gate). Items 1–4 are
 client-local and fully testable here; item 5 coordinates with the ITOM server and
 should be reviewed before build.
+
+### Future extension — dynamic requalification feedback loop
+
+Qualification is not one-shot. A resolver that passed its initial probe can
+degrade later (operator rate-limit kicks in, upstream congests, route changes).
+Extend the cache into a closed loop:
+
+1. **Trigger on live degradation.** When a qualified resolver exhibits sustained
+   packet loss or repeated disconnections (the per-path AIMD/guards already
+   observe this — reuse their loss/cut signals rather than add new counters),
+   mark it for requalification instead of merely backing off in-session.
+2. **Requalify, then step down on confirmation.** Re-run the probe. If it returns
+   the same ceiling the resolver previously held, that ceiling is no longer
+   reliable under current conditions, so record it **one step lower** (next rung
+   down on the worker ladder / reply-size sweep). This damps oscillation: a
+   resolver that keeps failing at its rated level is pinned below it, not endlessly
+   re-probed to the same failing value.
+3. **Report upstream so peers inherit it.** The client reports the revised profile
+   to the ITOM server, which rewrites its qualification cache. New clients then
+   receive the corrected (lower) values in their handshake/profile and never
+   repeat the overload the first client discovered. This is the write-side of gap
+   5's server→client distribution: gap 5 ships server-measured profiles down;
+   this ships client-observed corrections back up, with the server as the merge
+   point across the fleet.
+
+Safety: corrections only ever ratchet a resolver **down** automatically; raising
+it back up requires a fresh clean requalification (or a cooldown), so a transient
+bad spell cannot be exploited to inflate a resolver's rated capacity, and a
+malicious client's report can only lower throughput for a resolver it already
+shares, never raise load on it. Server-side, treat client reports as advisory
+input to an aggregate (e.g. median/quantile across reporters), never a single
+client's word, so one client cannot move the fleet cache on its own. (Future —
+builds on gaps 1–5; not part of the initial 0.4.0 cut.)
