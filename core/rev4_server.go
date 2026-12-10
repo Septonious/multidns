@@ -24,6 +24,7 @@ type rev4ServerState struct {
 	mu           sync.Mutex
 	users        *auth.Registry
 	sessions     map[identity.Header]*rev4ServerSession
+	routes       map[uint32]*rev4ServerSession // wire session tag -> session (data-frame routing)
 	nextEngineID uint64
 	closed       bool
 }
@@ -69,7 +70,7 @@ func NewServerWithUsers(domain, usersJSON string) (*Server, error) {
 		return nil, fmt.Errorf("insufficient Rev4 DNS payload capacity")
 	}
 	return &Server{Domain: p.Domain, streams: map[streamKey]*serverStream{}, slots: make(chan struct{}, 256), readSlots: make(chan struct{}, 192), readSize: readSize,
-		rev4: &rev4ServerState{users: users, sessions: map[identity.Header]*rev4ServerSession{}}}, nil
+		rev4: &rev4ServerState{users: users, sessions: map[identity.Header]*rev4ServerSession{}, routes: map[uint32]*rev4ServerSession{}}}, nil
 }
 
 // Use the historical server credits, not an additional scheduler or rate
@@ -135,9 +136,16 @@ func (s *Server) helloRev4(raw []byte, now time.Time) ([]byte, error) {
 	if count >= rev4MaxUserSessions {
 		return nil, auth.ErrHandshake
 	}
-	// Wire identity is the full UID/SID pair. The existing stream engine
-	// receives a server-owned, never-reused session namespace; two users may
-	// choose the same SID without ever sharing a destination connection.
+	// Data frames route by a 4-byte session tag (the low word of the SID) rather
+	// than the full identity, so the tag must be unique among live sessions. The
+	// server allocates nothing here — the client picks the SID — so on the rare
+	// tag collision refuse the handshake; the client's next hello carries a fresh
+	// random SID. The existing stream engine still receives a server-owned,
+	// never-reused session namespace via engineID.
+	tag := wire.SessionTag(h.Identity)
+	if other := state.routes[tag]; other != nil {
+		return nil, auth.ErrHandshake
+	}
 	if state.nextEngineID == ^uint64(0) {
 		return nil, auth.ErrHandshake
 	}
@@ -154,26 +162,25 @@ func (s *Server) helloRev4(raw []byte, now time.Time) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
-	state.sessions[h.Identity] = &rev4ServerSession{engineID: state.nextEngineID, helloDigest: digest, welcome: welcome, send: send, receive: receive, created: now, last: now, pending: map[uint32]*rev4Pending{}}
+	session := &rev4ServerSession{engineID: state.nextEngineID, helloDigest: digest, welcome: welcome, send: send, receive: receive, created: now, last: now, pending: map[uint32]*rev4Pending{}}
+	state.sessions[h.Identity] = session
+	state.routes[tag] = session
 	return welcome, nil
 }
 
 func (s *Server) exchangeRev4(raw []byte, now time.Time) ([]byte, error) {
-	if len(raw) < wire.Overhead+rev4RPCHeader || len(raw) > wire.MaxPlaintext+wire.Overhead {
+	if len(raw) < wire.Overhead+rev4RPCBase || len(raw) > wire.MaxPlaintext+wire.Overhead {
 		return nil, errRev4Packet
 	}
-	id, e := identity.ParseHeader(raw[:identity.HeaderSize])
-	if e != nil {
-		return nil, e
-	}
+	tag := binary.BigEndian.Uint32(raw[:wire.SessionTagSize])
 	state := s.rev4
 	state.mu.Lock()
-	v := state.sessions[id]
+	v := state.routes[tag]
 	state.mu.Unlock()
 	if v == nil {
 		return nil, errRev4Packet
 	}
-	binding := raw[identity.HeaderSize : identity.HeaderSize+4]
+	binding := raw[wire.SessionTagSize : wire.SessionTagSize+4]
 	seq := binary.BigEndian.Uint32(binding)
 	digest := sha256.Sum256(raw)
 	v.mu.Lock()
@@ -306,6 +313,7 @@ func (s *Server) pruneRev4(now time.Time) {
 		if len(v.pending) == 0 && (v.closed || now.Sub(v.created) >= rev4SessionLifetime || now.Sub(v.last) >= rev4SessionIdle) {
 			v.closed = true
 			delete(state.sessions, id)
+			delete(state.routes, wire.SessionTag(id))
 			retired = append(retired, v.engineID)
 		}
 		v.mu.Unlock()
@@ -346,4 +354,5 @@ func (s *Server) closeRev4() {
 		v.mu.Unlock()
 	}
 	clear(state.sessions)
+	clear(state.routes)
 }

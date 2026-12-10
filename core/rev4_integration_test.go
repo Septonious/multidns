@@ -42,7 +42,7 @@ func TestRev4ProfileAndCapacity(t *testing.T) {
 		t.Fatal(e)
 	}
 	n := uploadCapacity(p)
-	if n < 96 || n > 110 {
+	if n < 115 || n > 130 {
 		t.Fatalf("unexpected encrypted upload room: %d", n)
 	}
 	if _, e := capacityQuery(p, opWrite, n); e != nil {
@@ -208,7 +208,7 @@ func TestRev4ReplayBindingAndRetirement(t *testing.T) {
 			t.Fatal("duplicate response", i, errs[i])
 		}
 	}
-	binding := packet[12:16]
+	binding := packet[wire.SessionTagSize : wire.SessionTagSize+4]
 	badBinding := append([]byte(nil), binding...)
 	badBinding[3] ^= 1
 	if _, e = rx.OpenBound(responses[0], badBinding); e == nil {

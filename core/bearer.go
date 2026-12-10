@@ -34,6 +34,23 @@ func parseBearer(kind string) Bearer {
 
 func (c *Client) bearer() Bearer { return Bearer(c.networkKind.Load()) }
 
+// String names the bearer for diagnostics manifests and logs.
+func (b Bearer) String() string {
+	switch b {
+	case BearerWiFi:
+		return "wifi"
+	case BearerCellular:
+		return "cellular"
+	default:
+		return "unknown"
+	}
+}
+
+// BearerName is the physical network kind the platform last reported, so an
+// exported diagnostics archive states the bearer outright instead of leaving it
+// to be inferred from behavior.
+func (c *Client) BearerName() string { return c.bearer().String() }
+
 // onCellular reports whether the session is known to be on a cellular bearer.
 // Unknown is treated as not-cellular so a platform that never reports keeps the
 // conservative, bearer-agnostic behavior rather than guessing.

@@ -470,3 +470,73 @@ interactive, and lossy paths are unchanged.
 
 Not wire-breaking: frame format unchanged from rc2. A WiFi/unknown-bearer session
 with a healthy pool behaves exactly as rc3 did.
+
+## Appendix F — Efficiency pass (4.2.0-rc5)
+
+rc4 cleared the 5 Mbps gate on both bearers. A trace-derived audit of the rc4 field
+archives then quantified what was left on the table. rc5 is the last transport
+revision before ITOM reintegration and closes those gaps. Two of the four changes
+are pool- and bearer-independent (they raise the bytes each query carries, or stop
+a cut from firing spuriously), so they compound with the rc2–rc4 routing work rather
+than overlapping it.
+
+### 1. Per-query wire overhead: 37 B → 23 B (wire-breaking)
+
+Upload is QNAME-bound: every query's framing is overhead subtracted from the base32
+payload budget. rc4 spent 37 B/query — a 24-byte envelope (UID 4 + session 8 + packet
+number 4 + HMAC 8) and a 13-byte RPC header (op 1 + stream 4 + seq 4 + ack 4) — so an
+upload query packed ~109 application bytes. rc5 cuts framing to 23 B, lifting payload
+to ~123 B (**+12.8%**, identical on every bearer and pool size):
+
+- **Envelope 24 → 16 B** (transport/v4/wire, "Rev4.2"). The full 12-byte compact
+  identity on every data frame was redundant with the per-session HMAC, which already
+  fails closed on a frame sealed under another key. The on-wire routing identity is
+  reduced to a 4-byte session tag (the low word of the SID), which the server indexes
+  to pick the receiver before authenticating; the 32-bit packet number (anti-replay +
+  response binding) stays. Key derivation never used the header layout, so the
+  handshake packets are untouched.
+- **RPC stream id 4 → 2 B.** Streams are bounded by `maxStreams` (1024); two bytes
+  carry that with wide margin.
+- **RPC ack dropped from upload frames (−4 B).** The selective-ACK only ever
+  acknowledged the *download* direction, and it is carried redundantly on the
+  continuous opRead flow, so an upload (opWrite) frame never needed it. Upload
+  progress is driven by the frame's own `Seq` and the server's write window, not the
+  ack; download-buffer reclamation continues on opRead's ack and the control frames.
+  The ack remains an optional field (an op-byte flag) on the frames that do carry it.
+
+This is an intentional, incompatible wire change; the transport version bump keeps
+client and server on one revision. Backward compatibility is not a goal for the
+experiment.
+
+### 2. Spurious delay-cuts on clean paths (bearer-general)
+
+The WiFi upload trace sawtoothed: in-flight collapsed ~500 → ~50 and rebuilt
+repeatedly, with timeouts at a few tenths of a percent. A loss cut is ×½ and cannot
+produce a 10× drop; the signature is the *soft delay cut* firing ~10× in a row on a
+path that was plainly sustaining 500 in-flight. rc4 had given the delay cut more slack
+on clean **cellular** bulk only; WiFi and low-pool paths kept the tight target and so
+cut on ordinary queueing/jitter, leaving upload utilization at ~57–65% of the
+demonstrated peak. rc5 generalizes the slack to any clean bulk path and widens the
+*whole* soft allowance (both the latency-target and the jitter terms), bearer-aware:
+cellular ×3 (deep buffers, high baseline), WiFi/wired ×2 (shallower). The gate is
+unchanged (bulk, ≥32 samples, ≤2% loss); the hard loaded-RTT guard, the loss cuts, and
+the bounded local receive buffer still bound the downside. This is why rc4's 30-resolver
+run already looked best — a larger pool statistically masked the sawtooth; rc5 fixes the
+cause, so the ≤22-resolver field regime recovers an estimated +29–39%.
+
+### 3. Hedge suppression on bulk upload
+
+~3% of bulk-upload queries were latency hedges — duplicates sent when the primary ran
+past ~RTT+50%. Under a deep upload window a query routinely waits its turn behind many
+others, so that threshold tripped on ordinary queueing and duplicated wire the path was
+already carrying. rc5 pushes the bulk-upload hedge out to the stall boundary
+(~0.6× timeout), so only a primary that has genuinely gone silent gets a backup;
+ordinary losses are recovered by the retry loop and the selective-ACK window, and slow
+or lossy paths are shed by parking. Download (opRead) hedging — which the traces showed
+healthy — is unchanged.
+
+### 4. Bearer in the diagnostics manifest
+
+The detected bearer was only inferable from behavior. rc5 records it
+(`profile.bearer`) in `manifest.json` and the summary, and bumps the archive schema to
+2, so future traces are self-describing.

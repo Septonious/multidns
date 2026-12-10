@@ -199,7 +199,7 @@ func (c *Client) makeRPC(ctx context.Context, f *frame) (*dns.Msg, *rev4Request,
 		return nil, nil, e
 	}
 	request := &rev4Request{session: s, question: q.Question[0].Name}
-	copy(request.binding[:], packet[identity.HeaderSize:identity.HeaderSize+4])
+	copy(request.binding[:], packet[wire.SessionTagSize:wire.SessionTagSize+4])
 	f.Session = uint64(s.id.Session)
 	f.Nonce = uint64(binary.BigEndian.Uint32(request.binding[:]))
 	return q, request, nil

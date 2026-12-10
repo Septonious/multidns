@@ -14,7 +14,7 @@ import (
 // DiagArchiveSchema is the manifest schema version for exported diagnostics
 // archives. Bump it when the file layout or manifest fields change so an
 // offline analyzer can branch on the format.
-const DiagArchiveSchema = 1
+const DiagArchiveSchema = 2
 
 // DiagSample is one timestamped diagnostics snapshot. Snapshot holds the raw
 // StatsJSON captured at TMS milliseconds into the recording.
@@ -81,6 +81,7 @@ type diagProfile struct {
 	Domain        string   `json:"domain"`
 	ClientID      string   `json:"client_id"`
 	Name          string   `json:"name,omitempty"`
+	Bearer        string   `json:"bearer"`
 	Adaptive      bool     `json:"adaptive"`
 	Window        int      `json:"window"`
 	ResolverCount int      `json:"resolver_count"`
@@ -125,6 +126,7 @@ func (c *Client) WriteDiagnosticsArchive(w io.Writer, platform, appVersion, note
 			Domain:        c.Profile.Domain,
 			ClientID:      c.Profile.ClientID,
 			Name:          c.Profile.Name,
+			Bearer:        c.BearerName(),
 			Adaptive:      c.Profile.Adaptive,
 			Window:        c.Profile.Window,
 			ResolverCount: len(resolvers),
@@ -230,6 +232,7 @@ func buildDiagSummary(man diagManifest, f diagFinal) string {
 	}
 	fmt.Fprintf(&b, "session          %.0fs\n", f.SessionSeconds)
 	fmt.Fprintf(&b, "domain / user    %s / %s\n", man.Profile.Domain, man.Profile.ClientID)
+	fmt.Fprintf(&b, "bearer           %s\n", man.Profile.Bearer)
 	fmt.Fprintf(&b, "resolvers        %d configured, %d reporting\n", man.Profile.ResolverCount, len(f.Resolvers))
 	fmt.Fprintf(&b, "timeline samples %d\n\n", man.TimelineSamples)
 

@@ -856,7 +856,9 @@ func (s *Conn) Write(b []byte) (int, error) {
 			offset += size
 			next++
 			go func() {
-				_, err := s.client.rpcACK(ctx, frame{Op: opWrite, Stream: s.id, Seq: seq, Data: data, Bulk: len(b) > 1024 && s.traffic.Load() >= 4096}, s.group(seq, opWrite), s.readSeq.Load)
+				// Rev4.2 upload frames omit the selective-ACK (download-only, and
+				// carried redundantly on opRead), keeping the RPC header at 7 bytes.
+				_, err := s.client.rpc(ctx, frame{Op: opWrite, Stream: s.id, Seq: seq, Data: data, Bulk: len(b) > 1024 && s.traffic.Load() >= 4096}, s.group(seq, opWrite))
 				results <- completion{index, size, err}
 			}()
 		}

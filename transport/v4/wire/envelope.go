@@ -1,20 +1,30 @@
-// Package wire implements the Rev4.1 authenticated packet envelope.
+// Package wire implements the Rev4.2 authenticated packet envelope.
 //
-// Rev4.1 deliberately drops the AES-128-GCM confidentiality layer that RC10/
-// RC11 inherited from the donor envelope. Tunnelled application traffic is
-// already end-to-end encrypted (TLS/QUIC); a second cipher over the DNS payload
-// only adds per-frame CPU and eight bytes of tag that the upload QNAME budget
-// cannot spare. What the tunnel still needs is authenticity (no injection),
-// anti-replay, and request binding so a response cannot be lifted onto another
-// query. Those are preserved here with a truncated HMAC-SHA256 tag. A cheap
-// per-packet XOR mask keeps the wire bytes high-entropy so the payload does not
-// present recognisable protocol structure to a passive classifier — this is
-// obfuscation, not encryption, and provides no confidentiality on its own.
+// Rev4.1 dropped the AES-128-GCM confidentiality layer that RC10/RC11 inherited
+// from the donor envelope: tunnelled application traffic is already end-to-end
+// encrypted (TLS/QUIC), so a second cipher over the DNS payload only burned
+// per-frame CPU and eight bytes of tag the upload QNAME budget could not spare.
+// What the tunnel still needs is authenticity (no injection), anti-replay, and
+// request binding so a response cannot be lifted onto another query. Those are
+// preserved here with a truncated HMAC-SHA256 tag. A cheap per-packet XOR mask
+// keeps the wire bytes high-entropy so the payload does not present recognisable
+// protocol structure to a passive classifier — this is obfuscation, not
+// encryption, and provides no confidentiality on its own.
 //
-// Overhead drops from 32 to 24 bytes per frame versus the GCM envelope. This is
-// an intentional, incompatible wire change: a Rev4.1 peer and a GCM RC11 peer
-// cannot interoperate, which is why the transport version is bumped in lock-step
-// so a client and server negotiate the same revision before exchanging data.
+// Rev4.2 shrinks the per-frame header from sixteen bytes to eight. The donor
+// envelope prefixed every data frame with the full 12-byte compact identity
+// (UID + 64-bit session) purely so a receiver could match it; that match is
+// redundant with the per-session HMAC, which already fails closed on a frame
+// sealed under another session's key. The routing identity on the wire is
+// therefore reduced to a 4-byte session tag (the low word of the session id),
+// which the server indexes to find the right receiver before authenticating.
+// The 32-bit packet number (anti-replay sequence and response binding) is kept.
+// Overhead drops from 24 to 16 bytes per frame. This is, like the GCM removal,
+// an intentional, incompatible wire change: a Rev4.2 peer cannot interoperate
+// with a Rev4.1 (or GCM RC11) peer, which is why the transport version is bumped
+// in lock-step so a client and server negotiate the same revision before
+// exchanging data. Key derivation is unchanged — it never depended on the wire
+// header layout — so the handshake packets (hello/welcome/probe) are untouched.
 package wire
 
 import (
@@ -29,11 +39,12 @@ import (
 )
 
 const (
-	HeaderSize   = identity.HeaderSize + 4 // UID(4) + Session(8) + packet number(4)
-	TagSize      = 8                       // truncated HMAC-SHA256
-	Overhead     = HeaderSize + TagSize    // 24
-	MaxPlaintext = 4096
-	replaySize   = 8192
+	SessionTagSize = 4                    // low word of the session id, server routing key
+	HeaderSize     = SessionTagSize + 4   // session tag(4) + packet number(4)
+	TagSize        = 8                    // truncated HMAC-SHA256
+	Overhead       = HeaderSize + TagSize // 16
+	MaxPlaintext   = 4096
+	replaySize     = 8192
 )
 
 var (
@@ -41,6 +52,12 @@ var (
 	ErrReplay    = errors.New("duplicate or expired packet")
 	ErrExhausted = errors.New("packet numbers exhausted; establish new keys")
 )
+
+// SessionTag is the 4-byte on-wire routing key for a session. The server keeps a
+// tag -> session index so it can select the right receiver before running the
+// HMAC; the HMAC, not this tag, is what authenticates the frame. Sender and the
+// server's route index must agree on this derivation, so it lives here alone.
+func SessionTag(h identity.Header) uint32 { return uint32(h.Session) }
 
 // Each direction and session requires independently derived key material. Slot
 // remains part of handshake key derivation; it is not an envelope field. The
@@ -93,18 +110,18 @@ func tag(key [16]byte, sealed, binding []byte) [sha256.Size]byte {
 }
 
 type Sender struct {
-	mu       sync.Mutex
-	identity identity.Header
-	prefix   [8]byte
-	key      [16]byte
-	next     uint64
+	mu     sync.Mutex
+	tag    uint32
+	prefix [8]byte
+	key    [16]byte
+	next   uint64
 }
 
 func NewSender(c Context) (*Sender, error) {
 	if !c.valid() {
 		return nil, ErrPacket
 	}
-	s := &Sender{identity: c.Identity, prefix: c.NoncePrefix}
+	s := &Sender{tag: SessionTag(c.Identity), prefix: c.NoncePrefix}
 	copy(s.key[:], c.Key[:16])
 	return s, nil
 }
@@ -128,9 +145,8 @@ func (s *Sender) SealBound(payload, binding []byte) ([]byte, error) {
 	seq := uint32(s.next)
 	s.next++
 	b := make([]byte, HeaderSize+len(payload)+TagSize)
-	binary.BigEndian.PutUint32(b[:4], uint32(s.identity.User))
-	binary.BigEndian.PutUint64(b[4:12], uint64(s.identity.Session))
-	binary.BigEndian.PutUint32(b[12:16], seq)
+	binary.BigEndian.PutUint32(b[:SessionTagSize], s.tag)
+	binary.BigEndian.PutUint32(b[SessionTagSize:HeaderSize], seq)
 	body := b[HeaderSize : HeaderSize+len(payload)]
 	copy(body, payload)
 	mask(s.key, s.prefix, seq, body)
@@ -143,7 +159,6 @@ func (s *Sender) SealBound(payload, binding []byte) ([]byte, error) {
 
 type Receiver struct {
 	mu          sync.Mutex
-	identity    identity.Header
 	prefix      [8]byte
 	key         [16]byte
 	highest     uint32
@@ -155,7 +170,7 @@ func NewReceiver(c Context) (*Receiver, error) {
 	if !c.valid() {
 		return nil, ErrPacket
 	}
-	r := &Receiver{identity: c.Identity, prefix: c.NoncePrefix}
+	r := &Receiver{prefix: c.NoncePrefix}
 	copy(r.key[:], c.Key[:16])
 	return r, nil
 }
@@ -165,16 +180,15 @@ func (r *Receiver) Open(packet []byte) ([]byte, error) {
 }
 
 // OpenBound authenticates the complete envelope before altering replay state.
-// Packet receipt is distinct from acceptance/delivery of stream bytes.
+// Packet receipt is distinct from acceptance/delivery of stream bytes. The
+// session tag that prefixes the frame is a routing hint only; it is covered by
+// the HMAC but never trusted on its own — a frame sealed under another session's
+// key fails the tag check regardless of the tag it carries.
 func (r *Receiver) OpenBound(packet, binding []byte) ([]byte, error) {
 	if len(packet) < Overhead || len(packet) > Overhead+MaxPlaintext || len(binding) != 0 && len(binding) != 4 {
 		return nil, ErrPacket
 	}
-	h, err := identity.ParseHeader(packet[:identity.HeaderSize])
-	if err != nil || h != r.identity {
-		return nil, ErrPacket
-	}
-	seq := binary.BigEndian.Uint32(packet[12:16])
+	seq := binary.BigEndian.Uint32(packet[SessionTagSize:HeaderSize])
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.initialized && seq <= r.highest && r.highest-seq >= replaySize {

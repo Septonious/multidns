@@ -126,14 +126,15 @@ func TestRejectLegacyContextAndInvalidBinding(t *testing.T) {
 	}
 }
 
-// Rev4.1 deliberately replaces the GCM envelope that RC10/RC11 shared with the
-// donor (v2) wire. The break must be unambiguous: eight fewer bytes per frame,
-// different bytes on the wire, and no cross-interoperation in either direction,
-// so a stale GCM peer fails closed rather than silently mis-framing. The lock-
-// step transport-version bump is what keeps a client and server on one revision.
+// Rev4.2 carries the MAC-only envelope with the shrunk 8-byte header. It must not
+// interoperate with the GCM envelope that RC10/RC11 shared with the donor (v2)
+// wire: the break has to be unambiguous — sixteen fewer bytes per frame, different
+// bytes on the wire, and no cross-interoperation in either direction, so a stale
+// GCM peer fails closed rather than silently mis-framing. The lock-step transport-
+// version bump is what keeps a client and server on one revision.
 func TestRev4MacOnlyDivergesFromGcm(t *testing.T) {
-	if Overhead != 24 || TagSize != 8 {
-		t.Fatalf("expected MAC-only overhead 24/tag 8, got %d/%d", Overhead, TagSize)
+	if Overhead != 16 || HeaderSize != 8 || TagSize != 8 {
+		t.Fatalf("expected Rev4.2 overhead 16/header 8/tag 8, got %d/%d/%d", Overhead, HeaderSize, TagSize)
 	}
 	c := testContext()
 	prior := old.Context{Slot: c.Slot, Identity: c.Identity, Key: c.Key, NoncePrefix: c.NoncePrefix}
@@ -167,8 +168,8 @@ func TestRev4MacOnlyDivergesFromGcm(t *testing.T) {
 		if len(mac) != len(payload)+Overhead {
 			t.Fatalf("mac frame overhead %d", len(mac)-len(payload))
 		}
-		if len(gcm)-len(mac) != 8 {
-			t.Fatalf("expected 8 bytes saved per frame, saved %d", len(gcm)-len(mac))
+		if len(gcm)-len(mac) != 16 {
+			t.Fatalf("expected 16 bytes saved per frame, saved %d", len(gcm)-len(mac))
 		}
 		if bytes.Equal(gcm, mac) {
 			t.Fatal("mac-only wire must differ from the gcm wire", i)
