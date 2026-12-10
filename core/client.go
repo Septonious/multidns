@@ -60,7 +60,7 @@ type Client struct {
 	leasedData, leasedReads                     int
 
 	dataHedges, controlHedges atomic.Uint64
-	flowFlight                map[flowKey]int
+	flowCredits               map[flowKey]*flowCredit
 	activeReaders             map[uint32]time.Time
 	activeUploads             atomic.Int64
 
@@ -73,17 +73,16 @@ type Client struct {
 	sockets      map[string]*resolverSocket
 	socketsEpoch uint64
 
-	adaptiveMu       sync.Mutex
-	groups           []Group
-	health           map[string]*ResolverHealth
-	paths            map[string]*pathState
-	spares           []string
-	deficits         []float64
-	pathDeficits     map[string]float64
-	dispatchDeficits map[string]float64
-	waitingWrites    int
-	admissions       []*admission
-	socketOpened     map[string]bool
+	adaptiveMu    sync.Mutex
+	groups        []Group
+	health        map[string]*ResolverHealth
+	paths         map[string]*pathState
+	spares        []string
+	deficits      []float64
+	pathDeficits  map[string]float64
+	waitingWrites int
+	admissions    []*admission
+	socketOpened  map[string]bool
 
 	namesMu sync.RWMutex
 	names   map[string]nameEntry
@@ -255,173 +254,182 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 		targets = []string{primary, ""}
 		hedgeDelay = c.hedgeDelay(primary, f.Op, f.isBulk())
 	}
-	backupNow := make(chan struct{})
-	var startBackups sync.Once
 	results := make(chan result, len(targets))
 	raceCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
 	defer cancel()
-	for index, addr := range targets {
-		go func(addr string, index int) {
-			if index > 0 && hedgeDelay > 0 {
-				timer := time.NewTimer(hedgeDelay)
-				select {
-				case <-timer.C:
-				case <-backupNow:
-				case <-raceCtx.Done():
-					timer.Stop()
-					results <- result{e: raceCtx.Err()}
-					return
-				}
-				timer.Stop()
+	attemptRPC := func(addr string, index int) {
+		var release func()
+		var err error
+		if index == 0 && primaryRelease != nil {
+			release = primaryRelease
+		} else if index > 0 && primaryRelease != nil {
+			addr, release, err = c.tryAlternative(targets[0], f.Op, f.Stream)
+		} else {
+			release, err = c.acquirePath(raceCtx, addr, f.Op)
+		}
+		if err != nil {
+			results <- result{e: err}
+			return
+		}
+		admittedAt := time.Now()
+		wireDone := finishedDNS
+		releases := []func(){release}
+		defer func() {
+			if !c.Profile.Adaptive {
+				wireDone = finishedDNS
 			}
-			var release func()
-			var err error
-			if index == 0 && primaryRelease != nil {
-				release = primaryRelease
-			} else if index > 0 && primaryRelease != nil {
-				addr, release, err = c.tryAlternative(targets[0], f.Op, f.Stream)
-			} else {
-				release, err = c.acquirePath(raceCtx, addr, f.Op)
-			}
-			if err != nil {
-				results <- result{e: err}
-				return
-			}
-			admittedAt := time.Now()
-			wireDone := finishedDNS
-			releases := []func(){release}
-			defer func() {
-				if !c.Profile.Adaptive {
-					wireDone = finishedDNS
-				}
-				releaseAll := func() {
-					for i := len(releases) - 1; i >= 0; i-- {
-						releases[i]()
-					}
-				}
-				select {
-				case <-wireDone:
-					releaseAll()
-				default:
-					go func() {
-						select {
-						case <-wireDone:
-						case <-c.ctx.Done():
-						}
-						releaseAll()
-					}()
-				}
-			}()
-			if f.Op == opRead {
-				select {
-				case c.readSlots <- struct{}{}:
-					releases = append(releases, func() { <-c.readSlots })
-				case <-raceCtx.Done():
-					results <- result{e: raceCtx.Err()}
-					return
-				}
-			}
-			if f.Op == opRead || f.Op == opWrite {
-				select {
-				case c.dataSlots <- struct{}{}:
-					releases = append(releases, func() { <-c.dataSlots })
-				case <-raceCtx.Done():
-					results <- result{e: raceCtx.Err()}
-					return
+			releaseAll := func() {
+				for i := len(releases) - 1; i >= 0; i-- {
+					releases[i]()
 				}
 			}
 			select {
-			case c.slots <- struct{}{}:
-				releases = append(releases, func() { <-c.slots })
+			case <-wireDone:
+				releaseAll()
+			default:
+				go func() {
+					select {
+					case <-wireDone:
+					case <-c.ctx.Done():
+					}
+					releaseAll()
+				}()
+			}
+		}()
+		if f.Op == opRead {
+			select {
+			case c.readSlots <- struct{}{}:
+				releases = append(releases, func() { <-c.readSlots })
 			case <-raceCtx.Done():
 				results <- result{e: raceCtx.Err()}
 				return
 			}
-			if (f.Op == opWrite || f.Op == opRead) && f.isBulk() {
-				if err := c.paceData(raceCtx, addr, f.Op); err != nil {
-					results <- result{e: err}
-					return
-				}
+		}
+		if f.Op == opRead || f.Op == opWrite {
+			select {
+			case c.dataSlots <- struct{}{}:
+				releases = append(releases, func() { <-c.dataSlots })
+			case <-raceCtx.Done():
+				results <- result{e: raceCtx.Err()}
+				return
 			}
-			c.recordStart(addr)
-			c.adaptiveMu.Lock()
-			if h := c.health[addr]; h != nil {
-				waitMS := 0.0
-				if c.diagnostics.Load() {
-					waitMS = float64(time.Since(admittedAt).Microseconds()) / 1000
-				}
-				h.SlotWaitMS = .875*h.SlotWaitMS + .125*waitMS
-				h.MaxSlotWaitMS = max(h.MaxSlotWaitMS, waitMS)
-				if f.Op == opWrite {
-					h.TXQueries++
-				} else if f.Op == opRead {
-					h.RXQueries++
-				}
-				if f.Retry {
-					h.Retransmissions++
-				}
-				if index > 0 && hedgeDelay > 0 {
-					h.Hedges++
-				}
+		}
+		select {
+		case c.slots <- struct{}{}:
+			releases = append(releases, func() { <-c.slots })
+		case <-raceCtx.Done():
+			results <- result{e: raceCtx.Err()}
+			return
+		}
+		if (f.Op == opWrite || f.Op == opRead) && f.isBulk() {
+			if err := c.paceData(raceCtx, addr, f.Op); err != nil {
+				results <- result{e: err}
+				return
 			}
-			c.adaptiveMu.Unlock()
-			c.queries.Add(1)
+		}
+		c.recordStart(addr)
+		c.adaptiveMu.Lock()
+		if h := c.health[addr]; h != nil {
+			waitMS := 0.0
+			if c.diagnostics.Load() {
+				waitMS = float64(time.Since(admittedAt).Microseconds()) / 1000
+			}
+			h.SlotWaitMS = .875*h.SlotWaitMS + .125*waitMS
+			h.MaxSlotWaitMS = max(h.MaxSlotWaitMS, waitMS)
+			if f.Op == opWrite {
+				h.TXQueries++
+			} else if f.Op == opRead {
+				h.RXQueries++
+			}
+			if f.Retry {
+				h.Retransmissions++
+			}
 			if index > 0 && hedgeDelay > 0 {
-				c.hedges.Add(1)
-				if f.Op == opRead || f.Op == opWrite {
-					c.dataHedges.Add(1)
-				} else {
-					c.controlHedges.Add(1)
-				}
+				h.Hedges++
 			}
-			attempt := c.exchangePathDNS(raceCtx, m, addr, f.Op)
-			r, err := attempt.message, attempt.err
-			wireDone = attempt.done
-			var answer frame
-			if err == nil && r.Rcode != dns.RcodeSuccess {
-				err = dnsFailure{r.Rcode}
+		}
+		c.adaptiveMu.Unlock()
+		c.queries.Add(1)
+		if index > 0 && hedgeDelay > 0 {
+			c.hedges.Add(1)
+			if f.Op == opRead || f.Op == opWrite {
+				c.dataHedges.Add(1)
+			} else {
+				c.controlHedges.Add(1)
 			}
-			if err == nil {
-				answer, err = c.parseRPC(r, f, request)
-				if err != nil {
-					err = fmt.Errorf("%w: %w", errInvalidReply, err)
-				}
-				if err == nil && (answer.Session != f.Session || answer.Stream != f.Stream || answer.Seq != f.Seq || answer.Nonce != f.Nonce || answer.Op != f.Op || len(answer.Data) == 0) {
-					err = fmt.Errorf("%w: mismatched response", errInvalidReply)
-				}
+		}
+		attempt := c.exchangePathDNS(raceCtx, m, addr, f.Op)
+		r, err := attempt.message, attempt.err
+		wireDone = attempt.done
+		var answer frame
+		if err == nil && r.Rcode != dns.RcodeSuccess {
+			err = dnsFailure{r.Rcode}
+		}
+		if err == nil {
+			answer, err = c.parseRPC(r, f, request)
+			if err != nil {
+				err = fmt.Errorf("%w: %w", errInvalidReply, err)
 			}
-			size := 0
-			if err == nil {
-				c.recordTransportSuccess(addr, attempt)
+			if err == nil && (answer.Session != f.Session || answer.Stream != f.Stream || answer.Seq != f.Seq || answer.Nonce != f.Nonce || answer.Op != f.Op || len(answer.Data) == 0) {
+				err = fmt.Errorf("%w: mismatched response", errInvalidReply)
 			}
-			if err == nil && answer.Data[0] == statusOK {
-				if f.Op == opRead {
-					size = len(answer.Data) - 1
-				} else if f.Op == opWrite {
-					size = len(f.Data)
-				}
+		}
+		size := 0
+		if err == nil {
+			c.recordTransportSuccess(addr, attempt)
+		}
+		if err == nil && answer.Data[0] == statusOK {
+			if f.Op == opRead {
+				size = len(answer.Data) - 1
+			} else if f.Op == opWrite {
+				size = len(f.Data)
 			}
-			// A tiny WAIT is not evidence that this path can carry large replies.
-			if attempt.fallback && f.Op == opRead && (err != nil || size > 0) {
-				c.recordTCPFallback(addr, err, raceCtx.Err() != nil)
-			}
-			if err != nil && raceCtx.Err() == nil {
-				c.recordFailure(err)
-			}
-			c.recordEnd(addr, attempt.elapsed, size, f.Op, err, raceCtx.Err() != nil, attempt.generation)
-			if err == nil {
-				c.replies.Add(1)
-			}
-			if index == 0 && err != nil {
-				startBackups.Do(func() { close(backupNow) })
-			}
-			results <- result{answer, err}
-		}(addr, index)
+		}
+		// A tiny WAIT is not evidence that this path can carry large replies.
+		if attempt.fallback && f.Op == opRead && (err != nil || size > 0) {
+			c.recordTCPFallback(addr, err, raceCtx.Err() != nil)
+		}
+		if err != nil && raceCtx.Err() == nil {
+			c.recordFailure(err)
+		}
+		c.recordEnd(addr, attempt.elapsed, size, f.Op, err, raceCtx.Err() != nil, attempt.generation)
+		if err == nil {
+			c.replies.Add(1)
+		}
+		results <- result{answer, err}
+	}
+
+	// Start only the primary. Most requests finish before their hedge
+	// deadline, so starting a sleeping goroutine per backup wastes CPU.
+	go attemptRPC(targets[0], 0)
+	if len(targets) == 1 {
+		r := <-results
+		return r.f, r.e
 	}
 	var last error
-	for range targets {
+	remaining := len(targets)
+	if hedgeDelay > 0 {
+		timer := time.NewTimer(hedgeDelay)
+		select {
+		case r := <-results:
+			timer.Stop()
+			if r.e == nil {
+				return r.f, nil
+			}
+			last = r.e
+			remaining--
+		case <-timer.C:
+		case <-raceCtx.Done():
+			timer.Stop()
+			return frame{}, raceCtx.Err()
+		}
+	}
+	for i, addr := range targets[1:] {
+		go attemptRPC(addr, i+1)
+	}
+	for range remaining {
 		r := <-results
 		if r.e == nil {
 			return r.f, nil

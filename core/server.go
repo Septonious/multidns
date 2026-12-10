@@ -29,6 +29,8 @@ type serverStream struct {
 	writes     map[uint32][]byte
 	chunks     map[uint32][]byte
 	nextRead   uint32
+	readAck    uint32
+	readReady  map[uint32]*chunkWait
 	eof        bool
 	closed     bool
 	last       time.Time
@@ -36,6 +38,13 @@ type serverStream struct {
 	queuedACK  bool
 	writeLimit uint32
 }
+
+// A chunk may have multiple waiters when a request is duplicated across paths.
+type chunkWait struct {
+	ready chan struct{}
+	users int
+}
+
 type Server struct {
 	rev4        *rev4ServerState
 	closed      bool
@@ -142,8 +151,14 @@ func (s *Server) handle(f frame) []byte {
 	}
 	select {
 	case <-st.ready:
-	case <-time.After(150 * time.Millisecond):
-		return []byte{statusWait}
+	default:
+		timer := time.NewTimer(150 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-st.ready:
+		case <-timer.C:
+			return []byte{statusWait}
+		}
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -154,14 +169,11 @@ func (s *Server) handle(f frame) []byte {
 	if f.Ack > st.nextRead {
 		return []byte{statusError}
 	}
-	freed := false
-	for seq := range st.chunks {
-		if seq < f.Ack {
+	if f.Ack > st.readAck {
+		for seq := st.readAck; seq < f.Ack; seq++ {
 			delete(st.chunks, seq)
-			freed = true
 		}
-	}
-	if freed {
+		st.readAck = f.Ack
 		st.signal()
 	}
 	switch f.Op {
@@ -214,36 +226,8 @@ func (s *Server) handle(f frame) []byte {
 		}
 		return []byte{statusOK}
 	case opRead:
-		// Wait briefly for this exact immutable chunk. Immediate WAIT replies
-		// caused every idle stream/window position to poll repeatedly.
-		timer := time.NewTimer(80 * time.Millisecond)
-		defer timer.Stop()
-		for {
-			if st.err != nil {
-				return []byte{statusError}
-			}
-			if b, ok := st.chunks[f.Seq]; ok {
-				return append([]byte{statusOK}, b...)
-			}
-			if f.Seq < st.nextRead {
-				return []byte{statusError}
-			}
-			if st.eof || st.closed {
-				return []byte{statusEOF}
-			}
-			notify := st.notify
-			st.mu.Unlock()
-			expired := false
-			select {
-			case <-notify:
-			case <-timer.C:
-				expired = true
-			}
-			st.mu.Lock()
-			if expired {
-				return []byte{statusWait}
-			}
-		}
+		return st.readChunk(f.Seq)
+
 	case opFlush:
 		if !st.queuedACK {
 			return []byte{statusError}
@@ -285,11 +269,65 @@ func (s *Server) handle(f frame) []byte {
 		return []byte{statusError}
 	}
 }
+
+// readChunk is called under st.mu. Existing chunks avoid the timer and a
+// delayed request only wakes for its own sequence or stream termination.
+func (st *serverStream) readChunk(seq uint32) []byte {
+	var timer *time.Timer
+	for {
+		if st.err != nil {
+			return []byte{statusError}
+		}
+		if b, ok := st.chunks[seq]; ok {
+			return append([]byte{statusOK}, b...)
+		}
+		if seq < st.nextRead {
+			return []byte{statusError}
+		}
+		if st.eof || st.closed {
+			return []byte{statusEOF}
+		}
+		if timer == nil {
+			timer = time.NewTimer(80 * time.Millisecond)
+			defer timer.Stop()
+		}
+		if st.readReady == nil {
+			st.readReady = make(map[uint32]*chunkWait)
+		}
+		wait := st.readReady[seq]
+		if wait == nil {
+			wait = &chunkWait{ready: make(chan struct{})}
+			st.readReady[seq] = wait
+		}
+		wait.users++
+		st.mu.Unlock()
+		expired := false
+		select {
+		case <-wait.ready:
+		case <-timer.C:
+			expired = true
+		}
+		st.mu.Lock()
+		wait.users--
+		if wait.users == 0 && st.readReady[seq] == wait {
+			delete(st.readReady, seq)
+		}
+		if expired {
+			return []byte{statusWait}
+		}
+	}
+}
+
 func (st *serverStream) signal() {
-	// Called with st.mu held. Wake all readers waiting for different sequences
-	// as well as the producer waiting for an acknowledged buffer slot.
+	// Notify the write drain and the producer waiting for a buffer slot.
 	close(st.notify)
 	st.notify = make(chan struct{})
+	if st.closed || st.eof || st.err != nil {
+		for seq, wait := range st.readReady {
+			close(wait.ready)
+			delete(st.readReady, seq)
+		}
+	}
 }
 func (st *serverStream) open(data []byte) {
 	target := string(data)
@@ -441,8 +479,11 @@ func (st *serverStream) appendChunk(b []byte) {
 		}
 		if len(st.chunks) < 64 {
 			st.chunks[st.nextRead] = append([]byte(nil), b...)
+			if wait := st.readReady[st.nextRead]; wait != nil {
+				close(wait.ready)
+				delete(st.readReady, st.nextRead)
+			}
 			st.nextRead++
-			st.signal()
 			st.mu.Unlock()
 			return
 		}

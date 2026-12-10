@@ -29,7 +29,7 @@ func TestAdmissionSharesCreditsBetweenFlows(t *testing.T) {
 	release()
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
-	if len(c.flowFlight) != 0 {
+	if len(c.flowCredits) != 0 {
 		t.Error("flow lease leaked")
 	}
 	if c.nextAdmissionLocked() != old {

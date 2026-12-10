@@ -11,6 +11,7 @@ import (
 // prevent ten busy streams from flooding the same recursive resolver.
 // Admission happens before global slots and before starting an exchange timer.
 type pathState struct {
+	dispatchDebt                            [2]float64
 	probeFloor                              float64 // authenticated, low-load RTT reference in ms
 	rx                                      readControl
 	preferTCP                               bool

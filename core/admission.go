@@ -17,6 +17,7 @@ type admission struct {
 	op         byte
 	started    time.Time
 	foreground func() bool
+	credit     *flowCredit
 }
 
 func (a *admission) isBulk() bool {
@@ -48,14 +49,16 @@ func (c *Client) wakeAdmissionsLocked() {
 
 }
 func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
-	// Reserve global credits in the fair queue, before assigning a resolver.
-	// Otherwise unsent reads can occupy path leases behind the global RX cap.
-	if cap(c.dataSlots) > 0 && c.leasedData >= cap(c.dataSlots) {
-		return false
+	return c.globalAvailableLocked(op, bulk) &&
+		c.pathSpareLocked(addr, c.pathLocked(addr), c.health[addr], op, bulk, time.Now()) > 0
+}
+
+func (c *Client) globalAvailableLocked(op byte, bulk bool) bool {
+	limit := cap(c.dataSlots)
+	if bulk && limit > 32 {
+		limit -= 8 // keep wire room for short requests
 	}
-	// Leave a small amount of real wire room for interactive traffic rather
-	// than placing its next packet behind a complete bulk window.
-	if bulk && cap(c.dataSlots) > 32 && c.leasedData >= cap(c.dataSlots)-8 {
+	if limit > 0 && c.leasedData >= limit {
 		return false
 	}
 	if op == opRead && cap(c.readSlots) > 0 {
@@ -63,22 +66,17 @@ func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 		if bulk && c.Profile.ProtocolVersion == 4 && limit >= 16 {
 			limit -= min(4, limit/16)
 		}
-		if c.leasedReads >= limit {
-			return false
-		}
+		return c.leasedReads < limit
 	}
-	p := c.pathLocked(addr)
-	if time.Now().Before(p.retryAt) {
-		return false
+	return true
+}
+
+// Return the exact directional headroom used for both eligibility and
+// weighted distribution. A slow or recovering path can borrow fewer credits.
+func (c *Client) pathSpareLocked(addr string, p *pathState, health *ResolverHealth, op byte, bulk bool, now time.Time) int {
+	if now.Before(p.retryAt) || health != nil && !health.Healthy && p.flight > 0 {
+		return 0
 	}
-	if h := c.health[addr]; h != nil && !h.Healthy {
-		if time.Now().Before(p.retryAt) || p.flight > 0 {
-			return false
-		}
-	}
-	settings := c.Profile.ResolverSettings[addr]
-	// Small windows retain all their credits; larger windows keep one position
-	// available for a short foreground request.
 	limit := p.limit
 	if p.preferTCP {
 		limit = min(limit, 5)
@@ -86,29 +84,47 @@ func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 	if bulk && limit > 8 {
 		limit--
 	}
-	if p.flight >= limit {
-		return false
+	spare := limit - p.flight
+	if spare <= 0 {
+		return 0
 	}
+	settings := c.Profile.ResolverSettings[addr]
 	if op == opRead {
-		if time.Now().Before(p.readRetryAt) || time.Now().Before(p.rx.retryAt) {
-			return false
+		if now.Before(p.readRetryAt) || now.Before(p.rx.retryAt) {
+			return 0
 		}
 		rx := c.readLimitLocked(p)
 		if settings.RXWorkers > 0 {
 			rx = min(rx, settings.RXWorkers)
 		}
-		// A read long-poll carries no upstream data. Reserve half the path for
-		// upload whenever writers are waiting, rather than starving their ACKs.
 		if c.waitingWrites > 0 {
 			rx = min(rx, max(1, p.limit/2))
 		}
-		return p.reads < rx
+		return min(spare, rx-p.reads)
 	}
-	if p.preferTCP && p.flight-p.reads >= 4 {
-		return false
+	limit = settings.TXWorkers
+	if p.preferTCP && (limit == 0 || limit > 4) {
+		limit = 4
 	}
-	return settings.TXWorkers == 0 || p.flight-p.reads < settings.TXWorkers
+	if limit > 0 {
+		spare = min(spare, limit-(p.flight-p.reads))
+	}
+	return spare
 }
+
+func dispatchRTT(p *pathState, h *ResolverHealth, op byte) float64 {
+	if op == opRead && p.rx.rtt > 0 {
+		return p.rx.rtt
+	}
+	if op == opWrite && p.txRTT > 0 {
+		return p.txRTT
+	}
+	if h != nil && h.RTTMS > 0 {
+		return h.RTTMS
+	}
+	return 100
+}
+
 func (c *Client) reservePathLocked(addr string, op byte, bulk bool) *pathState {
 	p := c.pathLocked(addr)
 	c.leasedData++
@@ -167,23 +183,22 @@ func (c *Client) tryAlternative(primary string, op byte, stream uint32) (string,
 	if len(c.admissions) > 0 {
 		return "", nil, errPathBusy
 	}
+	if !c.globalAvailableLocked(op, true) {
+		return "", nil, errPathBusy
+	}
 	best, cost := "", math.MaxFloat64
+	now := time.Now()
 	for _, g := range c.groups {
 		for _, addr := range g.Resolvers {
-			if addr == primary || !c.pathAvailableLocked(addr, op, true) {
+			h := c.health[addr]
+			if addr == primary || h != nil && !h.Healthy {
 				continue
 			}
 			p := c.pathLocked(addr)
-			rtt := 100.0
-			if h := c.health[addr]; h != nil {
-				if !h.Healthy {
-					continue
-				}
-				if h.RTTMS > 0 {
-					rtt = h.RTTMS
-				}
+			if c.pathSpareLocked(addr, p, h, op, true, now) <= 0 {
+				continue
 			}
-			v := rtt * (1 + float64(p.flight)/float64(max(1, p.limit)))
+			v := dispatchRTT(p, h, op) * (1 + float64(p.flight)/float64(max(1, p.limit)))
 			if v < cost {
 				best, cost = addr, v
 			}
@@ -209,6 +224,9 @@ func (c *Client) acquireAnyPath(ctx context.Context, preferred []string, op byte
 func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op byte, bulk bool, stream uint32, foreground func() bool) (string, func(), error) {
 	a := &admission{wake: make(chan struct{}, 1), stream: stream, bulk: bulk, op: op, started: time.Now(), foreground: foreground}
 	c.adaptiveMu.Lock()
+	key := flowKey{stream, op}
+	a.credit = c.flowCreditLocked(key)
+	a.credit.waiters++
 	c.admissions = append(c.admissions, a)
 	if op == opWrite {
 		c.waitingWrites++
@@ -223,6 +241,10 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 		}
 		if op == opWrite {
 			c.waitingWrites--
+		}
+		a.credit.waiters--
+		if a.credit.waiters == 0 && a.credit.flight == 0 {
+			delete(c.flowCredits, key)
 		}
 		c.admissionChoiceValid = false
 	}
@@ -243,9 +265,13 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 		bulk := a.isBulk()
 
 		chosen := ""
-		best := math.MaxFloat64
-		sum := 0.0
-		if turn {
+		var chosenPath *pathState
+		best, sum := math.MaxFloat64, 0.0
+		dir := 0
+		if op == opRead {
+			dir = 1
+		}
+		if turn && c.globalAvailableLocked(op, bulk) {
 			var inline [100]string
 			candidates := inline[:0]
 			if len(preferred) == 0 {
@@ -262,36 +288,32 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 					}
 				}
 			}
+			now := time.Now()
 			for _, addr := range candidates {
-				if !c.pathAvailableLocked(addr, op, bulk) {
+				p, h := c.pathLocked(addr), c.health[addr]
+				spare := c.pathSpareLocked(addr, p, h, op, bulk, now)
+				if spare <= 0 {
 					continue
 				}
-				p := c.pathLocked(addr)
-				rtt := 100.0
-				if h := c.health[addr]; h != nil && h.RTTMS > 0 {
-					rtt = h.RTTMS
-				}
+				rtt := max(1, dispatchRTT(p, h, op))
 				cost := rtt * (1 + float64(p.flight)/float64(max(1, p.limit)))
 				if bulk {
-					if c.dispatchDeficits == nil {
-						c.dispatchDeficits = map[string]float64{}
-					}
-					weight := float64(max(1, p.limit-p.flight)) / rtt
+					weight := float64(spare) / rtt
 					sum += weight
-					c.dispatchDeficits[addr] += weight
-					cost = -c.dispatchDeficits[addr]
+					p.dispatchDebt[dir] += weight
+					cost = -p.dispatchDebt[dir]
 				}
 				if cost < best {
-					chosen, best = addr, cost
+					chosen, chosenPath, best = addr, p, cost
 				}
 			}
 		}
-		if chosen != "" {
+		if chosenPath != nil {
 			if bulk {
-				c.dispatchDeficits[chosen] -= sum
+				chosenPath.dispatchDebt[dir] -= sum
 			}
-			remove()
 			release := c.leaseFlowLocked(chosen, op, bulk, stream)
+			remove()
 			c.wakeAdmissionsLocked()
 			if h := c.health[chosen]; h != nil && c.diagnostics.Load() {
 				ms := float64(time.Since(a.started).Microseconds()) / 1000
@@ -321,20 +343,22 @@ func (c *Client) nextAdmissionLocked() *admission {
 		return c.admissionChoice
 	}
 	var available, checked [4]bool
-	ready := func(a *admission) bool {
+	ready := func(a *admission, bulk bool) bool {
 		class := 0
 		if a.op == opRead {
 			class = 2
 		}
-		bulk := a.isBulk()
 		if bulk {
 			class++
 		}
 		if !checked[class] {
 			checked[class] = true
+			if !c.globalAvailableLocked(a.op, bulk) {
+				return false
+			}
 			for _, g := range c.groups {
 				for _, addr := range g.Resolvers {
-					if c.pathAvailableLocked(addr, a.op, bulk) {
+					if c.pathSpareLocked(addr, c.pathLocked(addr), c.health[addr], a.op, bulk, now) > 0 {
 						available[class] = true
 						return true
 					}
@@ -346,16 +370,26 @@ func (c *Client) nextAdmissionLocked() *admission {
 	var chosen *admission
 	best := int(^uint(0) >> 1)
 	for _, a := range c.admissions {
-		if !ready(a) {
+		credit := a.credit
+		if credit == nil {
+			credit = c.flowCredits[flowKey{a.stream, a.op}]
+		}
+		score := 0
+		if credit != nil {
+			score = 2 * credit.flight
+		}
+		if score >= best {
 			continue
 		}
-		score := 2 * c.flowFlight[flowKey{a.stream, a.op}]
-		if a.isBulk() && now.Sub(a.started) < 50*time.Millisecond {
+		bulk := a.isBulk()
+		if bulk && now.Sub(a.started) < 50*time.Millisecond {
 			score++
 		}
-		if chosen == nil || score < best {
-			chosen = a
-			best = score
+		if score < best && ready(a, bulk) {
+			chosen, best = a, score
+			if score == 0 {
+				break
+			}
 		}
 	}
 
@@ -365,26 +399,41 @@ func (c *Client) nextAdmissionLocked() *admission {
 	return chosen
 }
 
+type flowCredit struct {
+	flight  int
+	waiters int
+}
+
+func (c *Client) flowCreditLocked(key flowKey) *flowCredit {
+	if c.flowCredits == nil {
+		c.flowCredits = make(map[flowKey]*flowCredit)
+	}
+	credit := c.flowCredits[key]
+	if credit == nil {
+		credit = new(flowCredit)
+		c.flowCredits[key] = credit
+	}
+	return credit
+}
+
 func (c *Client) leaseFlowLocked(addr string, op byte, bulk bool, stream uint32) func() {
 	p := c.reservePathLocked(addr, op, bulk)
-	if c.flowFlight == nil {
-		c.flowFlight = map[flowKey]int{}
-	}
 	key := flowKey{stream, op}
-	c.flowFlight[key]++
+	credit := c.flowCreditLocked(key)
+	credit.flight++
 	if p.streams == nil {
 		p.streams = map[uint32]int{}
 	}
 	p.streams[stream]++
 	return func() {
 		c.adaptiveMu.Lock()
-		c.flowFlight[key]--
+		credit.flight--
 		p.streams[stream]--
 		if p.streams[stream] == 0 {
 			delete(p.streams, stream)
 		}
-		if c.flowFlight[key] == 0 {
-			delete(c.flowFlight, key)
+		if credit.flight == 0 && credit.waiters == 0 {
+			delete(c.flowCredits, key)
 		}
 		// Publish both credits before handing off to another waiter.
 		c.releasePathLocked(p, op, bulk)

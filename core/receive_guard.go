@@ -11,7 +11,7 @@ type receiveGuard struct {
 	limit, samples, high, low  int
 	peakUsed, cuts, recoveries int
 	epoch, lastAdjustment      time.Time
-	lastExcess                 float64
+	lastExcess, duplexBaseMS   float64
 }
 
 type receiveGuardStats struct {
@@ -33,13 +33,15 @@ func (c *Client) receiveLimitLocked() int {
 	return min(hard, c.readGuard.limit)
 }
 
-// Uploads consume more DNS exchanges per delivered byte than downloads.
-// Give concurrent bulk writers room while allowing the read budget to borrow
-// the full learned capacity when there is no upload demand.
+// Allow enough read credits for a 12 Mbps payload stream at the measured
+// path RTT, with room for foreground reads. Uploads use the remaining credit.
+// Only lightly loaded timing informs this estimate, so queueing cannot inflate
+// the read allowance. The shared congestion guard still sets the upper bound.
 func (c *Client) receiveAdmissionLimitLocked() int {
 	limit := c.receiveLimitLocked()
 	if c.Profile.ProtocolVersion == 4 && c.Profile.Adaptive && c.activeUploads.Load() > 0 {
-		limit = min(limit, 48)
+		credits := int(c.readGuard.duplexBaseMS * 1.5e6 / (1000 * chunkSize))
+		limit = min(limit, max(48, credits+4))
 	}
 	return limit
 }
@@ -58,6 +60,13 @@ func (c *Client) observeReceiveDelayLocked(p *pathState, elapsed time.Duration, 
 	}
 	if base <= 0 {
 		return
+	}
+	// Use a low-load floor for each successful read path. Samples may come
+	// from different paths, so smooth changes in the active mix.
+	if c.readGuard.duplexBaseMS == 0 {
+		c.readGuard.duplexBaseMS = base
+	} else {
+		c.readGuard.duplexBaseMS += (base - c.readGuard.duplexBaseMS) / 128
 	}
 	ms := float64(elapsed.Microseconds()) / 1000
 	excess := max(0, ms-base-80)

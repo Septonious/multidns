@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,7 @@ func (c *Client) ResetSockets() {
 		c.readGuard = receiveGuard{}
 		for _, p := range c.paths {
 			p.probeFloor = 0
+			p.dispatchDebt = [2]float64{}
 			p.rx.minimum, p.rx.rtt, p.rx.variance = 0, 0, 0
 			p.rx.checked, p.rx.baselineAt, p.rx.nextSend = time.Time{}, time.Time{}, time.Time{}
 			p.txRTT, p.txVariance, p.minRTT = 0, 0, 0
@@ -264,11 +266,28 @@ func (c *Client) exchangeDNSTracked(ctx context.Context, m *dns.Msg, addr, netwo
 			s.mu.Unlock()
 		}
 	}()
-	m = m.Copy()
-	if setting := c.Profile.ResolverSettings[addr]; setting.MTU > 0 {
-		m.SetEdns0(uint16(setting.MTU), false)
+	// The message's sections are immutable across competing attempts. Only
+	// the transaction ID and an optional per-path EDNS setting differ.
+	query := *m
+	query.Id = id
+	mtu := c.Profile.ResolverSettings[addr].MTU
+	// PackBuffer updates the EDNS extended RCODE. Keep the OPT private.
+	if opt := m.IsEdns0(); opt != nil {
+		tuned := *opt
+		if mtu > 0 {
+			tuned.SetUDPSize(uint16(mtu))
+		}
+		query.Extra = slices.Clone(m.Extra)
+		for i, rr := range query.Extra {
+			if rr == opt {
+				query.Extra[i] = &tuned
+				break
+			}
+		}
+	} else if mtu > 0 {
+		query.Extra = slices.Clone(m.Extra)
+		query.SetEdns0(uint16(mtu), false)
 	}
-	m.Id = id
 	select {
 	case s.write <- struct{}{}:
 	case <-ctx.Done():
@@ -292,7 +311,16 @@ func (c *Client) exchangeDNSTracked(ctx context.Context, m *dns.Msg, addr, netwo
 	s.mu.Unlock()
 	sent = true
 	_ = s.conn.SetWriteDeadline(deadline)
-	e = (&dns.Conn{Conn: s.conn}).WriteMsg(m)
+	if s.network == "udp" {
+		var buffer [1232]byte
+		var packet []byte
+		packet, e = query.PackBuffer(buffer[:])
+		if e == nil {
+			_, e = s.conn.Write(packet)
+		}
+	} else {
+		e = (&dns.Conn{Conn: s.conn}).WriteMsg(&query)
+	}
 	<-s.write
 	if e != nil {
 		s.closeWithError(e)

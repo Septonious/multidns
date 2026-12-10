@@ -50,3 +50,25 @@ in these runs. Peak and minimum one-second rates still vary. A measurement-end
 deadline counted as an echo failure in the first timer experiment; the
 measurement harness now gives the last in-flight echo its normal deadline.
 These are preliminary comparisons. The 10 Mbps upload gate is still open.
+
+## Duplex scheduler checkpoint
+
+The admission queue now caches each flow's outstanding credit count and
+keeps one shared lease ledger. Bulk reads and writes distribute across the
+whole active pool using directional RTT and available directional credits.
+The read allowance grows with the lightly loaded path RTT when there is
+upload demand, within the existing shared receive guard. DNS requests keep
+their existing authenticated wire format. The server wakes readers by
+sequence and advances a cumulative read-acknowledgment watermark.
+
+| 48 paths, 30-second simultaneous transfer | Down Mbps | Up Mbps | Worst 1s down/up | Echo p95/p99/max ms |
+| --- | ---: | ---: | ---: | ---: |
+| Cached flow credits and query packing | 10.88 | 11.01 | 10.08 / 9.38 | 44.65 / 52.41 / 64.80 |
+| Sequence-specific read wakeups | 11.26 | 11.47 | 10.34 / 9.96 | 39.93 / 51.28 / 71.08 |
+| Directional pool selection and RTT-based allowance | 11.55 | 12.33 | 10.60 / 10.40 | 44.77 / 56.44 / 71.64 |
+
+The last run sustained both targets across all one-second intervals, used all
+48 paths (busiest path 2.37% of received DNS queries), and had zero echo
+failures, retries, or timeouts. Its median echo RTT was 26.31 ms.
+Payload verification now checks deterministic byte streams across read
+boundaries. Group size is configurable with `MULTIDNS_DUPLEX_GROUP_SIZE`.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"sort"
@@ -48,6 +49,7 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 	window := time.Duration(duplexEnv(b, "MULTIDNS_DUPLEX_SECONDS", 10, 3, 60)) * time.Second
 	delayMS := duplexEnv(b, "MULTIDNS_DUPLEX_DELAY_MS", 15, 0, 100)
 	dropEvery := duplexEnv(b, "MULTIDNS_DUPLEX_DROP_EVERY", 0, 0, 10000)
+	groupSize := duplexEnv(b, "MULTIDNS_DUPLEX_GROUP_SIZE", 2, 1, 4)
 	server, err := NewServerWithUsers("t.atmosl.ink", fmt.Sprintf("{\"10000001\":\"%s\"}", rev4TestKey))
 	if err != nil {
 		b.Fatal(err)
@@ -75,7 +77,7 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 			}
 			server.ServeDNS(w, m)
 		}))
-		if i%2 == 0 {
+		if i%groupSize == 0 {
 			p.Groups = append(p.Groups, Group{})
 		}
 		g := &p.Groups[len(p.Groups)-1]
@@ -117,8 +119,14 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 	start := make(chan struct{})
 	var startOnce sync.Once
 	startAll := func() { startOnce.Do(func() { close(start) }) }
-	send := func(conn net.Conn, fill byte) {
-		buf := bytes.Repeat([]byte{fill}, 32*1024)
+	// Independent deterministic byte streams detect duplication, misordering
+	// and cross-stream delivery. Check reads independently of their boundaries.
+	pattern := func(seed uint64) []byte {
+		buf := make([]byte, 65521)
+		_, _ = rand.NewChaCha8([32]byte{byte(seed)}).Read(buf)
+		return buf
+	}
+	send := func(conn net.Conn, buf []byte) {
 		<-start
 		for {
 			if _, err := conn.Write(buf); err != nil {
@@ -126,15 +134,18 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 			}
 		}
 	}
-	receive := func(conn net.Conn, fill byte, count *atomic.Uint64) {
+	receive := func(conn net.Conn, want []byte, count *atomic.Uint64) {
 		buf := make([]byte, 32*1024)
-		want := bytes.Repeat([]byte{fill}, len(buf))
+		offset := 0
 		for {
 			n, err := conn.Read(buf)
-			if !bytes.Equal(buf[:n], want[:n]) {
+			first := min(n, len(want)-offset)
+			if !bytes.Equal(buf[:first], want[offset:offset+first]) ||
+				!bytes.Equal(buf[first:n], want[:n-first]) {
 				corrupt.Add(1)
 				return
 			}
+			offset = (offset + n) % len(want)
 			count.Add(uint64(n))
 			if err != nil {
 				return
@@ -160,10 +171,11 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 			b.Fatal(err)
 		}
 		dst = append(dst, right)
-		peers.Go(func() { send(right, byte(i+streams+1)) })
-		peers.Go(func() { receive(right, byte(i+1), &up) })
-		local.Go(func() { send(left, byte(i+1)) })
-		local.Go(func() { receive(left, byte(i+streams+1), &down) })
+		upBytes, downBytes := pattern(uint64(i+1)), pattern(uint64(i+streams+1))
+		peers.Go(func() { send(right, downBytes) })
+		peers.Go(func() { receive(right, upBytes, &up) })
+		local.Go(func() { send(left, upBytes) })
+		local.Go(func() { receive(left, downBytes, &down) })
 	}
 
 	echo, err := dial.DialContext(ctx, "tcp", echoTCP(b))
@@ -173,51 +185,67 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 	defer echo.Close()
 	startAll()
 	time.Sleep(3 * time.Second)
+	beforePaths := make([]uint64, pathCount)
+	for i := range pathQueries {
+		beforePaths[i] = pathQueries[i].Load()
+	}
 	u0, d0, before := up.Load(), down.Load(), c.Stats()
 	at := time.Now()
 	finish := at.Add(window)
 	var samples []float64
 	var missed int
-	var minUpload, minDownload = 1e9, 1e9
+	echoDone := make(chan struct{})
+	go func() {
+		defer close(echoDone)
+		for time.Now().Before(finish) {
+			t0 := time.Now()
+			_ = echo.SetDeadline(t0.Add(750 * time.Millisecond))
+			data := []byte{0x5a}
+			var reply [1]byte
+			_, werr := echo.Write(data)
+			_, rerr := io.ReadFull(echo, reply[:])
+			if werr != nil || rerr != nil || reply[0] != data[0] {
+				missed++
+				return
+			}
+			samples = append(samples, float64(time.Since(t0))/float64(time.Millisecond))
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	minUpload, minDownload := 1e9, 1e9
 	blockAt, bu, bd := at, u0, d0
-	for time.Now().Before(finish) {
-		t0 := time.Now()
-		_ = echo.SetDeadline(t0.Add(750 * time.Millisecond))
-		data := []byte{0x5a}
-		var reply [1]byte
-		_, werr := echo.Write(data)
-		_, rerr := io.ReadFull(echo, reply[:])
-		if werr != nil || rerr != nil || reply[0] != data[0] {
-			missed++
-			break
-		}
-		samples = append(samples, float64(time.Since(t0))/float64(time.Millisecond))
-		if blockElapsed := time.Since(blockAt).Seconds(); blockElapsed >= 1 {
-			us, ds := up.Load(), down.Load()
-			minUpload = min(minUpload, float64(us-bu)*8e-6/blockElapsed)
-			minDownload = min(minDownload, float64(ds-bd)*8e-6/blockElapsed)
-			blockAt, bu, bd = time.Now(), us, ds
-		}
-		time.Sleep(10 * time.Millisecond)
+	for i := time.Second; i <= window; i += time.Second {
+		time.Sleep(time.Until(at.Add(i)))
+		now := time.Now()
+		us, ds := up.Load(), down.Load()
+		blockElapsed := now.Sub(blockAt).Seconds()
+		minUpload = min(minUpload, float64(us-bu)*8e-6/blockElapsed)
+		minDownload = min(minDownload, float64(ds-bd)*8e-6/blockElapsed)
+		blockAt, bu, bd = now, us, ds
 	}
-	if left := time.Until(finish); left > 0 {
-		time.Sleep(left)
-	}
-	elapsed := time.Since(at).Seconds()
-	upload := float64(up.Load()-u0) * 8e-6 / elapsed
-	download := float64(down.Load()-d0) * 8e-6 / elapsed
+	elapsed := blockAt.Sub(at).Seconds()
+	upload := float64(bu-u0) * 8e-6 / elapsed
+	download := float64(bd-d0) * 8e-6 / elapsed
+	after := c.Stats()
 	used := 0
+	var maxQueries, totalQueries uint64
 	for i := range pathQueries {
-		if pathQueries[i].Load() > 0 {
+		n := pathQueries[i].Load() - beforePaths[i]
+		if n > 0 {
 			used++
 		}
+		maxQueries = max(maxQueries, n)
+		totalQueries += n
 	}
+	<-echoDone
 	sort.Float64s(samples)
 	b.ReportMetric(upload, "upload-Mbps")
 	b.ReportMetric(download, "download-Mbps")
-	b.ReportMetric(float64(c.Stats().Queries-before.Queries)/elapsed, "queries/s")
+	b.ReportMetric(float64(after.Queries-before.Queries)/elapsed, "queries/s")
 	b.ReportMetric(float64(used), "paths-used")
-	after := c.Stats()
+	if totalQueries > 0 {
+		b.ReportMetric(100*float64(maxQueries)/float64(totalQueries), "busiest-path-pct")
+	}
 	b.ReportMetric(float64(after.Waits-before.Waits)/elapsed, "waits/s")
 	b.ReportMetric(float64(after.Retries-before.Retries)/elapsed, "retries/s")
 	b.ReportMetric(float64(after.Timeouts-before.Timeouts)/elapsed, "timeouts/s")
@@ -230,17 +258,15 @@ func benchmarkRev4Duplex(b *testing.B, pathCount int) {
 	b.ReportMetric(float64(rx)/time.Since(c.started).Seconds(), "rx-queries/s")
 
 	b.ReportMetric(float64(missed), "echo-failures")
-	if minUpload < 1e9 {
-		b.ReportMetric(minUpload, "min-1s-upload-Mbps")
-		b.ReportMetric(minDownload, "min-1s-download-Mbps")
-	}
+	b.ReportMetric(minUpload, "min-1s-upload-Mbps")
+	b.ReportMetric(minDownload, "min-1s-download-Mbps")
 	if n := len(samples); n > 0 {
 		b.ReportMetric(samples[(n-1)/2], "app-p50-ms")
 		b.ReportMetric(samples[(n-1)*95/100], "app-p95-ms")
 		b.ReportMetric(samples[(n-1)*99/100], "app-p99-ms")
 		b.ReportMetric(samples[n-1], "app-max-ms")
 	}
-	if corrupt.Load() != 0 || up.Load() == u0 || down.Load() == d0 || len(samples) == 0 {
-		b.Fatalf("no traffic or invalid bytes: up=%d down=%d corrupt=%d samples=%d", up.Load()-u0, down.Load()-d0, corrupt.Load(), len(samples))
+	if corrupt.Load() != 0 || bu == u0 || bd == d0 || len(samples) == 0 || missed > 0 {
+		b.Fatalf("no traffic or invalid bytes: up=%d down=%d corrupt=%d samples=%d echo failures=%d", bu-u0, bd-d0, corrupt.Load(), len(samples), missed)
 	}
 }
