@@ -64,12 +64,11 @@ func (stubNoBuffer) SetDeadline(time.Time) error      { return nil }
 func (stubNoBuffer) SetReadDeadline(time.Time) error  { return nil }
 func (stubNoBuffer) SetWriteDeadline(time.Time) error { return nil }
 
-// A clean bulk path tolerates more queueing before a delay cut, so its window can
-// grow over the link's baseline RTT instead of sawtoothing on jitter. The widening
-// is bearer-aware — cellular gets the most room, Wi-Fi/wired a smaller amount — and
-// a lossy or non-bulk path keeps the tight default so interactive latency and the
-// response to real congestion are unchanged.
-func TestBulkDelaySlackByBearer(t *testing.T) {
+// A clean cellular bulk path tolerates more queueing before a delay cut, so its
+// window can grow over cellular's high baseline RTT; every other case — Wi-Fi
+// included — keeps the tight default, because Wi-Fi's shallow uplink buffer makes a
+// wider window overshoot into burst loss (rc5 field-disproved a Wi-Fi slack).
+func TestWriteDelayTargetWidensForCleanCellularBulk(t *testing.T) {
 	p, _ := testProfile(t)
 	p.Adaptive = true
 	p.Groups = []Group{{Name: "g", Resolvers: []string{"192.0.2.1:53"}}}
@@ -81,34 +80,28 @@ func TestBulkDelaySlackByBearer(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(c.Close)
+	base := float64(c.Profile.LatencyTargetMS)
 
-	clean := &pathState{bulk: 2, outcomeCount: 64} // clean (0 losses), carrying bulk
+	path := &pathState{bulk: 2, outcomeCount: 64} // clean (0 losses), carrying bulk
 
-	// Wi-Fi clean bulk is now widened too (the field sawtooth fix), but less than
-	// cellular, which has the deeper buffers and higher baseline RTT.
+	// Wi-Fi (and unknown) keep the tight target — the window must stay below the
+	// shallow uplink's loss cliff.
 	c.SetBearer("wifi")
-	wifi := c.bulkDelaySlack(clean)
-	if wifi <= 1.0 {
-		t.Fatalf("clean wifi bulk slack = %v, want > 1", wifi)
+	if got := c.writeDelayTargetMS(path); got != base {
+		t.Fatalf("wifi target = %v, want default %v", got, base)
 	}
 	c.SetBearer("cellular")
-	cell := c.bulkDelaySlack(clean)
-	if cell <= wifi {
-		t.Fatalf("clean cellular bulk slack = %v, want > wifi %v", cell, wifi)
+	if got := c.writeDelayTargetMS(path); got <= base {
+		t.Fatalf("clean cellular bulk target = %v, want > %v", got, base)
 	}
-	// Lossy bulk must not be widened — a wider window there just floods.
+	// Lossy cellular bulk must not be widened — a wider window there just floods.
 	lossy := &pathState{bulk: 2, outcomeCount: 64, outcomeLosses: 20}
-	if got := c.bulkDelaySlack(lossy); got != 1.0 {
-		t.Fatalf("lossy bulk slack = %v, want 1", got)
+	if got := c.writeDelayTargetMS(lossy); got != base {
+		t.Fatalf("lossy cellular target = %v, want default %v", got, base)
 	}
-	// Interactive (no bulk in flight) stays tight on every bearer.
+	// Interactive (no bulk in flight) stays tight even on cellular.
 	idle := &pathState{bulk: 0, outcomeCount: 64}
-	c.SetBearer("wifi")
-	if got := c.bulkDelaySlack(idle); got != 1.0 {
-		t.Fatalf("non-bulk wifi slack = %v, want 1", got)
-	}
-	c.SetBearer("cellular")
-	if got := c.bulkDelaySlack(idle); got != 1.0 {
-		t.Fatalf("non-bulk cellular slack = %v, want 1", got)
+	if got := c.writeDelayTargetMS(idle); got != base {
+		t.Fatalf("non-bulk cellular target = %v, want default %v", got, base)
 	}
 }

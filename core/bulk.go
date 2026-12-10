@@ -136,17 +136,12 @@ func (c *Client) hedgeDelay(addr string, op byte, bulk bool) time.Duration {
 		delay += 80 * time.Millisecond
 	} else if !bulk {
 		delay = max(20*time.Millisecond, delay/2)
-	} else {
-		// Bulk upload: a query merely waiting its turn behind a deep in-flight
-		// window routinely runs past the nominal hedge delay, so hedging on that
-		// latency just duplicates wire the path is already carrying — the field
-		// traces showed a few percent of bulk-upload queries spent this way. Only a
-		// genuinely stuck primary, one nearing the loss timeout, is worth a backup;
-		// ordinary losses are recovered by the retry loop and the selective-ACK
-		// window, and slow or lossy paths are shed by parking. Push the hedge out to
-		// the stall boundary so routine queueing no longer trips it, keeping a late
-		// backstop for a primary that has truly gone silent.
-		delay = max(delay, time.Duration(c.Profile.TimeoutMS)*time.Millisecond*3/5)
 	}
+	// Bulk upload keeps the aggressive hedge. rc5 pushed it out to the stall
+	// boundary on the theory that these hedges were wasted wire; field traces
+	// disproved it. On a lossy Wi-Fi uplink the hedge is the fast loss recovery
+	// that keeps the ordered upload window advancing — without it a dropped chunk
+	// waits a full timeout and head-of-line-stalls the whole flow, collapsing
+	// in-flight. The few percent of duplicate wire buys far more than it costs.
 	return min(time.Second, max(20*time.Millisecond, delay))
 }

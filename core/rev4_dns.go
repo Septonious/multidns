@@ -37,7 +37,18 @@ import (
 // so an upload query that packed ~109 application bytes now packs ~123. This is an
 // incompatible wire change; the transport version bump keeps client and server on
 // one revision.
-const TransportVersion = "4.2.0-rc5"
+//
+// 4.2.1-rc6 keeps rc5's wire format (the overhead cut) but reverts two rc5
+// congestion changes that field-tested as a Wi-Fi upload regression. rc5 had
+// widened the soft delay cut on clean Wi-Fi bulk and pushed the bulk-upload hedge
+// out to the stall boundary; traces showed the Wi-Fi window then overshooting to
+// ~800 in-flight, the shallow uplink dropping a whole burst (~600 timeouts in one
+// sample), and the un-hedged losses head-of-line-stalling the ordered upload flow.
+// The Wi-Fi delay slack and the aggressive bulk-upload hedge are both restored to
+// their rc4 behavior; cellular (which has the deep buffers the slack was built for)
+// is unchanged. Wire-compatible with rc5 — a client and server differing only
+// between rc5 and rc6 interoperate.
+const TransportVersion = "4.2.1-rc6"
 
 // Upload (opWrite) frames omit the selective-ACK and carry rev4RPCBase bytes of
 // header. Frames that acknowledge the download direction (opRead and the control

@@ -540,3 +540,34 @@ healthy — is unchanged.
 The detected bearer was only inferable from behavior. rc5 records it
 (`profile.bearer`) in `manifest.json` and the summary, and bumps the archive schema to
 2, so future traces are self-describing.
+
+## Appendix G — rc5 WiFi regression and revert (4.2.1-rc6)
+
+rc5 field-tested as a **WiFi upload regression**: 3.07–5.39 Mbps with one outright
+test failure, versus rc4's 8.2. Cellular was unaffected (6.38, cleared the gate).
+The traces (now bearer-tagged) showed the mechanism unambiguously:
+
+- WiFi in-flight climbed to ~800 (rc4 held it ~400), then the uplink dropped a whole
+  burst — a single 2 s sample logged ~600 timeouts and ~580 retries — after which
+  in-flight collapsed to ~50 and the flow limped at 2–3k q/s for the rest of the run.
+
+Two rc5 changes compounded to cause it, and both were reverted:
+
+1. **The WiFi delay-slack (change 2) was wrong.** The audit read rc4's WiFi in-flight
+   sawtooth as spurious delay-cutting; it was the opposite — the tight delay cut was
+   holding the window just **below WiFi's shallow-uplink loss cliff**. Widening it ×2
+   let the window overshoot into the regime where the uplink drops bursts. The slack
+   is now cellular-only again (cellular has the deep carrier buffers it was built for).
+
+2. **The bulk-upload hedge suppression (change 3) was wrong.** Those hedges are not
+   wasted wire on a lossy link — they are the **fast loss recovery** that keeps the
+   ordered upload window advancing. Pushing the hedge to the stall boundary meant each
+   dropped chunk waited a full timeout, head-of-line-stalling the whole flow. The
+   aggressive bulk-upload hedge is restored.
+
+Kept from rc5: the per-query **wire overhead cut** (change 1, +12.8% payload, bearer-
+independent, validated on cellular and loopback) and the **bearer manifest field**
+(change 4). rc6 is wire-compatible with rc5. Lesson recorded: the per-bearer upload
+ceiling is **loss-bound on WiFi**, not controller-bound — the rc4 congestion behavior
+is at the right operating point there, and the real remaining lever is the wire
+efficiency, not a looser window.
