@@ -640,21 +640,31 @@ func (s *Conn) window(operation ...byte) int {
 	if len(operation) > 0 {
 		op = operation[0]
 	}
-	ceiling := 64
-	if op == opWrite {
-		ceiling = max(64, s.writeLimit)
-	}
-	traffic := s.traffic.Load()
-	desired := base
-	if traffic >= 4096 {
-		desired = min(ceiling, base<<min(5, int(traffic/4096)))
-	}
 	capacity := max(1, s.client.dataCapacity(op))
 	peers := 1
 	if op == opWrite {
 		peers = max(1, int(s.client.activeUploads.Load()))
 	} else {
 		peers = s.client.readerCount()
+	}
+	// Reads keep the historical flat per-stream ceiling (download fans out across
+	// streams against the summed read budget). A single upload flow instead rides
+	// one stream, so clamping it to a flat window caps upload at one window's worth
+	// of in-flight queries no matter how many resolvers exist. Let the upload
+	// ceiling scale with the summed per-path write capacity — the upload analogue
+	// of the summed download budget — bounded by the selective-ACK reorder window
+	// (s.writeLimit, negotiated up to largeUploadWindow). Per-path AIMD still caps
+	// each resolver, so a small or lossy pool keeps a small window.
+	ceiling := 64
+	shiftCap := 5
+	if op == opWrite {
+		ceiling = max(64, s.writeLimit)
+		shiftCap = 8
+	}
+	traffic := s.traffic.Load()
+	desired := base
+	if traffic >= 4096 {
+		desired = min(ceiling, base<<min(shiftCap, int(traffic/4096)))
 	}
 	// Share a pool window across active flows, with two refill positions per
 	// flow. Previously every stream independently offered the entire pool budget.

@@ -35,7 +35,13 @@ const (
 	opFlush              byte   = 8
 	queuedWriteACK       uint32 = 1
 	extendedUploadWindow uint32 = 2
-	largeUploadWindow           = 256
+	// largeUploadWindow is the selective-ACK reorder bound for an upgraded upload
+	// stream: the furthest a sender may run ahead of the oldest unacknowledged
+	// chunk, and thus the hard ceiling on a single upload flow's in-flight queries.
+	// Raised from 256 so one upload can scale across a large resolver pool (the
+	// per-stream window still only reaches this when summed write capacity allows).
+	// Both ends use this constant, so the reorder buffer stays symmetric.
+	largeUploadWindow = 512
 )
 
 var encoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)

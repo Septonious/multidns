@@ -364,3 +364,29 @@ Surfaces: `Engine.ExportDiagnosticsBytes` (Android SAF writes the bytes to a cho
 `.zip`; the Resolvers screen's Debug card has an **Export diagnostics (.zip)**
 button) and the Linux `multidns-client -diag`, which records and writes an archive
 on `SIGUSR1` and at exit. No snapshot or manifest ever serializes `Profile.Key`.
+
+## Appendix C — Upload window scaling (4.1.0-rc2)
+
+Field data (12.4 Mbps down / 2.84 up on cellular) showed download at target but
+upload lagging. The upstream payload is fixed near the DNS query-name ceiling
+(~109 B/query for `t.atmosl.ink`: 24-byte envelope + 13-byte RPC header + payload,
+base32-encoded into a ~252-char QNAME), so upload throughput is governed by how
+many write-queries per second the pool sustains — i.e. in-flight concurrency, not
+per-query size.
+
+A single upload flow rides one stream, and its in-flight concurrency was clamped by
+a flat `largeUploadWindow = 256` (both the client window ceiling and the server's
+selective-ACK reorder bound), even though the shared term `share = capacity+2`
+already scaled with summed per-path write capacity. So with 50 good resolvers
+(summed write capacity ≈ 650) the upload still capped at 256 — upload did not scale
+with the pool the way the summed download budget does.
+
+rc2:
+- `window(opWrite)` lets the ceiling scale with summed write capacity (its ramp cap
+  is raised for writes), the upload analogue of the summed download budget.
+- `largeUploadWindow` 256 → 512 raises the selective-ACK reorder bound symmetrically
+  (both ends), so a single upload flow can hold up to 512 in-flight queries when the
+  pool supports it. Per-path AIMD still caps each resolver, so a small or lossy pool
+  keeps a small window (no regression, no over-commit).
+
+Wire-breaking (reorder bound is symmetric): client and server must both run rc2.
