@@ -53,6 +53,9 @@ func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 			return false
 		}
 	}
+	if op == opWrite && c.leasedWrites >= c.transmitLimitLocked() {
+		return false
+	}
 	p := c.pathLocked(addr)
 	if time.Now().Before(p.retryAt) {
 		return false
@@ -105,6 +108,8 @@ func (c *Client) leasePathLocked(addr string, op byte, bulk bool) func() {
 	if op == opRead {
 		p.reads++
 		c.leasedReads++
+	} else if op == opWrite {
+		c.leasedWrites++
 	}
 	return func() {
 		c.adaptiveMu.Lock()
@@ -116,6 +121,8 @@ func (c *Client) leasePathLocked(addr string, op byte, bulk bool) func() {
 		if op == opRead {
 			p.reads--
 			c.leasedReads--
+		} else if op == opWrite {
+			c.leasedWrites--
 		}
 		p.signal()
 		c.wakeAdmissionsLocked()

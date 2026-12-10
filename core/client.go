@@ -57,7 +57,8 @@ type Client struct {
 	rev4RetryAt                                 time.Time
 	diagnostics                                 atomic.Bool
 	started                                     time.Time
-	leasedData, leasedReads                     int
+	leasedData, leasedReads, leasedWrites       int
+	writeGuard                                  receiveGuard
 
 	dataHedges, controlHedges atomic.Uint64
 	flowFlight                map[flowKey]int
@@ -119,10 +120,16 @@ func NewClientContext(parent context.Context, p Profile, protector Protector) (*
 	ctx, cancel := context.WithCancel(parent)
 	globalBudget, readBudget, dataBudget := 128, 96, 120
 	if p.Adaptive {
-		// Only independent path credits grow: idle polls retain their global cap.
-		// A large pool must not inherit the same TX ceiling as four groups.
-		dataBudget = min(512, max(240, 64*len(p.ResolverPool())))
-		globalBudget, readBudget = dataBudget+16, 160
+		// Aggregate concurrency tracks pool size, not a flat ceiling. A larger
+		// healthy pool is allowed proportionally more in-flight exchanges, bounded
+		// for goroutine/memory safety. The per-path congestion controllers plus the
+		// directional aggregate guards (receiveGuard/writeGuard) keep this from
+		// flooding a recursor or a shared upstream: growth is earned per path, and
+		// sustained aggregate ACK-RTT excess cuts the directional budget.
+		n := len(p.ResolverPool())
+		dataBudget = min(2048, max(240, 64*n))
+		readBudget = min(1024, max(160, 48*n))
+		globalBudget = dataBudget + 16
 	}
 	c := &Client{started: time.Now(), Profile: p, dialer: &net.Dialer{Timeout: 10 * time.Second}, ctx: ctx, cancel: cancel, slots: make(chan struct{}, globalBudget), names: map[string]nameEntry{}, sockets: map[string]*resolverSocket{}}
 	// Idle download polls must leave capacity for uploads and control requests.
