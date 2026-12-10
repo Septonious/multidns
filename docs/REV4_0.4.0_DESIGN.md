@@ -243,6 +243,14 @@ Keep the client side fast and simple:
   in the background. This makes connect-time inheritance and mid-session updates
   one mechanism: "apply a cache delta with surgical reconnect," run once at boot
   against local values and again whenever the server pushes a change.
+- **Fall back to stored values when the cache cannot be fetched.** If the server
+  cache is unreachable or the fetch fails, this is a no-op, not an error: the
+  resolvers are already up on their previously stored local values and simply stay
+  there until a later fetch or server push succeeds. This requires the client to
+  persist its last-known cache across sessions (the warm fallback of gap 3), so a
+  server round-trip is never on the path to a working tunnel — the client degrades
+  to its last good values rather than stalling or falling back to blind defaults
+  for resolvers it has already qualified.
 - **Server-initiated mid-session update.** During an active session the server may
   send a small control message carrying revised per-resolver settings (the merged
   fleet correction from the requalification loop above). It is an additive,
