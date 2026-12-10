@@ -390,3 +390,37 @@ rc2:
   keeps a small window (no regression, no over-commit).
 
 Wire-breaking (reorder bound is symmetric): client and server must both run rc2.
+
+## Appendix D — Loss-aware bulk dispatch (4.1.0-rc3)
+
+rc2 confirmed download scales (field: ~12 Mbps, in-flight ~250) but upload stayed
+~2.3 Mbps. The rc2 archive settled the question: upload was never window-bound.
+Mid-transfer in-flight reached 150–340 while `active_uploads = 4`; the limiter was
+**sustainable query rate**, and it collapsed because ~7 of 20 resolvers (notably the
+Yandex `77.88.8.x` set) ran 17–30% packet loss. Independent testing confirmed those
+resolvers rate-limit: their low idle RTT (~35 ms) hides a hard throughput cap, past
+which they drop queries.
+
+The bulk dispatcher is a deficit-weighted round robin. Each eligible path accrued
+`weight = (limit − flight) / rtt` into a per-path deficit, and the highest deficit
+won the next query. Loss was absent from the weight, so a rate-limited path — low
+RTT, some window — accrued deficit quickly and was *guaranteed* periodic bursts.
+Each burst overran the resolver's cap, timed out, fired hedges, and tripped the
+AIMD window cut, which is shared across the flow. Upload in-flight therefore
+sawtoothed (51 ↔ 340) instead of holding near the window, and the pool spent its
+budget on queries that never landed.
+
+rc3:
+- `pathRecentLoss(p)` reads the path's rolling 128-sample outcome window (once ≥32
+  samples exist). Rate limiting surfaces here as sustained loss even while idle-load
+  RTT stays low.
+- Bulk dispatch **parks** any path at or above `bulkLossGate` (12%) — but only while
+  at least 3 clean paths remain and clean ≥ lossy, so a uniformly lossy network is
+  never starved. Parked paths stay available for foreground queries and hedges.
+- The deficit weight becomes `(limit − flight) · (1 − loss) / rtt`: paths accrue
+  dispatch turns in proportion to what they actually deliver, not their deceptively
+  low RTT.
+
+Not wire-breaking: the frame format is unchanged from rc2. The version bump to rc3
+tracks the client routing behaviour and keeps the packaging/version pins in step.
+A fully healthy pool (loss = 0) dispatches exactly as before.

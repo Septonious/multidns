@@ -63,7 +63,7 @@ func TestWriteDiagnosticsArchiveLayoutAndRedaction(t *testing.T) {
 		ExportedAt:       "2026-12-10T00:00:00Z",
 		Platform:         "android",
 		AppVersion:       "4.0.0-rc11",
-		TransportVersion: "4.1.0-rc2",
+		TransportVersion: "4.1.0-rc3",
 		Note:             "cellular field test",
 		SessionSeconds:   134,
 		TimelineSamples:  2,
@@ -76,7 +76,7 @@ func TestWriteDiagnosticsArchiveLayoutAndRedaction(t *testing.T) {
 			Resolvers:     []string{"1.1.1.1:53", "8.8.8.8:53"},
 		},
 	}
-	final := `{"session_seconds":134,"data_budget":1280,"data_in_flight":8,"read_in_flight":8,"upload_payload_bytes":109,"transport_version":"4.1.0-rc2","uploaded":18214077,"downloaded":20910642,"queries":233557,"replies":218014,"timeouts":3404,"hedges":10878,"streams":14,"resolvers":[{"endpoint":"94.25.50.78:53","rtt_ms":32,"tx_capacity":23,"rx_capacity":2,"assigned_streams":2,"recent_loss_percent":0,"goodput_bytes_per_second":10446,"download_bytes_per_second":10446,"upload_bytes_per_second":4000,"mtu":1232,"healthy":true},{"endpoint":"77.88.8.2:53","rtt_ms":42,"tx_capacity":3,"rx_capacity":1,"assigned_streams":0,"recent_loss_percent":22.6,"goodput_bytes_per_second":5350,"download_bytes_per_second":5350,"upload_bytes_per_second":2674,"mtu":1232,"healthy":true}]}`
+	final := `{"session_seconds":134,"data_budget":1280,"data_in_flight":8,"read_in_flight":8,"upload_payload_bytes":109,"transport_version":"4.1.0-rc3","uploaded":18214077,"downloaded":20910642,"queries":233557,"replies":218014,"timeouts":3404,"hedges":10878,"streams":14,"resolvers":[{"endpoint":"94.25.50.78:53","rtt_ms":32,"tx_capacity":23,"rx_capacity":2,"assigned_streams":2,"recent_loss_percent":0,"goodput_bytes_per_second":10446,"download_bytes_per_second":10446,"upload_bytes_per_second":4000,"mtu":1232,"healthy":true},{"endpoint":"77.88.8.2:53","rtt_ms":42,"tx_capacity":3,"rx_capacity":1,"assigned_streams":0,"recent_loss_percent":22.6,"goodput_bytes_per_second":5350,"download_bytes_per_second":5350,"upload_bytes_per_second":2674,"mtu":1232,"healthy":true}]}`
 	// Credential that must never appear anywhere in the archive.
 	const secret = "fd6115dad18bb283724911d705c2543d"
 
@@ -112,7 +112,7 @@ func TestWriteDiagnosticsArchiveLayoutAndRedaction(t *testing.T) {
 
 	// Summary names the real limiter.
 	summary := readZipEntry(t, data, "summary.txt")
-	if !strings.Contains(summary, "upstream payload is only 109") {
+	if !strings.Contains(summary, "upstream payload is 109") {
 		t.Fatalf("summary missing upload-payload observation:\n%s", summary)
 	}
 	if !strings.Contains(summary, "download") || !strings.Contains(summary, "upload") {

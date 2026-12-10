@@ -276,7 +276,7 @@ func buildDiagSummary(man diagManifest, f diagFinal) string {
 func diagBottlenecks(f diagFinal, rows []diagResolverRow) []string {
 	var out []string
 	if f.UploadPayloadBytes > 0 && f.UploadPayloadBytes < 400 {
-		out = append(out, fmt.Sprintf("upstream payload is only %d B/query — upload capacity is capped by the pool-minimum resolver (per-resolver upload sizing would lift this)", f.UploadPayloadBytes))
+		out = append(out, fmt.Sprintf("upstream payload is %d B/query — the DNS QNAME ceiling, so upload is query-rate bound: throughput depends on sustaining a high clean query rate, not on bigger queries", f.UploadPayloadBytes))
 	}
 	if f.DataBudget > 0 && f.DataInFlight*4 < f.DataBudget {
 		out = append(out, fmt.Sprintf("data in-flight (%d) is far below the budget (%d) — concurrency is limited downstream of the global budget, not by it", f.DataInFlight, f.DataBudget))
@@ -300,7 +300,7 @@ func diagBottlenecks(f diagFinal, rows []diagResolverRow) []string {
 		out = append(out, fmt.Sprintf("%d healthy resolver(s) collapsed to rx_capacity <= 2 — downstream read AIMD is loss-cutting hard", lowRX))
 	}
 	if lossy > 0 {
-		out = append(out, fmt.Sprintf("%d resolver(s) over 10%% recent loss", lossy))
+		out = append(out, fmt.Sprintf("%d resolver(s) over 10%% recent loss — likely rate-limited; their drops cut the shared upload window, so they are parked from bulk dispatch while cleaner paths carry it", lossy))
 	}
 	return out
 }

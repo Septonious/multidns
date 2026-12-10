@@ -13,11 +13,15 @@ import (
 
 // 4.1.0-rc1 carried the MAC-only envelope (transport/v4/wire): HMAC-SHA256
 // authentication + replay + request binding, no GCM confidentiality, 24-byte
-// overhead. 4.1.0-rc2 raises the upload selective-ACK reorder window so a single
+// overhead. 4.1.0-rc2 raised the upload selective-ACK reorder window so a single
 // upload flow scales across a large resolver pool; the larger bound is symmetric,
 // so client and server must run the same revision (it does not interoperate with
-// rc1 upgraded-upload streams, nor with the 4.0.0-rc11 GCM wire).
-const TransportVersion = "4.1.0-rc2"
+// rc1 upgraded-upload streams, nor with the 4.0.0-rc11 GCM wire). 4.1.0-rc3 makes
+// bulk dispatch loss-aware: rate-limited resolvers (low RTT, hard throughput cap)
+// are parked from the upload/download flood so their drops stop sawtoothing the
+// shared window. Wire format is unchanged from rc2; the bump tracks the client
+// routing behaviour and keeps the version pins in step.
+const TransportVersion = "4.1.0-rc3"
 const rev4RPCHeader = 13
 const rev4HelloLabel = "h4"
 const rev4DataLabel = "r4"

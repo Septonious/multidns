@@ -243,6 +243,26 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 					}
 				}
 			}
+			// A rate-limited resolver answers quickly at low load, so its RTT hides
+			// a hard throughput cap; past that cap it drops queries. Those drops cut
+			// the shared upload window and make in-flight sawtooth, stalling bulk for
+			// every path. Park chronically lossy paths from bulk dispatch while clean
+			// paths can carry it — they stay available for foreground and hedges.
+			parkLossy := false
+			if bulk {
+				healthy, lossy := 0, 0
+				for _, addr := range candidates {
+					if !c.pathAvailableLocked(addr, op, bulk) {
+						continue
+					}
+					if c.pathRecentLoss(c.pathLocked(addr)) >= bulkLossGate {
+						lossy++
+					} else {
+						healthy++
+					}
+				}
+				parkLossy = healthy >= 3 && healthy >= lossy
+			}
 			for _, addr := range candidates {
 				if !c.pathAvailableLocked(addr, op, bulk) {
 					continue
@@ -254,10 +274,21 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 				}
 				cost := rtt * (1 + float64(p.flight)/float64(max(1, p.limit)))
 				if bulk {
+					loss := c.pathRecentLoss(p)
+					if parkLossy && loss >= bulkLossGate {
+						continue
+					}
 					if c.dispatchDeficits == nil {
 						c.dispatchDeficits = map[string]float64{}
 					}
-					weight := float64(max(1, p.limit-p.flight)) / rtt
+					// Weight by delivered rate, not offered rate: a lossy path accrues
+					// deficit (and so earns dispatch turns) in proportion to what it
+					// actually lands, not to its deceptively low RTT.
+					deliver := 1 - loss
+					if deliver < 0.05 {
+						deliver = 0.05
+					}
+					weight := float64(max(1, p.limit-p.flight)) * deliver / rtt
 					sum += weight
 					c.dispatchDeficits[addr] += weight
 					cost = -c.dispatchDeficits[addr]

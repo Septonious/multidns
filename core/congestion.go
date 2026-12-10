@@ -275,3 +275,20 @@ func (p *pathState) observeOutcome(failed bool) {
 	}
 	p.outcomePos = (p.outcomePos + 1) % len(p.outcomes)
 }
+
+// Recent send-loss fraction over the rolling outcome window, once enough samples
+// exist to be meaningful. Rate-limited resolvers surface here as sustained loss
+// even while their idle-load RTT stays low.
+func (c *Client) pathRecentLoss(p *pathState) float64 {
+	if p.outcomeCount < 32 {
+		return 0
+	}
+	return float64(p.outcomeLosses) / float64(p.outcomeCount)
+}
+
+// bulkLossGate is the recent-loss fraction past which a resolver is treated as
+// rate-limited and parked from bulk dispatch while clean paths can carry the
+// load. The congestion controller already treats sustained loss above ~4% as a
+// strong backoff signal; 12% is well clear of ARQ noise and marks a path whose
+// drops cost the shared window more than its goodput returns.
+const bulkLossGate = 0.12
