@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"github.com/Septonious/multidns/core"
 	"log"
 	"net"
@@ -15,6 +16,7 @@ import (
 func main() {
 	path := flag.String("profile", "profile.json", "profile JSON")
 	link := flag.String("link", "", "multidns:// import link (overrides -profile)")
+	makeLink := flag.Bool("make-link", false, "print a shareable multidns:// link for -profile and exit")
 	addr := flag.String("listen", "127.0.0.1:1080", "SOCKS5 listen address")
 	flag.Parse()
 	var p core.Profile
@@ -29,6 +31,14 @@ func main() {
 	}
 	if e != nil {
 		log.Fatal(e)
+	}
+	if *makeLink {
+		s, err := core.BuildImportLink(p)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(s)
+		return
 	}
 	c, e := core.NewClient(p, nil)
 	if e != nil {
