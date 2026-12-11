@@ -1,0 +1,1175 @@
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index 739ad36..36f5c3b 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -1,8 +1,11 @@
+ name: Prototype builds
+ on:
+  push:
+-  branches: [main]
++  branches: [main, transport-v2]
+  workflow_dispatch:
++concurrency:
++ group: prototype-${{ github.ref }}
++ cancel-in-progress: true
+ permissions:
+  contents: read
+ jobs:
+@@ -12,7 +15,7 @@ jobs:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-go@v5
+      with:
+-      go-version: '1.25.3'
++      go-version: '1.27.1'
+    - run: go test -race -count=1 ./...
+    - run: go vet ./...
+  binaries:
+@@ -22,12 +25,14 @@ jobs:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-go@v5
+      with:
+-      go-version: '1.25.3'
+-   - run: bash scripts/build-binaries.sh
++      go-version: '1.27.1'
++   - run: rm -rf dist && bash scripts/build-binaries.sh
+    - uses: actions/upload-artifact@v4
+      with:
+-      name: multidns-linux-binaries
+-      path: dist/
++      name: multidns-linux-binaries-${{ github.sha }}
++      path: |
++       dist/multidns-*-linux-*
++       dist/SHA256SUMS
+       retention-days: 30
+  android:
+   needs: test
+@@ -36,20 +41,29 @@ jobs:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-go@v5
+      with:
+-      go-version: '1.25.3'
++      go-version: '1.27.1'
+    - uses: actions/setup-java@v4
+      with:
+       distribution: temurin
+       java-version: '17'
+-   - uses: android-actions/setup-android@v3
+-   - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.0.13004108'
+-   - run: bash scripts/build-android.sh
+-   - run: cd android && ./gradlew --no-daemon testDebugUnitTest
++   - name: Install Android SDK packages
++     shell: bash
++     run: |
++      : "${ANDROID_HOME:?Android SDK missing on hosted runner}"
++      sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
++      test -x "$sdkmanager"
++      "$sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.0.13004108'
++   - run: ANDROID_PACKAGE_ONLY=1 bash scripts/build-android.sh
+    - uses: actions/upload-artifact@v4
+      with:
+-      name: multidns-android-debug-apk
++      name: multidns-android-debug-apk-${{ github.sha }}
+       path: android/app/build/outputs/apk/debug/app-debug.apk
++      if-no-files-found: error
+       retention-days: 30
++   - name: Android lint and unit tests
++     run: |
++      cd android
++      ./gradlew --no-daemon lintDebug testDebugUnitTest
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+diff --git a/android/app/build.gradle b/android/app/build.gradle
+index 0b1b50b..39dc9b7 100644
+--- a/android/app/build.gradle
++++ b/android/app/build.gradle
+@@ -14,8 +14,8 @@ android {
+   testInstrumentationRunner 'org.multidns.app.SmokeInstrumentation'
+   minSdk 24
+   targetSdk 35
+-  versionCode 15
+-  versionName '0.3.8'
++  versionCode 16
++  versionName '0.3.9-scanner-dev'
+   ndk { abiFilters 'arm64-v8a', 'x86_64' }
+   externalNativeBuild { ndkBuild { arguments "HEV_PATH=${rootProject.projectDir.parentFile}/build-deps/hev", 'APP_SUPPORT_FLEXIBLE_PAGE_SIZES=true' } }
+  }
+diff --git a/android/app/src/main/java/org/multidns/app/MainActivity.java b/android/app/src/main/java/org/multidns/app/MainActivity.java
+index 5a497b8..8e3179a 100644
+--- a/android/app/src/main/java/org/multidns/app/MainActivity.java
++++ b/android/app/src/main/java/org/multidns/app/MainActivity.java
+@@ -37,8 +37,8 @@ public final class MainActivity extends Activity {
+ 
+   private boolean editing;
+   private TextView dashboard, scanStatus, scanResults;
+-  private EditText ranges, workers, timeout, zone;
+-  private CheckBox txtFilter, nsFilter;
++  private EditText ranges, workers, timeout, zone, diagnosticZone;
++  private CheckBox[] scanChecks, resultChecks;
+   private final Handler handler = new Handler(Looper.getMainLooper());
+   private String pendingProfile, exportText;
+   private boolean exportingScan;
+@@ -59,15 +59,15 @@ public final class MainActivity extends Activity {
+                     + " tested · "
+                     + ScannerService.working
+                     + " tunnel verified");
+-          if (scanResults != null && txtFilter != null && !scanRefreshing) {
++          if (scanResults != null && resultChecks != null && !scanRefreshing) {
+             scanRefreshing = true;
+             final TextView output = scanResults;
+-            final boolean txt = txtFilter.isChecked(), ns = nsFilter.isChecked();
++            final String[] required = selectedScanChecks(resultChecks);
+             new Thread(
+                     () -> {
+                       String rows;
+                       try {
+-                        rows = ScannerService.display(MainActivity.this, txt, ns, true);
++                        rows = ScannerService.display(MainActivity.this, required);
+                       } catch (Exception e) {
+                         rows = "Unable to read results: " + e.getMessage();
+                       }
+@@ -78,7 +78,7 @@ public final class MainActivity extends Activity {
+                             if (scanResults == output)
+                               output.setText(
+                                   snapshot.isEmpty()
+-                                      ? "Verified resolvers will appear here."
++                                      ? "No matching results yet."
+                                       : snapshot);
+                           });
+                     },
+@@ -1551,10 +1551,23 @@ public final class MainActivity extends Activity {
+           running ? Ui.ACCENT : ScannerService.state.equals("Completed") ? Ui.GREEN : Ui.MUTED);
+   }
+ 
++  private String[] selectedScanChecks(CheckBox[] boxes) {
++    ArrayList<String> selected = new ArrayList<>();
++    if (boxes != null) for (int i = 0; i < boxes.length; i++)
++      if (boxes[i].isChecked()) selected.add(ScannerService.CHECKS[i]);
++    return selected.toArray(new String[0]);
++  }
++
+   private void startScan(boolean resume) {
+     stopLatencyTest();
+     try {
+       if (ScannerService.running) return;
++      String[] selected = selectedScanChecks(scanChecks);
++      if (selected.length == 0) throw new Exception("Select at least one capability");
++      android.content.SharedPreferences.Editor scanPrefs = getSharedPreferences("scanner", 0).edit();
++      for (int i=0;i<scanChecks.length;i++)
++        scanPrefs.putBoolean("cap-"+ScannerService.CHECKS[i], scanChecks[i].isChecked());
++      scanPrefs.putString("diagnostic-zone", diagnosticZone.getText().toString()).apply();
+       getSharedPreferences("scanner", 0)
+           .edit()
+           .putString("ranges", ranges.getText().toString())
+@@ -1568,6 +1581,8 @@ public final class MainActivity extends Activity {
+               .put("workers", Integer.parseInt(workers.getText().toString()))
+               .put("timeout_ms", Integer.parseInt(timeout.getText().toString()))
+               .put("ns_zone", zone.getText().toString().trim())
++              .put("diagnostic_zone", diagnosticZone.getText().toString().trim())
++              .put("checks", new JSONArray(Arrays.asList(selected)))
+               .put("profile", profile());
+       startManagedService(
+           new Intent(this, ScannerService.class)
+@@ -1592,12 +1607,12 @@ public final class MainActivity extends Activity {
+     ranges =
+         field(
+             settings,
+-            "IPs, CIDRs, or start–end ranges",
+-            prefs.getString("ranges", "1.1.1.1\n8.8.8.8"),
++            "Authorized resolver IPs (one per line)",
++            prefs.getString("ranges", ""),
+             true);
+     LinearLayout scanAdvanced =
+-        fold(settings, "Scan options", "For IPv6, use narrow ranges. Scans bypass this VPN.");
+-    workers = field(scanAdvanced, "DNS workers (1–256)", prefs.getString("workers", "16"), false);
++        fold(settings, "Scan options", "Use explicit authorized resolver IPs, up to 100. Detailed checks bypass this VPN.");
++    workers = field(scanAdvanced, "DNS workers (1–4)", prefs.getString("workers", "4"), false);
+     timeout =
+         field(
+             scanAdvanced,
+@@ -1605,20 +1620,31 @@ public final class MainActivity extends Activity {
+             prefs.getString("timeout", "1500"),
+             false);
+     zone = field(scanAdvanced, "NS probe zone (optional)", prefs.getString("zone", ""), false);
++    diagnosticZone = field(scanAdvanced, "Controlled diagnostic zone (optional)", prefs.getString("diagnostic-zone", ""), false);
++    LinearLayout checks = fold(settings, "Capability checks", "TXT, RND, DPI (long name), EDNS and NXD require known fixture records. No zone means untested.");
++    scanChecks = new CheckBox[ScannerService.CHECKS.length];
++    for (int i=0;i<scanChecks.length;i++) {
++      String name=ScannerService.CHECKS[i];
++      CheckBox cb = new CheckBox(this);
++      cb.setText("DPI".equals(name) ? "DPI / long-name integrity" : name);
++      cb.setChecked(prefs.getBoolean("cap-"+name, "E2E".equals(name) || "NS".equals(name)));
++      checks.addView(cb);
++      Ui.styleCheck(cb);
++      scanChecks[i]=cb;
++    }
+     workers.setInputType(InputType.TYPE_CLASS_NUMBER);
+     timeout.setInputType(InputType.TYPE_CLASS_NUMBER);
+     LinearLayout results = section(page, "Results", "");
+     scanStatus = text(results, ScannerService.state);
+     LinearLayout filters = fold(results, "Filters", "");
+-    txtFilter = new CheckBox(this);
+-    txtFilter.setText("Only TXT verified");
+-    txtFilter.setChecked(true);
+-    filters.addView(txtFilter);
+-    Ui.styleCheck(txtFilter);
+-    nsFilter = new CheckBox(this);
+-    nsFilter.setText("Also require NS → A");
+-    filters.addView(nsFilter);
+-    Ui.styleCheck(nsFilter);
++    resultChecks = new CheckBox[ScannerService.CHECKS.length];
++    for (int i=0;i<resultChecks.length;i++) {
++      CheckBox cb = new CheckBox(this);
++      cb.setText("Require " + ScannerService.CHECKS[i]);
++      filters.addView(cb);
++      Ui.styleCheck(cb);
++      resultChecks[i]=cb;
++    }
+     scanResults = text(results, "");
+     scanResults.setTextIsSelectable(true);
+     scanResults.setTypeface(android.graphics.Typeface.MONOSPACE);
+@@ -1650,7 +1676,7 @@ public final class MainActivity extends Activity {
+           try {
+             String s =
+                 ScannerService.export(
+-                    this, txtFilter.isChecked(), nsFilter.isChecked(), true, 500000);
++                    this, selectedScanChecks(resultChecks), false, 500000);
+             ((android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                 .setPrimaryClip(ClipData.newPlainText("DNS resolvers", s));
+             Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show();
+@@ -1672,7 +1698,7 @@ public final class MainActivity extends Activity {
+           try {
+             String s =
+                 ScannerService.export(
+-                    this, txtFilter.isChecked(), nsFilter.isChecked(), true, 10000);
++                    this, selectedScanChecks(resultChecks), true, 10000);
+             JSONObject p = new JSONObject(profile().toString());
+             JSONArray groups = p.getJSONArray("groups");
+             Set<String> existing = new HashSet<>();
+@@ -1757,9 +1783,8 @@ public final class MainActivity extends Activity {
+           if (exportingScan) {
+             ScannerService.writeExport(
+                 this,
+-                txtFilter.isChecked(),
+-                nsFilter.isChecked(),
+-                true,
++                selectedScanChecks(resultChecks),
++                false,
+                 s -> out.write(s.getBytes(StandardCharsets.UTF_8)));
+           } else out.write(exportText.getBytes(StandardCharsets.UTF_8));
+         }
+diff --git a/android/app/src/main/java/org/multidns/app/ScannerService.java b/android/app/src/main/java/org/multidns/app/ScannerService.java
+index 235aed3..7aa584b 100644
+--- a/android/app/src/main/java/org/multidns/app/ScannerService.java
++++ b/android/app/src/main/java/org/multidns/app/ScannerService.java
+@@ -47,19 +47,33 @@ public final class ScannerService extends Service {
+     }
+   }
+ 
+-  static String export(Context c, boolean txt, boolean ns, boolean tunnel, int limit)
++  static final String[] CHECKS = {"NS", "TXT", "RND", "DPI", "EDNS", "NXD", "E2E"};
++
++  static String status(JSONObject row, String name) {
++    JSONObject caps = row.optJSONObject("capabilities");
++    if (caps != null) {
++      JSONObject check = caps.optJSONObject(name);
++      return check == null ? "untested" : check.optString("status", "untested");
++    }
++    if ("E2E".equals(name)) return row.optBoolean("tunnel") ? "pass" : "fail";
++    if ("NS".equals(name)) return row.optBoolean("ns_a") ? "pass" : "fail";
++    return "untested";
++  }
++
++  static boolean matches(JSONObject row, String[] required, boolean requireTunnel) {
++    if (requireTunnel && !row.optBoolean("tunnel")) return false;
++    for (String check : required) if (!"pass".equals(status(row, check))) return false;
++    return true;
++  }
++
++  static String export(Context c, String[] required, boolean tunnel, int limit)
+       throws Exception {
+     StringBuilder b = new StringBuilder();
+-    writeExport(
+-        c,
+-        txt,
+-        ns,
+-        tunnel,
+-        (s) -> {
+-          if (b.length() + s.length() > limit)
+-            throw new IOException("Result list is too large for clipboard; use Export list");
+-          b.append(s);
+-        });
++    writeExport(c, required, tunnel, (s) -> {
++      if (b.length() + s.length() > limit)
++        throw new IOException("Result list is too large for clipboard; use Export list");
++      b.append(s);
++    });
+     return b.toString();
+   }
+ 
+@@ -67,19 +81,15 @@ public final class ScannerService extends Service {
+     void write(String s) throws Exception;
+   }
+ 
+-  static void writeExport(Context c, boolean txt, boolean ns, boolean tunnel, LineWriter writer)
++  static void writeExport(Context c, String[] required, boolean tunnel, LineWriter writer)
+       throws Exception {
+     synchronized (DB_LOCK) {
+       try (SQLiteDatabase db = db(c);
+-          Cursor cursor =
+-              db.rawQuery(
+-                  "SELECT endpoint FROM results WHERE tunnel=1"
+-                      + (txt ? " AND txt=1" : "")
+-                      + (ns ? " AND ns=1" : "")
+-                      + (tunnel ? " AND tunnel=1" : "")
+-                      + " ORDER BY rtt ASC",
+-                  null)) {
++           Cursor cursor = db.rawQuery("SELECT endpoint,json FROM results ORDER BY CASE WHEN rtt>0 THEN rtt ELSE 999999 END ASC", null)) {
+         while (cursor.moveToNext()) {
++          JSONObject row;
++          try { row = new JSONObject(cursor.getString(1)); } catch (JSONException ex) { continue; }
++          if (!matches(row, required, tunnel) || !row.optBoolean("responding")) continue;
+           String endpoint = cursor.getString(0);
+           if (endpoint.endsWith(":53")) {
+             endpoint = endpoint.substring(0, endpoint.length() - 3);
+@@ -91,26 +101,34 @@ public final class ScannerService extends Service {
+     }
+   }
+ 
+-  static String display(Context c, boolean txt, boolean ns, boolean tunnel) {
++  static String display(Context c, String[] required) {
+     StringBuilder b = new StringBuilder();
+     synchronized (DB_LOCK) {
+       try (SQLiteDatabase db = db(c);
+-          Cursor cursor =
+-              db.rawQuery(
+-                  "SELECT endpoint,txt,ns,tunnel,rtt FROM results WHERE tunnel=1"
+-                      + (txt ? " AND txt=1" : "")
+-                      + (ns ? " AND ns=1" : "")
+-                      + " ORDER BY rtt ASC LIMIT 150",
+-                  null)) {
+-        while (cursor.moveToNext()) {
+-          b.append(cursor.getString(0))
+-              .append("  ")
+-              .append(cursor.getLong(4))
+-              .append(" ms  TXT ")
+-              .append(cursor.getInt(1) == 1 ? "✓" : "✗")
+-              .append("  NS→A ")
+-              .append(cursor.getInt(2) == 1 ? "✓" : "✗")
+-              .append("\n");
++           Cursor cursor = db.rawQuery("SELECT endpoint,rtt,json FROM results ORDER BY CASE WHEN rtt>0 THEN rtt ELSE 999999 END ASC", null)) {
++        int shown = 0;
++        while (cursor.moveToNext() && shown < 150) {
++          JSONObject row;
++          try { row = new JSONObject(cursor.getString(2)); } catch (JSONException ex) { continue; }
++          if (!matches(row, required, false)) continue;
++          b.append(cursor.getString(0)).append("  ");
++          long rtt = cursor.getLong(1);
++          b.append(rtt > 0 ? rtt + " ms" : "RTT —");
++          if (row.optBoolean("udp")) b.append(" UDP");
++          if (row.optBoolean("tcp")) b.append(" TCP");
++          b.append("\n");
++          for (String name : CHECKS) {
++            String state = status(row, name);
++            b.append(name).append(" ").append("pass".equals(state) ? "✓" : "fail".equals(state) ? "✗" : "—").append("  ");
++            if ("EDNS".equals(name)) {
++              JSONObject caps = row.optJSONObject("capabilities");
++              JSONObject edns = caps == null ? null : caps.optJSONObject("EDNS");
++              if (edns != null && edns.optInt("txt_bytes") > 0) b.append(edns.optInt("txt_bytes")).append("B  ");
++            }
++          }
++          if (row.has("error")) b.append("\n").append(row.optString("error"));
++          b.append("\n\n");
++          shown++;
+         }
+       }
+     }
+diff --git a/cmd/scanner/main.go b/cmd/scanner/main.go
+index 8e49950..7f901e8 100644
+--- a/cmd/scanner/main.go
++++ b/cmd/scanner/main.go
+@@ -9,6 +9,7 @@ import (
+ 	"os"
+ 	"os/signal"
+ 	"sync"
++	"strings"
+ 	"syscall"
+ )
+ 
+@@ -17,6 +18,8 @@ func main() {
+ 	ranges := flag.String("ranges", "", "newline, comma, or space separated IPs/CIDRs/ranges")
+ 	workers := flag.Int("workers", 32, "concurrent endpoints, 1..256")
+ 	timeout := flag.Int("timeout", 1500, "timeout milliseconds")
++	checks := flag.String("checks", "", "optional comma-separated NS,TXT,RND,DPI,EDNS,NXD,E2E diagnostics (explicit authorized IPs, workers <= 4)")
++	diagnosticZone := flag.String("diagnostic-zone", "", "operator-controlled fixture DNS zone")
+ 	flag.Parse()
+ 	b, e := os.ReadFile(*path)
+ 	if e != nil {
+@@ -30,7 +33,9 @@ func main() {
+ 	defer cancel()
+ 	var mu sync.Mutex
+ 	encoder := json.NewEncoder(os.Stdout)
+-	e = core.Scan(ctx, core.ScanOptions{Ranges: *ranges, Workers: *workers, TimeoutMS: *timeout, Profile: p}, nil, func(r core.ScanResult) { mu.Lock(); defer mu.Unlock(); encoder.Encode(r) })
++	var selected []string
++	if *checks!="" { for _,name:=range strings.Split(*checks,","){selected=append(selected,strings.ToUpper(strings.TrimSpace(name)))} }
++	e = core.Scan(ctx, core.ScanOptions{Ranges: *ranges, Workers: *workers, TimeoutMS: *timeout, Profile: p, Checks:selected, DiagnosticZone:*diagnosticZone}, nil, func(r core.ScanResult) { mu.Lock(); defer mu.Unlock(); encoder.Encode(r) })
+ 	if e != nil && ctx.Err() == nil {
+ 		log.Fatal(e)
+ 	}
+diff --git a/core/scanner.go b/core/scanner.go
+index 5569935..3d31f2b 100644
+--- a/core/scanner.go
++++ b/core/scanner.go
+@@ -15,6 +15,9 @@ import (
+ )
+ 
+ type ScanOptions struct {
++	Checks []string `json:"checks,omitempty"`
++	DiagnosticZone string `json:"diagnostic_zone,omitempty"`
++	scanTicks <-chan time.Time
+ 	ResumeAt  uint64  `json:"resume_at"`
+ 	Ranges    string  `json:"ranges"`
+ 	Workers   int     `json:"workers"`
+@@ -23,6 +26,9 @@ type ScanOptions struct {
+ 	NSZone    string  `json:"ns_zone"`
+ }
+ type ScanResult struct {
++	Capabilities map[string]CapabilityResult `json:"capabilities,omitempty"`
++	UDP bool `json:"udp,omitempty"`
++	TCP bool `json:"tcp,omitempty"`
+ 	Transport  string `json:"transport,omitempty"`
+ 	Index      uint64 `json:"index"`
+ 	Endpoint   string `json:"endpoint"`
+@@ -113,6 +119,8 @@ func parseRanges(input string) ([]interval, error) {
+ 	return merged, nil
+ }
+ func Scan(ctx context.Context, o ScanOptions, protector Protector, emit func(ScanResult)) error {
++	if err:=validateScanChecks(o); err!=nil{return err}
++	if o.Checks!=nil { ticker:=time.NewTicker(100*time.Millisecond);defer ticker.Stop();o.scanTicks=ticker.C }
+ 	ranges, e := parseRanges(o.Ranges)
+ 	if e != nil {
+ 		return e
+@@ -175,6 +183,7 @@ loop:
+ 	return ctx.Err()
+ }
+ func scanOne(ctx context.Context, o ScanOptions, endpoint string, protector Protector) ScanResult {
++	if o.Checks!=nil{return scanSelected(ctx,o,endpoint,protector)}
+ 	result := ScanResult{Endpoint: endpoint}
+ 	p := o.Profile
+ 	p.Automatic = false
+diff --git a/core/scanner_capabilities.go b/core/scanner_capabilities.go
+new file mode 100644
+index 0000000..9d2876d
+--- /dev/null
++++ b/core/scanner_capabilities.go
+@@ -0,0 +1,180 @@
++package core
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"fmt"
++	"strings"
++	"time"
++
++	"github.com/miekg/dns"
++)
++
++// CapabilityResult distinguishes a negative observation from a test that
++// was not run. The EDNS byte count is verified TXT data, not tunnel goodput.
++type CapabilityResult struct {
++	Status string `json:"status"`
++	Detail string `json:"detail,omitempty"`
++	RTTMS int64 `json:"rtt_ms,omitempty"`
++	TXTBytes int `json:"txt_bytes,omitempty"`
++}
++
++var capabilityNames = []string{"NS","TXT","RND","DPI","EDNS","NXD","E2E"}
++
++func validateScanChecks(o ScanOptions) error {
++	if o.Checks == nil { return nil } // original scanner API
++	if len(o.Checks)==0 { return fmt.Errorf("select at least one capability") }
++	allowed := map[string]bool{}
++	for _,k := range capabilityNames { allowed[k]=true }
++	seen := map[string]bool{}
++	for _,k:=range o.Checks {
++		if !allowed[k] || seen[k] { return fmt.Errorf("invalid or duplicate capability %q",k) }
++		seen[k]=true
++	}
++	// The detailed diagnostics are for explicit, authorized resolver sets.
++	// Keep this independent of the legacy range scanner.
++	endpoints:=strings.FieldsFunc(o.Ranges,func(r rune)bool{return r==' '||r=='\t'||r=='\r'||r=='\n'||r==','})
++	if len(endpoints)>100 {return fmt.Errorf("detailed scan supports up to 100 explicit endpoints")}
++	for _,ep:=range endpoints {if _,err:=Endpoint(ep);err!=nil {return fmt.Errorf("detailed scan needs explicit IP endpoints: %w",err)}}
++	if o.Workers>4 {return fmt.Errorf("detailed scan supports at most four workers")}
++	if o.DiagnosticZone!="" {
++		z:=strings.TrimSuffix(strings.ToLower(strings.TrimSpace(o.DiagnosticZone)),".")
++		if len(z)>60 || !dns.IsFqdn(dns.Fqdn(z)) {return fmt.Errorf("invalid diagnostic zone")}
++		for _,label:=range strings.Split(z,".") {
++			if len(label)==0||len(label)>63{return fmt.Errorf("invalid diagnostic zone")}
++			for _,r:=range label {if !(r>='a'&&r<='z'||r>='0'&&r<='9'||r=='-'){return fmt.Errorf("invalid diagnostic zone")}}
++		}
++	}
++	return nil
++}
++
++func scanSelected(ctx context.Context,o ScanOptions,endpoint string,protector Protector) ScanResult {
++	result:=ScanResult{Endpoint:endpoint,Capabilities:map[string]CapabilityResult{}}
++	for _,k:=range capabilityNames {result.Capabilities[k]=CapabilityResult{Status:"untested"}}
++	selected:=map[string]bool{}
++	for _,k:=range o.Checks {selected[k]=true}
++	p:=o.Profile
++	p.Automatic=false; p.Adaptive=false; p.Pool=nil; p.ResolverSettings=nil
++	p.Groups=[]Group{{Resolvers:[]string{endpoint}}};p.TimeoutMS=o.TimeoutMS
++	c,err:=NewClientContext(ctx,p,protector)
++	if err!=nil {result.Error=err.Error();return result}
++	defer c.Close()
++	zone:=strings.TrimSuffix(strings.TrimSpace(o.DiagnosticZone),".")
++	nsZone:=strings.TrimSuffix(strings.TrimSpace(o.NSZone),".")
++	if nsZone=="" {
++		parts:=strings.Split(p.Domain,".")
++		if len(parts)>2 {nsZone=strings.Join(parts[1:],".")} else {nsZone=p.Domain}
++	}
++	wait:=func()error{
++		if o.scanTicks==nil{return ctx.Err()}
++		select{case <-ctx.Done():return ctx.Err();case <-o.scanTicks:return nil}
++	}
++	exchange:=func(network,name string,qtype uint16,edns uint16)(*dns.Msg,int64,error){
++		if err:=wait();err!=nil{return nil,0,err}
++		q:=new(dns.Msg);q.SetQuestion(dns.Fqdn(name),qtype)
++		if edns!=0 {q.SetEdns0(edns,false)}
++		dc:=&dns.Client{Net:network,Timeout:time.Duration(o.TimeoutMS)*time.Millisecond,Dialer:c.dialer}
++		probeCtx,cancel:=context.WithTimeout(ctx,time.Duration(o.TimeoutMS)*time.Millisecond);defer cancel()
++		r,elapsed,e:=dc.ExchangeContext(probeCtx,q,endpoint)
++		if e!=nil{return nil,0,e}
++		ms:=max(1,elapsed.Milliseconds())
++		if r==nil||!r.Response||r.Id!=q.Id||len(r.Question)!=1||
++			!strings.EqualFold(r.Question[0].Name,q.Question[0].Name)||r.Question[0].Qtype!=qtype||
++			r.Question[0].Qclass!=dns.ClassINET {return nil,ms,fmt.Errorf("response question mismatch")}
++		result.Responding=true
++		return r,ms,nil
++	}
++	mark:=func(key string,ok bool,detail string,ms int64,bytes int){
++		state:="fail";if ok {state="pass"}
++		result.Capabilities[key]=CapabilityResult{Status:state,Detail:detail,RTTMS:ms,TXTBytes:bytes}
++	}
++	checkTXT:=func(name,want string,edns uint16)(bool,int64,string){
++		r,ms,e:=exchange(result.Transport,name,dns.TypeTXT,edns)
++		if e!=nil{return false,ms,e.Error()}
++		if r.Truncated{return false,ms,"truncated"}
++		if r.Rcode!=dns.RcodeSuccess{return false,ms,"DNS error"}
++		records:=0;match:=false
++		for _,rr:=range r.Answer {
++			if t,ok:=rr.(*dns.TXT);ok&&strings.EqualFold(t.Hdr.Name,dns.Fqdn(name)) {
++				records++;match=strings.Join(t.Txt,"")==want
++			}
++		}
++		if records!=1||!match{return false,ms,"TXT record mismatch"}
++		return true,ms,"verified"
++	}
++	// Independent UDP/TCP DNS transactions, not inferred from fallback.
++	for _,netw:=range []string{"udp","tcp"} {
++		r,ms,e:=exchange(netw,nsZone,dns.TypeNS,0)
++		if e==nil && r!=nil {
++			if netw=="udp"{result.UDP=true}else{result.TCP=true}
++			if result.Transport==""{result.Transport=netw;result.RTTMS=ms}
++		}
++	}
++	if result.Transport==""{result.Transport="udp"}
++	if selected["NS"] {
++		r,ms,e:=exchange(result.Transport,nsZone,dns.TypeNS,0)
++		ok:=false
++		if e==nil && !r.Truncated && r.Rcode==dns.RcodeSuccess {
++			for _,rr:=range append(append([]dns.RR(nil),r.Answer...),r.Ns...) {
++				ns,yes:=rr.(*dns.NS);if !yes || !strings.EqualFold(ns.Hdr.Name,dns.Fqdn(nsZone)){continue}
++				a,_,err:=exchange(result.Transport,ns.Ns,dns.TypeA,0)
++				if err!=nil||a.Truncated||a.Rcode!=dns.RcodeSuccess{continue}
++				for _,ar:=range a.Answer{if _,yes:=ar.(*dns.A);yes{ok=true;break}}
++				if ok{break}
++			}
++		}
++		result.NS=ok;mark("NS",ok,"NS delegation and A lookup",ms,0)
++	}
++	if zone!="" {
++		const expected="multidns-probe-v1"
++		if selected["TXT"] {ok,ms,d:=checkTXT("txt."+zone,expected,0);result.TXT=ok;mark("TXT",ok,d,ms,0)}
++		if selected["RND"] {
++			var token [8]byte
++			if _,e:=rand.Read(token[:]);e==nil{
++				ok,ms,d:=checkTXT(hex.EncodeToString(token[:])+".fresh."+zone,expected,0)
++				mark("RND",ok,d+" (fresh name; not proof of cache behavior)",ms,0)
++			}
++		}
++		// This is a long-name DNS integrity diagnostic, not a classifier of
++		// filtering equipment or an attempt to circumvent a network policy.
++		if selected["DPI"] {
++			name:=strings.Repeat("a",55)+"."+strings.Repeat("b",55)+".fresh."+zone
++			ok,ms,d:=checkTXT(name,expected,1232);mark("DPI",ok,d+" (long-name integrity only)",ms,0)
++		}
++		if selected["EDNS"] {
++			verified:=0;var ms int64;detail:=""
++			// Fixed test records; a truncated/mismatched response is not a pass.
++			for _,size:=range []int{512,768,896,1024} {
++				want:=make([]byte,size);for i:=range want{want[i]=byte('A'+i%26)}
++				ok,elapsed,d:=checkTXT(fmt.Sprintf("size-%d.%s",size,zone),string(want),1232)
++				ms=elapsed;detail=d
++				if !ok{break};verified=size
++			}
++			mark("EDNS",verified>=512,detail,ms,verified)
++		}
++		if selected["NXD"] {
++			r,ms,e:=exchange(result.Transport,"missing."+zone,dns.TypeA,0)
++			ok:=e==nil&&!r.Truncated&&r.Rcode==dns.RcodeNameError&&len(r.Answer)==0
++			mark("NXD",ok,"expected NXDOMAIN",ms,0)
++		}
++	} else {
++		for _,k:=range []string{"TXT","RND","DPI","EDNS","NXD"}{
++			if selected[k]{result.Capabilities[k]=CapabilityResult{Status:"untested",Detail:"configure an authorized diagnostic zone"}}
++		}
++	}
++	if selected["E2E"] && wait()==nil {
++		start:=time.Now();probeCtx,cancel:=context.WithTimeout(ctx,time.Duration(2*o.TimeoutMS)*time.Millisecond)
++		e:=c.Probe(probeCtx);cancel()
++		result.Tunnel=e==nil;result.Responding=result.Responding||result.Tunnel
++		ms:=max(1,time.Since(start).Milliseconds())
++		d:="authenticated echo"
++		if e!=nil {d=e.Error()}else{
++			for _,h:=range c.healthSnapshot(){if h.Endpoint==endpoint&&h.RTTMS>0{ms=max(1,int64(h.RTTMS))}}
++			result.RTTMS=ms
++		}
++		mark("E2E",result.Tunnel,d,ms,0)
++	}
++	if !result.Responding {result.Error="no validated DNS response"}
++	return result
++}
+diff --git a/core/scanner_capabilities_test.go b/core/scanner_capabilities_test.go
+new file mode 100644
+index 0000000..afabcc6
+--- /dev/null
++++ b/core/scanner_capabilities_test.go
+@@ -0,0 +1,51 @@
++package core
++
++import (
++	"context"
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/miekg/dns"
++)
++
++func TestDetailedScannerControlledFixture(t *testing.T) {
++	p,server:=testProfile(t)
++	zone:="probe.example."
++	addr:=dualDNS(t,dns.HandlerFunc(func(w dns.ResponseWriter,q *dns.Msg){
++		if len(q.Question)!=1 {return}
++		name:=strings.ToLower(q.Question[0].Name)
++		if !strings.HasSuffix(name,zone){server.ServeDNS(w,q);return}
++		r:=new(dns.Msg);r.SetReply(q);r.Authoritative=true
++		if opt:=q.IsEdns0();opt!=nil{r.SetEdns0(opt.UDPSize(),false)}
++		if name=="missing."+zone {r.Rcode=dns.RcodeNameError} else {
++			data:="multidns-probe-v1"
++			var size int
++			if _,err:=fmt.Sscanf(name,"size-%d.",&size);err==nil {
++				b:=make([]byte,size);for i:=range b{b[i]=byte('A'+i%26)};data=string(b)
++			}
++			var parts []string
++			for len(data)>0 {n:=min(240,len(data));parts=append(parts,data[:n]);data=data[n:]}
++			r.Answer=[]dns.RR{&dns.TXT{Hdr:dns.RR_Header{Name:q.Question[0].Name,Rrtype:dns.TypeTXT,Class:dns.ClassINET,Ttl:0},Txt:parts}}
++		}
++		r.Compress=true
++		_ = w.WriteMsg(r)
++	}))
++	ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel()
++	r:=scanOne(ctx,ScanOptions{Profile:p,TimeoutMS:300,DiagnosticZone:zone,NSZone:zone,Checks:[]string{"TXT","RND","DPI","EDNS","NXD","E2E"}},addr,nil)
++	for _,k:=range []string{"TXT","RND","DPI","EDNS","NXD","E2E"} {
++		if r.Capabilities[k].Status!="pass" {t.Fatalf("%s: %+v",k,r)}
++	}
++	if r.Capabilities["NS"].Status!="untested"||!r.UDP||!r.TCP||!r.Tunnel||r.Capabilities["EDNS"].TXTBytes!=1024 {t.Fatalf("%+v",r)}
++}
++
++func TestDetailedScannerValidation(t *testing.T) {
++	for _,o:=range []ScanOptions{
++		{Checks:[]string{},Ranges:"127.0.0.1"},
++		{Checks:[]string{"INVALID"},Ranges:"127.0.0.1"},
++		{Checks:[]string{"TXT"},Ranges:"127.0.0.0/24"},
++		{Checks:[]string{"TXT"},Ranges:"127.0.0.1",Workers:5},
++		{Checks:[]string{"TXT"},Ranges:"127.0.0.1",DiagnosticZone:"bad zone"},
++	} {if validateScanChecks(o)==nil {t.Fatalf("accepted %+v",o)}}
++}
+diff --git a/core/tuning_test.go b/core/tuning_test.go
+index 394e7c3..a61b52c 100644
+--- a/core/tuning_test.go
++++ b/core/tuning_test.go
+@@ -211,13 +211,17 @@ func TestIndependentResolverFailureRedistributesAndRecovers(t *testing.T) {
+ 	var recovered bool
+ 	for _, h := range c.healthSnapshot() {
+ 		if h.Endpoint == p.Groups[0].Resolvers[0] {
+-			recovered = h.Healthy && h.Timeouts > 0
++			// A failed physical attempt can expire after a successful backup
++			// has already completed the logical RPC. Those expirations are
++			// explicitly recorded as abandoned timeouts in v0.3.8.
++			recovered = h.Healthy && (h.Timeouts > 0 || h.AbandonedTimeouts > 0)
+ 		}
+ 	}
+ 	if c.Stats().DataHedges > c.Stats().Exchanges {
+ 		t.Fatal("more than one opportunistic data backup per exchange")
+ 	}
+-	if !recovered || c.Stats().Retries == 0 {
++	stats := c.Stats()
++	if !recovered || (stats.Retries == 0 && stats.DataHedges == 0) {
+ 		t.Fatalf("missing failure/recovery evidence: %s", c.StatsJSON())
+ 	}
+ }
+diff --git a/docs/SCANNER_DIAGNOSTICS.md b/docs/SCANNER_DIAGNOSTICS.md
+new file mode 100644
+index 0000000..62a4daf
+--- /dev/null
++++ b/docs/SCANNER_DIAGNOSTICS.md
+@@ -0,0 +1,22 @@
++# Scanner diagnostics and v2 development checkpoint
++
++Status: scanner development candidate; active network carrier remains v0.3.8. The new wire and physical-admission packages are experimental, not yet integrated with live client/server sessions.
++
++## Field evidence (December 7)
++15 UDP resolver endpoints, EDNS 1232, sequential tests with three passes required at each size and stop-on-first-failure. Short name: 14/15 passed 1024-byte TXT; one passed only 64 bytes. Long name: 13/15 passed 896-byte TXT, one passed only 512 and one only 64. Truncation on the larger response tiers is not equivalent to reachability failure. These were raw TXT character strings, not encoded transport payload. Do not equate this evidence to sustainable capacity or an authorization to exceed any operator limit. No real endpoints, probe token, or credentials retained here.
++
++## Controlled diagnostic fixture
++Use an explicitly authorized resolver list (at most 100 exact IP endpoints, no range expansion in detailed mode). At most four workers and paced diagnostics. Set the diagnostic zone to an operator-controlled test zone with known records:
++- txt.<zone> TXT "multidns-probe-v1"
++- *.fresh.<zone> TXT "multidns-probe-v1" (ensure wildcard matching is valid for test names)
++- size-512, size-768, size-896, size-1024 TXT: one TXT RR each, split into strings <=255 bytes, deterministic repeating uppercase A through Z with the indicated total length.
++- missing.<zone> must return NXDOMAIN, not a wildcard answer.
++- NS probe zone should have ordinary NS records with resolvable A records.
++- E2E uses the existing independently authenticated MultiDNS echo, not a test of arbitrary proxied application connectivity.
++
++The DPI label is a long-name integrity observation only, not a means to identify or bypass a filtering system. RND tests a fresh name, not definitive evidence of upstream cache behavior. EDNS reports verified TXT bytes, not maximum UDP datagram size or safe transfer goodput. Results can be pass, fail or untested; a timeout alone does not establish a policy or permanent incompatibility. No fixture means fixture-dependent checks are untested. UDP/TCP badges indicate a validated DNS reply on that transport, not proof of tunnel functionality.
++
++CLI options: --checks NS,TXT,RND,DPI,EDNS,NXD,E2E, --diagnostic-zone YOUR_ZONE, --workers 4. Android includes separate check selection and result filters. Adding to a server profile still requires E2E pass.
++
++## Remaining v2 work
++The authenticated packet envelope has a full 16-byte AEAD tag; 6-byte header. Session handshake, direction-specific key derivation, rekey, logical frames, stream reliability/multiplexing, actual DNS I/O, adaptive scheduling, backpressure, live integration and field qualification remain outstanding. The new admission gate enforces explicit global and per-path budgets and is not an adaptive multipath implementation. No performance gain asserted. Never deploy the standalone wire component without complete negotiated key lifecycle and security review.
+diff --git a/docs/TRANSPORT_V2_ARCHITECTURE.md b/docs/TRANSPORT_V2_ARCHITECTURE.md
+new file mode 100644
+index 0000000..96477b2
+--- /dev/null
++++ b/docs/TRANSPORT_V2_ARCHITECTURE.md
+@@ -0,0 +1,65 @@
++# MultiDNS v2: transport architecture RFC (planning only)
++
++Status: proposed, 2026-12-08. No production transport code changed.
++Baseline: v0.3.8, deb255d2558a7530ad375f422971f9795a33c163 (uploaded GitHub ZIP and remote main agree).
++Scope: standalone MultiDNS first; future ITOM integration through a carrier API. No ITOM changes in this branch.
++
++## Goals and evidence
++
++Optimize verified useful goodput per physical DNS transaction under bounded queueing, loss and authorized resolver usage. Preserve low idle latency and interactive fairness before maximizing throughput. Field baseline (15 latency-binned resolvers, 4G): 1.83 Mbps DL, 2.38 Mbps UL, 52 ms idle RTT, 113 ms DL-loaded RTT, 681 ms UL-loaded RTT; temporary resolver blackouts reported. These are individual Speedtest figures, not a simultaneous sustained capacity estimate or a hard network ceiling. Repository docs/PERFORMANCE.md v0.3.8 local duplex: 10.10/2.277 Mbps, P95 echo 176.2 ms; different environment, not field evidence. Provisional targets on equivalent 4G: idle close to baseline, loaded median <=100 ms and P95 <=150 ms where the network permits; report misses, not hard guarantees. No regression in correctness and post-load recovery. Respect resolver operator limits; all stress/qualification tests on owned or explicitly authorized infrastructure. Do not mask failures or cycle through resolvers to evade limits.
++
++Research inputs: recovered Dec 7 "DNS tunnelling research for ITOM + MultiDNS hybrid transport" (Soar, Slipstream, MasterDnsVPN, VayDNS, dnstt, iodine, others). Adopt compact stateful framing, session-wide multiplexing and demand-driven polling, per-path plus shared pacing, selective recovery and control batching; benchmark independently, don't assume reported speeds transfer.
++
++## Audit of v1
++
++core/wire.go: fixed 30-byte header (version/op 2, session 8, stream 4, seq 4, ACK 4, nonce 8) and 8-byte HMAC. Base32 query labels; Base64 TXT reply; uploadCapacity derives from domain, download capped at 768 and uses smallest configured path MTU. XOR is not encryption.
++core/client.go: race/rpcACK; per-stream prefetch; goroutine per attempt; multiple physical/read/data leases. core/pacing.go: direction-specific pacing; short/control traffic bypasses bulk pacer. core/admission.go, congestion.go, read_control.go, read_budget.go, bulk.go, flow.go: layered admission, path windows, directional feedback, hedging. core/server.go: individual chunk/stream queries, held read per specific chunk (80 ms), flush barrier and bounded reorder state. Good existing invariants: physical lease lifetime after logical cancel, late authenticated reply accounting, stale feedback rejection, bounded queues, ordered prefix repair, independent reachability vs quality, TCP fallback and Android socket protection. Preserve these as tests, not necessarily their implementation.
++
++## Layering
++
++Proposed new package transport/v2 (names tentative):
++- wire: versioned handshake and compact data codec, parser, authenticated envelope, test vectors/fuzz.
++- session: session lifecycle, directional cryptographic state, replay protection, stream IDs, multiplexing and flow credit.
++- reliability: reliable ranges and delivery/commit semantics, bounded reorder/retransmission storage; unreliable datagrams explicit.
++- scheduler: one event-driven owner of physical admission and time scheduling; class/flow queues, cancellation and completion accounting.
++- path: path state and independent health/congestion/RTT measurements; shared-link controller.
++- dnsio: DNS encoding and DNS transaction validation, reusable UDP/TCP sockets, exact packed-size budgets, protected socket integration.
++- server: authenticated session demux, bounded work/response queue, independent destination socket I/O, fairness across sessions.
++- diagnostics: counter/snapshot adapter, event trace and fake clock/fixture interface.
++Keep core proxy/config/scanner/mobile and UI as adapters; migrate via feature-selectable v2, keep v1 intact as reference until qualification. New server/client must negotiate or explicitly select version; never silently downgrade an authenticated v2 session. Keep legacy v1 profile import but ignore/reject incompatible tuning clearly. No new UI design in first milestones.
++
++## Wire and security
++
++Design budget: 22–24 B upstream authenticated envelope, excluding logical frame metadata and DNS encoding. 20 B downstream target where outstanding request supplies session context. Candidate: session slot 2 B (or 4 B if needed for practical server scale), packet number 4 B, standard full 16 B AEAD tag; version/epoch negotiated and logically bound. Downstream omits repeated slot only if request context safely determines session. Use an established AEAD (RFC 8439 ChaCha20-Poly1305 or a vetted equivalent), independent directional keys, authenticated handshake and key lifecycle, replay window, unique nonces and strict bounds. Do not shorten standard AEAD tags or use XOR. Exact handshake, identifier exhaustion, rollover and replay semantics must be reviewed before wire freeze; 16-bit packet-number compression is a later experiment, not a prerequisite. Key material must not appear in logs. Authenticated replies bound to original request; exact replay or independently unique reply number, never changed plaintext under a reused nonce. Replayed logical data must not write twice. No source-address trust; resolver address can change.
++
++Logical frame set: session/stream open, reliable stream byte ranges, flow credit, acknowledgements, close/reset/half-close, explicit unreliable datagram, optional probe/telemetry. Compact type, bounded variable-length integers, implicit length only if unambiguous. No per-packet fixed stream/ACK fields, no mandatory padding, no needless status byte. Batch frames only when semantically safe; measure total bytes including metadata. Validate full frame before mutation; bound parsing and queues. Separate packet-level receipt, stream byte acceptance, destination-write/flush commitment and application delivery. Carry stream range identity across repacketization; never equate DNS answer alone with acceptance if rejected/busy. Application delivery and exactly-once credit release must be idempotent. Explicit FIN final offset and flush semantics equivalent to existing Conn behavior. Per-stream and session flow credits measured in bytes, not chunk counts. Unreliable datagrams preserve boundaries and must not silently become reliable. Security review and abuse-resistant server/session limits required before field use.
++
++For decoded capacities 50/110/148 B, v1 leaves 12/72/110 B after fixed overhead; v2 22 B leaves 28/88/126 B (before variable frames). These are examples, not measured QNAME capacities. Keep interoperable Base32/TXT Base64 baseline; evaluate encoding changes only using controlled compatibility and packed-wire measurements. Account for question echo, label separators, record overhead, EDNS and response sizes. Use exact pack measurements rather than hard-coded 768 or global smallest-path chunk; use per-path configured/verified bounds with safe defaults, bounded compliant responses and no fragmentation assumptions. Keep TCP fallback separate from UDP performance statistics. Do not treat protocol compression as encryption.
++
++## Scheduling and congestion
++
++A single session scheduler controls all physical sends, including ACK/control/probes/retries/polls and TCP fallback. A logical cancellation cannot refund a physical lease until the physical attempt completes/aborts. Distinguish unique delivered bytes from attempted, duplicated, retransmitted and late bytes. Use bounded queues, fair byte-aware scheduling across streams, explicit priorities with aging and bounded control reservation. Prioritize session correctness and recovery of blocked reliable prefixes; interactive work ahead of bulk; ordinary retries/telemetry cannot starve unique traffic. No unrestricted priority bypass. Empty capacity can be borrowed and reclaimed on new demand without revoking in-flight work. Prefer no redundant work by default; bounded reliability exceptions only within authorized budgets.
++
++Two-level controller:
++- Path state: transport-specific SRTT/minRTT/variance, queue delay, loss and consecutive failure episodes, in-flight cost, actual QPS and wire bytes, allowed request/answer capacity, health/probation. Separate held-poll wait from path timing. Use authenticated fresh evidence; stale/canceled/late results classified distinctly.
++- Shared link: aggregate transactions/s, outstanding count and upstream/downstream wire costs (including expected response sizes). Shared latency signal independent of path measurements; correlated inflation or loss across paths reduces aggregate admission, instead of treating extra resolvers as free capacity. Apply explicit per-path and global operator-configured ceilings, conservative startup and bounded recovery. Never raise ceilings from merely receiving cached or empty replies. No bursts after idle. Fair allocation among sessions on server as well.
++- Balance based on admitted capacity, latency, useful work and measured cost, not equal round robin or RTT alone. Avoid assigning all work to fastest resolver. Path health and application prioritization independent. Retain groups as user preferences, not independent schedulers. Slow/standby paths respect the same global limits.
++- One timer/event loop rather than goroutine/timer per queued chunk; schedule actual send eligibility and release physical counts exactly once. Bound socket concurrency and memory. Keep adaptive parameters configurable and recorded; choose numeric gains/thresholds after repeatable fixture comparisons, not by copying v1 or published throughput.
++- If delay/loss rises, back off lower priorities promptly, then overall load as necessary; recover with cautious demand-driven growth. Backoff and probation for confirmed outages, do not rotate to bypass rate controls. No learned peak is a permanent entitlement. Validate asymmetric upload/download and duplex changes explicitly.
++
++Polling: session-wide response opportunities instead of stream/chunk-specific RPC; server can return available eligible frames from any stream. Bounded held polls when permitted, immediate responses when data/feedback ready, no per-idle-stream poll multiplication. Polls and real data share one admission budget; outgoing data should supply response opportunity when appropriate. Keep control/short exchanges separate from long waits when measuring RTT. Bounded server hold and wakeup, no long-poll starvation. Preserve upload/download fairness with response cost accounting. No 1.5 Mbps static cap; configure authorized test budgets and observe sustainable envelope.
++
++## Qualification plan
++
++0. Capture exact v1 source/build hashes, baseline Go suite/vet, replay existing fixtures; direct local authoritative fixture and authorized recursive fixtures, fixed seeds and repeated runs. Record raw counters and environment. Do not infer field performance from localhost.
++1. Implement codec/session state, parser fuzzing, standard AEAD vectors, malformed/replay/rollover/idempotence tests. No production network use before security invariants pass.
++2. Implement single-path reliable transfer and SOCKS adapter; test byte integrity, reorder, partial writes, flush/FIN, deadlines, cancellation, bounded memory, multiple streams and datagram boundaries.
++3. Build scheduler with fake clock; test physical lease conservation, all-class pacing, fair admission, directional borrowing, deadline and cancellation, shared caps, stale feedback, server limits. Add heterogeneous authorized resolver simulator and path state.
++4. Implement session polling/response scheduling and duplex; test 1/5/15/36 paths, varied RTT/loss/queue and correlated shared bottlenecks, 26 idle streams plus active echo, abrupt capacity changes, outage/recovery, TCP fallback, old tests as behavioral equivalents.
++5. Controlled benchmark compare v1 and v2: fixed authorized transaction/wire budgets, upload/download/duplex, 30–120 s sustained phases and post-load cooldown; median/P95/P99 app RTT, queue delay, useful verified sink goodput, QPS per path and aggregate, actual DNS bytes, empty polls, duplicate/retransmit fraction, outage and recovery, CPU/memory. Repeat multiple seeds and field runs. Quantify latency-goodput Pareto curve rather than selecting highest speedtest number. Require no correctness regressions; no throughput gain at cost of worse latency or resolver health. Field targets provisional; report actual gate outcomes.
++6. Android/CLI integration and Linux amd64/arm64 builds; go test -race ./..., go vet ./..., fuzz, mobile smoke and reconnect tests. Keep APK and bins linked to exact source/fixtures.
++7. Only then assess ITOM adapter: clean API exposing session send/receive, priority, backpressure, deadlines and independent transport telemetry. ITOM bulk remains independent. No hybrid RC yet.
++
++## Next coding session
++
++Start from transport-v2 branch and this RFC, recheck remote main and source provenance. First coding commit should be baseline fixture capture and codec/session skeleton with tests (not an all-at-once rewrite). Preserve main and v1 regression evidence. Continue through qualification milestones, reviewing architecture changes in this file. No code implemented in planning session.
+diff --git a/scripts/build-android.sh b/scripts/build-android.sh
+index 6fb442b..19eb083 100644
+--- a/scripts/build-android.sh
++++ b/scripts/build-android.sh
+@@ -29,7 +29,8 @@ cp build-deps/hev/third-part/hev-task-system/LICENSE android/app/src/main/assets
+ cp build-deps/hev/third-part/lwip/LICENSE android/app/src/main/assets/licenses/lwip.txt
+ cp build-deps/hev/third-part/yaml/LICENSE android/app/src/main/assets/licenses/yaml.txt
+ cd android
+-tasks=(assembleDebug lintDebug)
++tasks=(assembleDebug)
++if [ "${ANDROID_PACKAGE_ONLY:-0}" != 1 ]; then tasks+=(lintDebug); fi
+ if [ "${CLEAN_ANDROID:-0}" = 1 ]; then
+  tasks=(clean "${tasks[@]}")
+ fi
+diff --git a/transport/v2/scheduler/gate.go b/transport/v2/scheduler/gate.go
+new file mode 100644
+index 0000000..fec46f4
+--- /dev/null
++++ b/transport/v2/scheduler/gate.go
+@@ -0,0 +1,97 @@
++// Package scheduler starts the v2 physical-transaction admission model.
++// It is a deterministic, bounded controller, not yet attached to DNS I/O.
++package scheduler
++
++import (
++	"errors"
++	"sync"
++	"time"
++)
++
++var (
++	ErrBusy=errors.New("physical admission unavailable")
++	ErrInvalid=errors.New("invalid admission configuration or cost")
++	ErrLease=errors.New("unknown or completed physical lease")
++)
++
++type Limits struct {
++	Interval time.Duration
++	InFlight int
++	UpBytes int
++	DownBytes int
++}
++
++type Cost struct { Up,Down int }
++type usage struct {
++	limits Limits
++	next time.Time
++	count,up,down int
++}
++type record struct {path string;cost Cost}
++
++type Gate struct {
++	mu sync.Mutex
++	global usage
++	paths map[string]*usage
++	active map[uint64]record
++	next uint64
++}
++
++func valid(l Limits)bool{return l.Interval>0&&l.InFlight>0&&l.UpBytes>0&&l.DownBytes>0}
++
++func New(global Limits,paths map[string]Limits)(*Gate,error){
++	if !valid(global)||len(paths)==0{return nil,ErrInvalid}
++	g:=&Gate{global:usage{limits:global},paths:map[string]*usage{},active:map[uint64]record{}}
++	for k,l:=range paths{
++		if k==""||!valid(l){return nil,ErrInvalid}
++		g.paths[k]=&usage{limits:l}
++	}
++	return g,nil
++}
++
++func fits(u *usage,c Cost)bool{
++	return u.count<u.limits.InFlight&&c.Up<=u.limits.UpBytes-u.up&&c.Down<=u.limits.DownBytes-u.down
++}
++
++func reserve(u *usage,now time.Time,c Cost){
++	u.count++;u.up+=c.Up;u.down+=c.Down
++	// No credit accumulation during idle. One transaction at a time per interval.
++	u.next=now.Add(u.limits.Interval)
++}
++
++// TryAcquire accounts for one real physical operation. The caller must not
++// release its lease on logical cancellation while I/O is still outstanding.
++// It returns the next time-based eligibility when blocked by the pacer, or zero
++// when an in-flight completion is needed. All traffic classes use this gate.
++func(g *Gate)TryAcquire(now time.Time,path string,c Cost)(uint64,time.Time,error){
++	g.mu.Lock();defer g.mu.Unlock()
++	p:=g.paths[path]
++	if p==nil||now.IsZero()||c.Up<1||c.Down<0||c.Up>p.limits.UpBytes||c.Down>p.limits.DownBytes||
++		c.Up>g.global.limits.UpBytes||c.Down>g.global.limits.DownBytes{return 0,time.Time{},ErrInvalid}
++	if !fits(&g.global,c)||!fits(p,c){return 0,time.Time{},ErrBusy}
++	next:=g.global.next
++	if p.next.After(next){next=p.next}
++	if now.Before(next){return 0,next,ErrBusy}
++	if g.next==^uint64(0){return 0,time.Time{},ErrInvalid}
++	g.next++
++	reserve(&g.global,now,c);reserve(p,now,c)
++	g.active[g.next]=record{path:path,cost:c}
++	return g.next,time.Time{},nil
++}
++
++func release(u *usage,c Cost){u.count--;u.up-=c.Up;u.down-=c.Down}
++
++// Complete is called only after physical I/O completion or confirmed abort.
++func(g *Gate)Complete(id uint64)error{
++	g.mu.Lock();defer g.mu.Unlock()
++	r,ok:=g.active[id];if !ok{return ErrLease}
++	delete(g.active,id)
++	release(&g.global,r.cost);release(g.paths[r.path],r.cost)
++	return nil
++}
++
++type Snapshot struct { InFlight,UpBytes,DownBytes int }
++func(g *Gate)Snapshot()Snapshot{
++	g.mu.Lock();defer g.mu.Unlock()
++	return Snapshot{g.global.count,g.global.up,g.global.down}
++}
+diff --git a/transport/v2/scheduler/gate_test.go b/transport/v2/scheduler/gate_test.go
+new file mode 100644
+index 0000000..f19f977
+--- /dev/null
++++ b/transport/v2/scheduler/gate_test.go
+@@ -0,0 +1,45 @@
++package scheduler
++
++import (
++	"errors"
++	"testing"
++	"time"
++)
++
++func TestGlobalAndPerPathPacing(t *testing.T){
++	limit:=Limits{Interval:10*time.Millisecond,InFlight:2,UpBytes:100,DownBytes:100}
++	g,err:=New(limit,map[string]Limits{"a":limit,"b":limit});if err!=nil{t.Fatal(err)}
++	now:=time.Unix(1,0);cost:=Cost{Up:40,Down:50}
++	a,_,err:=g.TryAcquire(now,"a",cost);if err!=nil{t.Fatal(err)}
++	if _,next,err:=g.TryAcquire(now,"b",cost);!errors.Is(err,ErrBusy)||!next.Equal(now.Add(10*time.Millisecond)){t.Fatalf("%v %v",next,err)}
++	b,_,err:=g.TryAcquire(now.Add(10*time.Millisecond),"b",cost);if err!=nil{t.Fatal(err)}
++	if _,_,err:=g.TryAcquire(now.Add(time.Second),"a",cost);!errors.Is(err,ErrBusy){t.Fatal(err)}
++	if s:=g.Snapshot();s!=(Snapshot{2,80,100}){t.Fatal(s)}
++	if err:=g.Complete(a);err!=nil{t.Fatal(err)}
++	if err:=g.Complete(a);!errors.Is(err,ErrLease){t.Fatal(err)}
++	if err:=g.Complete(b);err!=nil{t.Fatal(err)}
++	if s:=g.Snapshot();s!=(Snapshot{}){t.Fatal(s)}
++}
++
++func TestIdleDoesNotCreateBurst(t *testing.T){
++	l:=Limits{Interval:time.Second,InFlight:10,UpBytes:100,DownBytes:100}
++	g,_:=New(l,map[string]Limits{"a":l})
++	now:=time.Unix(1000,0)
++	id,_,err:=g.TryAcquire(now,"a",Cost{1,1});if err!=nil{t.Fatal(err)}
++	if err:=g.Complete(id);err!=nil{t.Fatal(err)}
++	id,_,err=g.TryAcquire(now.Add(time.Hour),"a",Cost{1,1});if err!=nil{t.Fatal(err)}
++	if err:=g.Complete(id);err!=nil{t.Fatal(err)}
++	if _,_,err:=g.TryAcquire(now.Add(time.Hour),"a",Cost{1,1});!errors.Is(err,ErrBusy){t.Fatal(err)}
++}
++
++func TestCostAndPathBounds(t *testing.T){
++	g,_:=New(Limits{time.Millisecond,10,100,100},map[string]Limits{"a":{time.Millisecond,1,50,50}})
++	now:=time.Unix(1,0)
++	for _,c:=range []Cost{{0,1},{1,-1},{51,1},{1,51}} {
++		if _,_,err:=g.TryAcquire(now,"a",c);!errors.Is(err,ErrInvalid){t.Fatal(c,err)}
++	}
++	if _,_,err:=g.TryAcquire(now,"missing",Cost{1,1});!errors.Is(err,ErrInvalid){t.Fatal(err)}
++	id,_,err:=g.TryAcquire(now,"a",Cost{20,20});if err!=nil{t.Fatal(err)}
++	if _,_,err:=g.TryAcquire(now.Add(time.Second),"a",Cost{20,20});!errors.Is(err,ErrBusy){t.Fatal(err)}
++	if err:=g.Complete(id);err!=nil{t.Fatal(err)}
++}
+diff --git a/transport/v2/wire/envelope.go b/transport/v2/wire/envelope.go
+new file mode 100644
+index 0000000..214eb92
+--- /dev/null
++++ b/transport/v2/wire/envelope.go
+@@ -0,0 +1,115 @@
++// Package wire contains the experimental v2 authenticated packet envelope.
++// It is not connected to the legacy transport or a negotiated session yet.
++package wire
++
++import (
++	"crypto/aes"
++	"crypto/cipher"
++	"encoding/binary"
++	"errors"
++	"math"
++	"sync"
++)
++
++const (
++	HeaderSize = 6
++	TagSize = 16
++	Overhead = HeaderSize + TagSize
++	MaxPlaintext = 4096
++	replaySize = 1024
++)
++
++var (
++	ErrPacket = errors.New("invalid packet")
++	ErrReplay = errors.New("duplicate or expired packet")
++	ErrExhausted = errors.New("packet numbers exhausted; establish new keys")
++)
++
++// Each direction and session requires independently derived key material.
++// NoncePrefix must belong to that key's unique cryptographic context.
++type Context struct {
++	Slot uint16
++	Key [32]byte
++	NoncePrefix [8]byte
++}
++
++func makeAEAD(c Context) (cipher.AEAD, error) {
++	if c.Slot == 0 { return nil, ErrPacket }
++	block, err := aes.NewCipher(c.Key[:])
++	if err != nil { return nil, err }
++	return cipher.NewGCM(block)
++}
++
++func nonce(prefix [8]byte, seq uint32) [12]byte {
++	var n [12]byte
++	copy(n[:8], prefix[:])
++	binary.BigEndian.PutUint32(n[8:], seq)
++	return n
++}
++
++type Sender struct {
++	mu sync.Mutex
++	slot uint16
++	prefix [8]byte
++	aead cipher.AEAD
++	next uint64
++}
++
++func NewSender(c Context) (*Sender, error) {
++	a, err := makeAEAD(c)
++	if err != nil { return nil, err }
++	return &Sender{slot:c.Slot, prefix:c.NoncePrefix, aead:a}, nil
++}
++
++// Seal allocates a new packet number. An exact encoded retransmission may be
++// retained by the caller; different plaintext must never reuse that number.
++func (s *Sender) Seal(payload []byte) ([]byte, error) {
++	if len(payload) > MaxPlaintext { return nil, ErrPacket }
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.next > math.MaxUint32 { return nil, ErrExhausted }
++	seq := uint32(s.next)
++	s.next++
++	b := make([]byte, HeaderSize, HeaderSize+len(payload)+TagSize)
++	binary.BigEndian.PutUint16(b[:2], s.slot)
++	binary.BigEndian.PutUint32(b[2:], seq)
++	n := nonce(s.prefix, seq)
++	return s.aead.Seal(b, n[:], payload, b[:HeaderSize]), nil
++}
++
++type Receiver struct {
++	mu sync.Mutex
++	slot uint16
++	prefix [8]byte
++	aead cipher.AEAD
++	highest uint32
++	initialized bool
++	seen [replaySize]uint64
++}
++
++func NewReceiver(c Context) (*Receiver, error) {
++	a, err := makeAEAD(c)
++	if err != nil { return nil, err }
++	return &Receiver{slot:c.Slot,prefix:c.NoncePrefix,aead:a},nil
++}
++
++// Open authenticates the complete envelope before changing replay state.
++// This reports packet receipt, not acceptance or destination delivery of frames.
++func (r *Receiver) Open(packet []byte) ([]byte, error) {
++	if len(packet) < Overhead || len(packet) > Overhead+MaxPlaintext || binary.BigEndian.Uint16(packet[:2]) != r.slot {
++		return nil, ErrPacket
++	}
++	seq := binary.BigEndian.Uint32(packet[2:6])
++	n := nonce(r.prefix,seq)
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if r.initialized && seq <= r.highest && r.highest-seq >= replaySize { return nil, ErrReplay }
++	slot := seq % replaySize
++	marker := uint64(seq)+1
++	if r.seen[slot] == marker { return nil, ErrReplay }
++	plain, err := r.aead.Open(nil,n[:],packet[HeaderSize:],packet[:HeaderSize])
++	if err != nil { return nil, ErrPacket }
++	if !r.initialized || seq > r.highest { r.highest=seq; r.initialized=true }
++	r.seen[slot]=marker
++	return plain,nil
++}
+diff --git a/transport/v2/wire/envelope_test.go b/transport/v2/wire/envelope_test.go
+new file mode 100644
+index 0000000..b2a2d0b
+--- /dev/null
++++ b/transport/v2/wire/envelope_test.go
+@@ -0,0 +1,55 @@
++package wire
++
++import (
++	"bytes"
++	"errors"
++	"math"
++	"testing"
++)
++
++func testContext() Context {
++	return Context{Slot:17, Key:[32]byte{1,2,3}, NoncePrefix:[8]byte{4,5}}
++}
++
++func TestEnvelope(t *testing.T) {
++	s,err:=NewSender(testContext()); if err!=nil {t.Fatal(err)}
++	r,err:=NewReceiver(testContext()); if err!=nil {t.Fatal(err)}
++	p:=[]byte("hello")
++	b,err:=s.Seal(p); if err!=nil {t.Fatal(err)}
++	if len(b)!=len(p)+22 {t.Fatalf("overhead %d",len(b)-len(p))}
++	got,err:=r.Open(b); if err!=nil || !bytes.Equal(got,p) {t.Fatalf("%q %v",got,err)}
++	if _,err=r.Open(b); !errors.Is(err,ErrReplay) {t.Fatal(err)}
++}
++
++func TestTamperDoesNotAdvanceReplayState(t *testing.T) {
++	s,_:=NewSender(testContext()); r,_:=NewReceiver(testContext())
++	b,_:=s.Seal([]byte{7})
++	bad:=append([]byte(nil),b...); bad[5]^=0x40
++	if _,err:=r.Open(bad); !errors.Is(err,ErrPacket) {t.Fatal(err)}
++	if _,err:=r.Open(b); err!=nil {t.Fatal(err)}
++}
++
++func TestReorderingAndOldPacket(t *testing.T) {
++	s,_:=NewSender(testContext()); r,_:=NewReceiver(testContext())
++	old,_:=s.Seal(nil); a,_:=s.Seal([]byte{1}); b,_:=s.Seal([]byte{2})
++	if _,err:=r.Open(b); err!=nil {t.Fatal(err)}
++	if _,err:=r.Open(a); err!=nil {t.Fatal(err)}
++	for range replaySize { b,_=s.Seal(nil) }
++	if _,err:=r.Open(b); err!=nil {t.Fatal(err)}
++	if _,err:=r.Open(old); !errors.Is(err,ErrReplay) {t.Fatal(err)}
++}
++
++func TestExhaustionAndBounds(t *testing.T) {
++	s,_:=NewSender(testContext()); r,_:=NewReceiver(testContext())
++	if _,err:=s.Seal(make([]byte,MaxPlaintext+1)); !errors.Is(err,ErrPacket){t.Fatal(err)}
++	if _,err:=r.Open([]byte{1}); !errors.Is(err,ErrPacket){t.Fatal(err)}
++	s.next=math.MaxUint32
++	if _,err:=s.Seal(nil);err!=nil {t.Fatal(err)}
++	if _,err:=s.Seal(nil); !errors.Is(err,ErrExhausted){t.Fatal(err)}
++}
++
++func FuzzOpen(f *testing.F) {
++	f.Add([]byte{1,2,3})
++	s,_:=NewSender(testContext()); b,_:=s.Seal([]byte("fixture")); f.Add(b)
++	f.Fuzz(func(t *testing.T,b []byte){ r,_:=NewReceiver(testContext()); _,_=r.Open(b) })
++}
