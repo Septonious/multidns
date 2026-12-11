@@ -1,7 +1,7 @@
 name: Rev4 qualification
 on:
   push:
-    branches: [transport-rev4, transport-rev4-rc7]
+    branches: [transport-rev4, transport-rev4-rc8]
   workflow_dispatch:
 permissions:
   contents: read
