@@ -48,7 +48,7 @@ import (
 // their rc4 behavior; cellular (which has the deep buffers the slack was built for)
 // is unchanged. Wire-compatible with rc5 — a client and server differing only
 // between rc5 and rc6 interoperate.
-const TransportVersion = "4.2.3-rc8"
+const TransportVersion = "4.2.3"
 
 // Upload (opWrite) frames omit the selective-ACK and carry rev4RPCBase bytes of
 // header. Frames that acknowledge the download direction (opRead and the control
