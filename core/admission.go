@@ -10,32 +10,190 @@ import (
 
 var errPathBusy = errors.New("resolver has no spare capacity")
 
+// How many waiters one wake event may admit in a single lock hold. A completion
+// or capacity recovery previously woke exactly one waiter, which then re-scanned
+// the queue and leased itself; in-flight could only grow by one admit per
+// goroutine wakeup and per contended adaptiveMu handoff. With a deep queue and
+// plenty of idle per-path capacity that drains far slower than the pool can
+// carry, so clean resolvers sit nearly idle while upload stalls. The pump below
+// instead leases up to this many waiters under the one lock it already holds and
+// hands each its chosen path, so the woken goroutines return immediately without
+// re-scanning. The bound keeps any single lock hold short.
+const admissionPumpBatch = 16
+
 type admission struct {
-	wake       chan struct{}
-	stream     uint32
-	bulk       bool
-	op         byte
-	started    time.Time
-	foreground func() bool
-	bytes      int
-	credit     *flowCredit
+	wake         chan struct{}
+	stream       uint32
+	bulk         bool
+	op           byte
+	started      time.Time
+	foreground   func() bool
+	bytes        int
+	credit       *flowCredit
+	preferred    []string
+	grantAddr    string
+	grantRelease func()
 }
 
 func (a *admission) isBulk() bool {
 	return a.bulk && (a.foreground == nil || !a.foreground())
 }
 
-// Wake the selected waiter, not every pending request. Broadcasting here made
-// a large pool spend most of its CPU repeatedly contending for adaptiveMu.
+// Admit as many queued waiters as free capacity allows, up to admissionPumpBatch,
+// in the single lock hold the caller already owns. Each iteration picks the next
+// waiter in nextAdmissionLocked fairness order, leases its path here, and hands it
+// the result through its grant fields before signalling it; the woken goroutine
+// returns immediately without re-scanning the queue. This replaces the old
+// one-waiter-per-wake handoff, which could only grow in-flight by a single admit
+// per goroutine wakeup. Broadcasting every waiter is still avoided — only waiters
+// that actually get a lease are woken, so there is no re-scan storm on adaptiveMu.
 func (c *Client) wakeAdmissionsLocked() {
 	c.admissionChoiceValid = false
-	if next := c.nextAdmissionLocked(); next != nil {
+	for i := 0; c.ctx.Err() == nil && i < admissionPumpBatch; i++ {
+		a := c.nextAdmissionLocked()
+		if a == nil {
+			break
+		}
+		// Only a waiter with a wake channel has a goroutine parked to consume the
+		// grant and eventually release the lease; every queued waiter from
+		// acquirePriorityPath has one. Leasing for a detached admission would leak
+		// the lease, so stop the pass rather than skip it (the same waiter would be
+		// re-selected and spin).
+		if a.wake == nil {
+			break
+		}
+		addr, release, ok := c.selectAndLeaseLocked(a)
+		if !ok {
+			break
+		}
+		a.grantAddr, a.grantRelease = addr, release
+		if h := c.health[addr]; h != nil && c.diagnostics.Load() {
+			ms := float64(time.Since(a.started).Microseconds()) / 1000
+			h.QueueMS = .875*h.QueueMS + .125*ms
+			h.MaxQueueMS = max(h.MaxQueueMS, ms)
+		}
+		c.removeAdmissionLocked(a)
 		select {
-		case next.wake <- struct{}{}:
+		case a.wake <- struct{}{}:
 		default:
 		}
 	}
 	c.armAdmissionTimerLocked()
+}
+
+// removeAdmissionLocked drops a from the shared queue and releases its waiter and
+// flow-credit bookkeeping. It is called exactly once per admission — by the pump
+// when the waiter is granted a path, or by the waiter itself when its context ends
+// before a grant.
+func (c *Client) removeAdmissionLocked(a *admission) {
+	for i, v := range c.admissions {
+		if v == a {
+			copy(c.admissions[i:], c.admissions[i+1:])
+			c.admissions[len(c.admissions)-1] = nil
+			c.admissions = c.admissions[:len(c.admissions)-1]
+			break
+		}
+	}
+	if a.op == opWrite {
+		c.waitingWrites--
+	}
+	credit := a.credit
+	if credit == nil {
+		credit = c.flowCredits[flowKey{a.stream, a.op}]
+	}
+	if credit != nil {
+		credit.waiters--
+		if credit.flight == 0 && credit.waiters == 0 {
+			delete(c.flowCredits, flowKey{a.stream, a.op})
+		}
+	}
+	c.admissionChoiceValid = false
+}
+
+// selectAndLeaseLocked chooses a path for an admission the pump has already
+// selected and leases it, returning ok=false if the direction pacer is not yet
+// satisfied or no path has spare capacity (e.g. every clean path is parked). It
+// carries the same per-flow fairness, loss-aware deficit weighting, lossy-path
+// parking and pacer accounting the waiter used to run inline.
+func (c *Client) selectAndLeaseLocked(a *admission) (string, func(), bool) {
+	op, bulk := a.op, a.isBulk()
+	if p := c.directionPacer(op); p != nil && a.bytes > 0 && p.wait(time.Now(), a.bytes, bulk) > 0 {
+		return "", nil, false
+	}
+	var inline [100]string
+	candidates := append(inline[:0], a.preferred...)
+	for _, group := range c.groups {
+		for _, addr := range group.Resolvers {
+			if !slices.Contains(a.preferred, addr) {
+				candidates = append(candidates, addr)
+			}
+		}
+	}
+	// A rate-limited resolver answers quickly at low load, so its RTT hides a hard
+	// throughput cap; past that cap it drops queries. Those drops cut the shared
+	// upload window and make in-flight sawtooth, stalling bulk for every path. Park
+	// chronically lossy paths from bulk dispatch while clean paths carry it — they
+	// stay available for foreground and hedges.
+	parkLossy := false
+	if bulk && op == opWrite {
+		healthy, lossy := 0, 0
+		for _, addr := range candidates {
+			if !c.pathAvailableLocked(addr, op, bulk) {
+				continue
+			}
+			if c.pathBulkParkedLocked(c.pathLocked(addr)) {
+				lossy++
+			} else {
+				healthy++
+			}
+		}
+		parkLossy = healthy >= 3 && healthy >= lossy
+	}
+	chosen := ""
+	best := math.MaxFloat64
+	sum := 0.0
+	for _, addr := range candidates {
+		if !c.pathAvailableLocked(addr, op, bulk) {
+			continue
+		}
+		p := c.pathLocked(addr)
+		rtt := 100.0
+		if h := c.health[addr]; h != nil && h.RTTMS > 0 {
+			rtt = h.RTTMS
+		}
+		cost := rtt * (1 + float64(p.flight)/float64(max(1, p.limit)))
+		if bulk {
+			if parkLossy && p.bulkParked {
+				continue
+			}
+			if c.dispatchDeficits == nil {
+				c.dispatchDeficits = map[string]float64{}
+			}
+			// Weight by delivered rate, not offered rate, and square the delivery
+			// factor so a low-RTT path cannot buy back a high drop rate.
+			deliver := 1 - c.pathRecentLoss(p)
+			if deliver < 0.05 {
+				deliver = 0.05
+			}
+			weight := float64(max(1, p.limit-p.flight)) * deliver * deliver / rtt
+			sum += weight
+			c.dispatchDeficits[addr] += weight
+			cost = -c.dispatchDeficits[addr]
+		}
+		if cost < best {
+			chosen, best = addr, cost
+		}
+	}
+	if chosen == "" {
+		return "", nil, false
+	}
+	if bulk {
+		c.dispatchDeficits[chosen] -= sum
+	}
+	if pacer := c.directionPacer(op); pacer != nil {
+		pacer.bytes -= float64(a.bytes)
+	}
+	return chosen, c.leaseFlowLocked(chosen, op, bulk, a.stream, false), true
 }
 
 func (c *Client) armAdmissionTimerLocked() {
@@ -271,148 +429,47 @@ func (c *Client) acquireAnyPath(ctx context.Context, preferred []string, op byte
 }
 
 func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op byte, bulk bool, stream uint32, foreground func() bool, charge ...int) (string, func(), error) {
-	a := &admission{wake: make(chan struct{}, 1), stream: stream, bulk: bulk, op: op, started: time.Now(), foreground: foreground}
+	a := &admission{wake: make(chan struct{}, 1), stream: stream, bulk: bulk, op: op, started: time.Now(), foreground: foreground, preferred: preferred}
 	if len(charge) > 0 {
 		a.bytes = charge[0]
 	}
 	c.adaptiveMu.Lock()
-	key := flowKey{stream, op}
-	a.credit = c.flowCreditLocked(key)
+	a.credit = c.flowCreditLocked(flowKey{stream, op})
 	a.credit.waiters++
 	c.admissions = append(c.admissions, a)
 	if op == opWrite {
 		c.waitingWrites++
 	}
+	// The pump may lease a path for this waiter straight away, so check the grant
+	// before sleeping.
 	c.wakeAdmissionsLocked()
-	remove := func() {
-		for i, v := range c.admissions {
-			if v == a {
-				copy(c.admissions[i:], c.admissions[i+1:])
-				c.admissions[len(c.admissions)-1] = nil
-				c.admissions = c.admissions[:len(c.admissions)-1]
-				break
-			}
-		}
-		if op == opWrite {
-			c.waitingWrites--
-		}
-		a.credit.waiters--
-		if a.credit.flight == 0 && a.credit.waiters == 0 {
-			delete(c.flowCredits, key)
-		}
-		c.admissionChoiceValid = false
-	}
 	for {
+		if a.grantRelease != nil {
+			release, addr := a.grantRelease, a.grantAddr
+			if err := ctx.Err(); err != nil {
+				c.releaseLeaseLocked(release)
+				c.adaptiveMu.Unlock()
+				return "", nil, err
+			}
+			if err := c.ctx.Err(); err != nil {
+				c.releaseLeaseLocked(release)
+				c.adaptiveMu.Unlock()
+				return "", nil, err
+			}
+			c.adaptiveMu.Unlock()
+			return addr, release, nil
+		}
 		if err := ctx.Err(); err != nil {
-			remove()
+			c.removeAdmissionLocked(a)
 			c.wakeAdmissionsLocked()
 			c.adaptiveMu.Unlock()
 			return "", nil, err
 		}
 		if err := c.ctx.Err(); err != nil {
-			remove()
+			c.removeAdmissionLocked(a)
 			c.wakeAdmissionsLocked()
 			c.adaptiveMu.Unlock()
 			return "", nil, err
-		}
-		turn := c.nextAdmissionLocked() == a
-		bulk := a.isBulk()
-
-		chosen := ""
-		best := math.MaxFloat64
-		sum := 0.0
-		if p := c.directionPacer(op); turn && p != nil && a.bytes > 0 && p.wait(time.Now(), a.bytes, bulk) > 0 {
-			turn = false
-			c.wakeAdmissionsLocked()
-		}
-		if turn {
-			var inline [100]string
-			candidates := append(inline[:0], preferred...)
-			for _, group := range c.groups {
-				for _, addr := range group.Resolvers {
-					if !slices.Contains(preferred, addr) {
-						candidates = append(candidates, addr)
-					}
-				}
-			}
-			// A rate-limited resolver answers quickly at low load, so its RTT hides
-			// a hard throughput cap; past that cap it drops queries. Those drops cut
-			// the shared upload window and make in-flight sawtooth, stalling bulk for
-			// every path. Park chronically lossy paths from bulk dispatch while clean
-			// paths can carry it — they stay available for foreground and hedges.
-			parkLossy := false
-			if bulk && op == opWrite {
-				healthy, lossy := 0, 0
-				for _, addr := range candidates {
-					if !c.pathAvailableLocked(addr, op, bulk) {
-						continue
-					}
-					// Update the per-path park latch with hysteresis here, once per
-					// pass, so the pick loop below only reads it: a path parks at
-					// bulkLossGate and stays parked until its loss falls under
-					// bulkUnparkGate, instead of flapping in and out each time its
-					// idle loss drifts across a single threshold.
-					if c.pathBulkParkedLocked(c.pathLocked(addr)) {
-						lossy++
-					} else {
-						healthy++
-					}
-				}
-				parkLossy = healthy >= 3 && healthy >= lossy
-			}
-			for _, addr := range candidates {
-				if !c.pathAvailableLocked(addr, op, bulk) {
-					continue
-				}
-				p := c.pathLocked(addr)
-				rtt := 100.0
-				if h := c.health[addr]; h != nil && h.RTTMS > 0 {
-					rtt = h.RTTMS
-				}
-				cost := rtt * (1 + float64(p.flight)/float64(max(1, p.limit)))
-				if bulk {
-					if parkLossy && p.bulkParked {
-						continue
-					}
-					if c.dispatchDeficits == nil {
-						c.dispatchDeficits = map[string]float64{}
-					}
-					// Weight by delivered rate, not offered rate, and square the
-					// delivery factor so a low-RTT path cannot buy back a high drop
-					// rate: at 29% loss the deceptively low RTT was still winning
-					// turns under a linear factor. A path accrues deficit in
-					// proportion to what it actually lands.
-					deliver := 1 - c.pathRecentLoss(p)
-					if deliver < 0.05 {
-						deliver = 0.05
-					}
-					weight := float64(max(1, p.limit-p.flight)) * deliver * deliver / rtt
-					sum += weight
-					c.dispatchDeficits[addr] += weight
-					cost = -c.dispatchDeficits[addr]
-				}
-				if cost < best {
-					chosen, best = addr, cost
-				}
-			}
-		}
-		if chosen != "" {
-			if bulk {
-				c.dispatchDeficits[chosen] -= sum
-			}
-			if pacer := c.directionPacer(op); pacer != nil {
-				pacer.bytes -= float64(a.bytes)
-			}
-			release := c.leaseFlowLocked(chosen, op, bulk, stream, false)
-			remove()
-			c.wakeAdmissionsLocked()
-			if h := c.health[chosen]; h != nil && c.diagnostics.Load() {
-				ms := float64(time.Since(a.started).Microseconds()) / 1000
-				h.QueueMS = .875*h.QueueMS + .125*ms
-				h.MaxQueueMS = max(h.MaxQueueMS, ms)
-			}
-			c.adaptiveMu.Unlock()
-			return chosen, release, nil
 		}
 		wake := a.wake
 		c.armAdmissionTimerLocked()
@@ -424,6 +481,15 @@ func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op
 		}
 		c.adaptiveMu.Lock()
 	}
+}
+
+// releaseLeaseLocked runs a lease's release function while the caller already
+// holds adaptiveMu, used when a waiter is granted a path but its context has
+// already ended so the lease must be handed straight back.
+func (c *Client) releaseLeaseLocked(release func()) {
+	c.adaptiveMu.Unlock()
+	release()
+	c.adaptiveMu.Lock()
 }
 
 // Flows with fewer requests on the wire get the next available credit. At equal
