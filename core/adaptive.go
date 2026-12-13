@@ -540,7 +540,10 @@ func (c *Client) testLatency(ctx context.Context, emit func(ResolverHealth), ski
 					old.Checked = h.Checked
 					h = *old
 				}
-				c.health[addr] = &h
+				// Publish a separate copy. A concurrent RPC can update the
+				// live entry while the callback is consuming its result.
+				live := h
+				c.health[addr] = &live
 				c.wakeAdmissionsLocked()
 				c.adaptiveMu.Unlock()
 				if emit != nil {
@@ -611,8 +614,72 @@ func FormGroups(pool []ResolverHealth, size, count int) ([]Group, []string) {
 	}
 	return groups, spares
 }
+
+// startDiscovery publishes the first verified path without waiting for a
+// slow tail. One consumer serializes regrouping and coalesces simultaneous
+// completions. Maintenance takes over only when the initial workers exit.
+func (c *Client) startDiscovery() error {
+	updates := make(chan struct{}, 1)
+	ready := make(chan bool, 1)
+	go func() {
+		defer close(updates)
+		ctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
+		defer cancel()
+		c.TestLatency(ctx, func(h ResolverHealth) {
+			if h.Healthy {
+				select {
+				case updates <- struct{}{}:
+				default:
+				}
+			}
+		})
+		c.sweepUS.Store(time.Since(c.started).Microseconds())
+	}()
+	go func() {
+		started := false
+		for range updates {
+			if c.ctx.Err() != nil {
+				return
+			}
+			ok := c.regroup()
+			if !started && ok {
+				c.firstPathUS.Store(time.Since(c.started).Microseconds())
+				ready <- true
+				started = true
+			}
+		}
+		if !started {
+			ready <- false
+			return
+		}
+		c.maintain()
+	}()
+	select {
+	case ok := <-ready:
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("no healthy resolvers passed startup checks")
+		}
+		return nil
+	case <-c.ctx.Done():
+		return c.ctx.Err()
+	}
+}
+
 func (c *Client) regroup() bool {
-	groups, spares := FormGroups(c.healthSnapshot(), c.Profile.GroupSize, c.Profile.GroupCount)
+	pool := c.healthSnapshot()
+	if c.Profile.ProtocolVersion == 4 {
+		// Opening a socket creates an optimistic health row. Never select
+		// that row while the authenticated check is still outstanding.
+		for i := range pool {
+			if pool[i].Checked.IsZero() {
+				pool[i].Healthy = false
+			}
+		}
+	}
+	groups, spares := FormGroups(pool, c.Profile.GroupSize, c.Profile.GroupCount)
 	if len(groups) == 0 {
 		return false
 	}
@@ -620,6 +687,7 @@ func (c *Client) regroup() bool {
 	c.groups = groups
 	c.spares = spares
 	c.deficits = nil
+	c.wakeAdmissionsLocked()
 	c.adaptiveMu.Unlock()
 	return true
 }

@@ -378,12 +378,13 @@ public final class MainActivity extends Activity {
       if (trafficValue != null) trafficValue.setVisibility(View.VISIBLE);
       meter.update(stats, SystemClock.elapsedRealtime());
       JSONArray resolvers = stats.optJSONArray("resolvers");
-      int healthy = 0;
+      int healthy = 0, checking = 0;
       for (int i = 0; resolvers != null && i < resolvers.length(); i++) {
         JSONObject resolver = resolvers.getJSONObject(i);
         if (resolver.optString("state").equals("green")
             || resolver.optString("status").equals("Degraded")
             || resolver.optString("status").equals("Standby")) healthy++;
+        else if (resolver.optString("status").equals("Checking")) checking++;
       }
       if (downValue != null) downValue.setText(String.format(Locale.US, "%.2f", meter.downloadMbps));
       if (upValue != null) upValue.setText(String.format(Locale.US, "%.2f", meter.uploadMbps));
@@ -394,7 +395,8 @@ public final class MainActivity extends Activity {
                 + (resolvers == null ? 0 : resolvers.length())
                 + " resolvers reachable  ·  "
                 + stats.optInt("group_count", 0)
-                + " groups");
+                + (stats.optInt("group_count", 0) == 1 ? " group" : " groups")
+                + (checking > 0 ? "  ·  " + checking + " checking" : ""));
       if (trafficValue != null) trafficValue.setText(meter.description());
       return "";
     } catch (JSONException e) {
@@ -706,7 +708,9 @@ public final class MainActivity extends Activity {
 
   // Only normalize Rev4 profiles. Older credentials need explicit replacement.
   static void cleanTransport(JSONObject p) throws JSONException {
+    p.put("resolver_pool", new JSONArray(resolverAddresses(p)));
     for (String field : new String[] {
+      "groups", "automatic_groups", "group_size", "group_count",
       "obfuscation", "latency_target_ms", "resolver_settings", "window",
       "loaded_rtt_limit_ms", "timeout_ms", "mode"
     }) p.remove(field);
@@ -717,7 +721,7 @@ public final class MainActivity extends Activity {
     try {
       return new JSONObject(
           "{\"name\":\"My"
-              + " server\",\"domain\":\"\",\"protocol_version\":4,\"client_id\":\"\",\"key\":\"\",\"groups\":[],\"rules\":[],\"default_action\":\"tunnel\",\"app_mode\":\"all\",\"apps\":[],\"adaptive\":true,\"automatic_groups\":false,\"group_size\":2,\"group_count\":5}");
+              + " server\",\"domain\":\"\",\"protocol_version\":4,\"client_id\":\"\",\"key\":\"\",\"resolver_pool\":[],\"rules\":[],\"default_action\":\"tunnel\",\"app_mode\":\"all\",\"apps\":[],\"adaptive\":true}");
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
@@ -745,105 +749,24 @@ public final class MainActivity extends Activity {
     key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
     text(identity, "Rev4 uses an eight-digit UID and a 32-character hexadecimal key. Use HTTPS for privacy.").setTextColor(Ui.MUTED);
     LinearLayout paths =
-        section(page, "Resolver groups", "All resolvers carry data. Groups define data backups.");
-    text(paths, "One group per line. Separate members with commas.").setTextColor(Ui.MUTED);
-    StringBuilder groups = new StringBuilder();
-    JSONArray gs = original.optJSONArray("groups");
-    for (int i = 0; gs != null && i < gs.length(); i++) {
-      JSONArray rs = gs.optJSONObject(i).optJSONArray("resolvers");
-      for (int j = 0; rs != null && j < rs.length(); j++) {
-        if (j > 0) groups.append(", ");
-        groups.append(rs.optString(j));
-      }
-      groups.append("\n");
+        section(
+            page,
+            "Resolvers",
+            "MultiDNS pairs reachable resolvers automatically. A remaining resolver works on its own.");
+    Set<String> addresses;
+    try {
+      addresses = resolverAddresses(original);
+    } catch (JSONException e) {
+      error("Unable to read saved resolvers");
+      return;
     }
-    EditText members = field(paths, "Resolver groups", groups.toString(), true);
-    LinearLayout groupTools =
-        fold(
-            paths, "Organize resolvers", "Regroup, keep spares, or drag resolvers between groups.");
-    EditText size = field(groupTools, "Auto-group: resolvers per group", "2", false);
-    size.setInputType(InputType.TYPE_CLASS_NUMBER);
-    button(
-        groupTools,
-        "Regroup entered resolvers",
-        () -> {
-          try {
-            int n = Integer.parseInt(size.getText().toString());
-            if (n < 1 || n > 100) throw new Exception("Group size must be 1..100");
-            String[] tokens = members.getText().toString().trim().split("[\\s,]+");
-            LinkedHashSet<String> unique = new LinkedHashSet<>(Arrays.asList(tokens));
-            StringBuilder out = new StringBuilder();
-            int i = 0;
-            for (String r : unique) {
-              if (r.trim().isEmpty()) continue;
-              if (i > 0) out.append(i % n == 0 ? '\n' : ',');
-              out.append(r);
-              i++;
-            }
-            members.setText(out.toString());
-          } catch (Exception e) {
-            error(e.getMessage());
-          }
-        });
-    LinearLayout tuning = fold(page, "Group settings", "");
-    CheckBox automatic = new CheckBox(this);
-    automatic.setText("Automatically form groups on each connection");
-    automatic.setChecked(original.optBoolean("automatic_groups", false));
-    tuning.addView(automatic);
-    Ui.styleCheck(automatic);
-    EditText
-        groupSize =
-            field(
-                tuning,
-                "Automatic: resolvers per group",
-                String.valueOf(original.optInt("group_size", 2)),
-                false),
-        groupCount =
-            field(
-                tuning,
-                "Automatic: maximum groups",
-                String.valueOf(original.optInt("group_count", 5)),
-                false);
-    groupSize.setInputType(InputType.TYPE_CLASS_NUMBER);
-    groupCount.setInputType(InputType.TYPE_CLASS_NUMBER);
-    text(
-        tuning,
-        "Automatic mode tests all candidates concurrently before connecting. Excess healthy"
-            + " resolvers stay as spares. A final group can contain fewer members. Health and group"
-            + " membership are refreshed while connected.");
-    EditText candidatePool =
+    EditText members =
         field(
-            groupTools,
-            "Additional candidate / spare resolvers, one per line",
-            joinArray(original.optJSONArray("resolver_pool")),
+            paths,
+            "IP addresses or IP:port · up to 100",
+            android.text.TextUtils.join("\n", addresses),
             true);
-    LinearLayout board = new LinearLayout(this);
-    board.setOrientation(LinearLayout.VERTICAL);
-    groupTools.addView(board);
-    ArrayList<ArrayList<String>> boardGroups = parseGroupText(members.getText().toString());
-    ArrayList<String> standby = new ArrayList<>();
-    for (String token : candidatePool.getText().toString().split("[\\s,]+"))
-      if (!token.trim().isEmpty()) standby.add(token);
-    text(groupTools, "Hold a resolver to drag it into another group or the spare pool.");
-    renderBoard(board, members, candidatePool, boardGroups, standby);
-    button(
-        groupTools,
-        "Refresh cards from text",
-        () -> {
-          boardGroups.clear();
-          boardGroups.addAll(parseGroupText(members.getText().toString()));
-          standby.clear();
-          for (String token : candidatePool.getText().toString().split("[\\s,]+"))
-            if (!token.trim().isEmpty()) standby.add(token);
-          renderBoard(board, members, candidatePool, boardGroups, standby);
-        });
-    button(
-        groupTools,
-        "Add empty group to board",
-        () -> {
-          boardGroups.add(new ArrayList<>());
-          renderBoard(board, members, candidatePool, boardGroups, standby);
-        });
+    text(paths, "Separate addresses with spaces, commas or new lines.").setTextColor(Ui.MUTED);
     button(
         page,
         "Save server",
@@ -856,23 +779,10 @@ public final class MainActivity extends Activity {
             p.put("client_id", client.getText().toString().trim());
             p.put("key", key.getText().toString());
             cleanTransport(p);
-            p.put("automatic_groups", automatic.isChecked());
-            p.put("group_size", Integer.parseInt(groupSize.getText().toString()));
-            p.put("group_count", Integer.parseInt(groupCount.getText().toString()));
-            JSONArray pool = new JSONArray();
-            for (String token : candidatePool.getText().toString().split("[\\s,]+"))
-              if (!token.trim().isEmpty()) pool.put(token);
-            p.put("resolver_pool", pool);
-            JSONArray newGroups = new JSONArray();
-            int gi = 1;
-            for (String line : members.getText().toString().split("\\n")) {
-              if (line.trim().isEmpty()) continue;
-              JSONArray resolvers = new JSONArray();
-              for (String r : line.trim().split("[\\s,]+")) resolvers.put(r);
-              newGroups.put(
-                  new JSONObject().put("name", "Group " + gi++).put("resolvers", resolvers));
-            }
-            p.put("groups", newGroups);
+            Set<String> pool = new LinkedHashSet<>();
+            for (String token : members.getText().toString().split("[\\s,]+"))
+              if (!token.isEmpty()) pool.add(Mobile.normalizeResolver(token));
+            p.put("resolver_pool", new JSONArray(pool));
             Mobile.validate(p.toString());
             if (index >= 0) profiles.put(index, p);
             else {
@@ -888,98 +798,6 @@ public final class MainActivity extends Activity {
     button(page, "Cancel", this::servers);
   }
 
-  private String joinArray(JSONArray a) {
-    ArrayList<String> list = new ArrayList<>();
-    for (int i = 0; a != null && i < a.length(); i++) list.add(a.optString(i));
-    return android.text.TextUtils.join("\n", list);
-  }
-
-  private ArrayList<ArrayList<String>> parseGroupText(String input) {
-    ArrayList<ArrayList<String>> out = new ArrayList<>();
-    for (String line : input.split("\n")) {
-      if (line.trim().isEmpty()) continue;
-      ArrayList<String> g = new ArrayList<>();
-      for (String token : line.trim().split("[\\s,]+")) if (!token.trim().isEmpty()) g.add(token);
-      out.add(g);
-    }
-    return out;
-  }
-
-  private void renderBoard(
-      LinearLayout board,
-      EditText members,
-      EditText pool,
-      ArrayList<ArrayList<String>> groups,
-      ArrayList<String> standby) {
-    board.removeAllViews();
-    for (int index = -1; index < groups.size(); index++) {
-      final int destination = index;
-      LinearLayout box = new LinearLayout(this);
-      box.setOrientation(LinearLayout.VERTICAL);
-      box.setPadding(dp(8), dp(8), dp(8), dp(12));
-      box.setBackground(Ui.shape(this, index < 0 ? Ui.BG : Ui.SOFT, 14, 0));
-      LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-      params.setMargins(0, dp(6), 0, dp(6));
-      board.addView(box, params);
-      text(box, index < 0 ? "Spare / unassigned pool" : "Group " + (index + 1));
-      ArrayList<String> list = index < 0 ? standby : groups.get(index);
-      for (String resolver : new ArrayList<>(list)) {
-        String measured = "";
-        try {
-          JSONObject h =
-              new JSONObject(getSharedPreferences("latency", 0).getString(resolver, "{}"));
-          if (h.has("healthy"))
-            measured =
-                h.optBoolean("healthy")
-                    ? String.format(java.util.Locale.ROOT, " · %.1f ms", h.optDouble("rtt_ms", 0))
-                    : " · not working";
-        } catch (Exception ignored) {
-        }
-        TextView card = text(box, resolver + measured);
-        card.setBackground(Ui.ripple(this, Ui.SURFACE, 10, Ui.LINE));
-        card.setPadding(dp(12), dp(12), dp(12), dp(12));
-        card.setOnLongClickListener(
-            v -> {
-              v.startDragAndDrop(
-                  ClipData.newPlainText("resolver", resolver),
-                  new View.DragShadowBuilder(v),
-                  resolver,
-                  0);
-              return true;
-            });
-      }
-      box.setOnDragListener(
-          (v, event) -> {
-            switch (event.getAction()) {
-              case DragEvent.ACTION_DRAG_STARTED:
-                return event.getLocalState() instanceof String;
-              case DragEvent.ACTION_DRAG_ENTERED:
-                v.setAlpha(.6f);
-                return true;
-              case DragEvent.ACTION_DRAG_EXITED:
-              case DragEvent.ACTION_DRAG_ENDED:
-                v.setAlpha(1f);
-                return true;
-              case DragEvent.ACTION_DROP:
-                String resolver = (String) event.getLocalState();
-                standby.remove(resolver);
-                for (ArrayList<String> g : groups) g.remove(resolver);
-                if (destination < 0) standby.add(resolver);
-                else groups.get(destination).add(resolver);
-                StringBuilder b = new StringBuilder();
-                for (ArrayList<String> g : groups)
-                  if (!g.isEmpty()) b.append(android.text.TextUtils.join(", ", g)).append("\n");
-                members.setText(b.toString());
-                pool.setText(android.text.TextUtils.join("\n", standby));
-                renderBoard(board, members, pool, groups, standby);
-                return true;
-              default:
-                return true;
-            }
-          });
-    }
-  }
-
   private void toast(String message) {
     Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
   }
@@ -990,22 +808,33 @@ public final class MainActivity extends Activity {
     toast("Copied");
   }
 
-  private LinkedHashSet<String> profileEndpoints() {
-    LinkedHashSet<String> out = new LinkedHashSet<>();
-    if (profile() == null) return out;
-    JSONArray groups = profile().optJSONArray("groups");
-    for (int i = 0; groups != null && i < groups.length(); i++) {
-      JSONArray rs = groups.optJSONObject(i).optJSONArray("resolvers");
-      for (int j = 0; rs != null && j < rs.length(); j++) out.add(rs.optString(j));
-    }
-    JSONArray pool = profile().optJSONArray("resolver_pool");
-    for (int i = 0; pool != null && i < pool.length(); i++) out.add(pool.optString(i));
-    LinkedHashSet<String> normalized = new LinkedHashSet<>();
-    for (String endpoint : out)
-      try {
-        normalized.add(Mobile.normalizeResolver(endpoint));
-      } catch (Exception ignored) {
+  // Preserve order, including candidates from the old spare list. Endpoint
+  // validation and canonicalization happen at the native profile boundary.
+  static Set<String> resolverAddresses(JSONObject p) throws JSONException {
+    Set<String> out = new LinkedHashSet<>();
+    if (!p.isNull("groups")) {
+      JSONArray groups = p.getJSONArray("groups");
+      for (int i = 0; i < groups.length(); i++) {
+        JSONArray rs = groups.getJSONObject(i).getJSONArray("resolvers");
+        for (int j = 0; j < rs.length(); j++) out.add(rs.getString(j).trim());
       }
+    }
+    if (!p.isNull("resolver_pool")) {
+      JSONArray pool = p.getJSONArray("resolver_pool");
+      for (int i = 0; i < pool.length(); i++) out.add(pool.getString(i).trim());
+    }
+    return out;
+  }
+
+  private LinkedHashSet<String> profileEndpoints() {
+    LinkedHashSet<String> normalized = new LinkedHashSet<>();
+    if (profile() == null) return normalized;
+    try {
+      for (String endpoint : resolverAddresses(profile()))
+        normalized.add(Mobile.normalizeResolver(endpoint));
+    } catch (Exception e) {
+      error("Unable to read saved resolvers");
+    }
     return normalized;
   }
 
@@ -1648,30 +1477,22 @@ public final class MainActivity extends Activity {
                 ScannerService.export(
                     this, txtFilter.isChecked(), nsFilter.isChecked(), true, 10000);
             JSONObject p = new JSONObject(profile().toString());
-            JSONArray groups = p.getJSONArray("groups");
-            Set<String> existing = new HashSet<>();
-            for (int i = 0; i < groups.length(); i++) {
-              JSONArray a = groups.getJSONObject(i).getJSONArray("resolvers");
-              for (int j = 0; j < a.length(); j++) existing.add(a.getString(j));
-            }
+            cleanTransport(p);
+            Set<String> existing = new LinkedHashSet<>();
+            for (String endpoint : resolverAddresses(p))
+              existing.add(Mobile.normalizeResolver(endpoint));
             int added = 0;
             for (String ip : s.split("\n")) {
-              if (ip.trim().isEmpty() || existing.contains(ip) || existing.contains(ip + ":53"))
-                continue;
               if (existing.size() >= 100) break;
-              groups.put(
-                  new JSONObject()
-                      .put("name", "Scanned " + (groups.length() + 1))
-                      .put("resolvers", new JSONArray().put(ip)));
-              existing.add(ip);
-              added++;
+              if (!ip.trim().isEmpty() && existing.add(Mobile.normalizeResolver(ip))) added++;
             }
+            p.put("resolver_pool", new JSONArray(existing));
             Mobile.validate(p.toString());
             profiles.put(selected, p);
             save();
             Toast.makeText(
                     this,
-                    "Added " + added + " resolvers. Edit server to regroup.",
+                    "Added " + added + " resolvers. Pairing is automatic.",
                     Toast.LENGTH_LONG)
                 .show();
           } catch (Exception e) {

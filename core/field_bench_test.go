@@ -18,13 +18,17 @@ import (
 )
 
 // Exercise the Android SOCKS path without touching any external resolver.
-// Every test uses the same 38 delay/loss profiles. These are synthetic inputs,
-// not an attribution of failures to providers seen in a field capture.
+// These inputs are synthetic. The optional burst fixture uses 42 paths
+// by repeating the first four delay/loss profiles with distinct random draws.
 func BenchmarkRev4Field(b *testing.B) {
+	count := len(cellularPaths)
+	if os.Getenv("MULTIDNS_FIELD_BURST") == "1" {
+		count = 42
+	}
 	for _, size := range []int{1, 2} {
-		b.Run(fmt.Sprintf("%dx%d", 38/size, size), func(b *testing.B) {
+		b.Run(fmt.Sprintf("%dx%d", count/size, size), func(b *testing.B) {
 			for range b.N {
-				benchmarkField(b, size)
+				benchmarkField(b, size, count)
 			}
 		})
 	}
@@ -59,7 +63,7 @@ func (fieldBridgeDialer) DialContext(ctx context.Context, network, address strin
 	return conn, nil
 }
 
-func benchmarkField(b *testing.B, group int) {
+func benchmarkField(b *testing.B, group, pathCount int) {
 	p := rev4TestProfile()
 	p.Domain = "t.field.test"
 	p.Groups = nil
@@ -71,15 +75,17 @@ func benchmarkField(b *testing.B, group int) {
 	defer cancel()
 	go server.Cleanup(ctx)
 	handover := os.Getenv("MULTIDNS_FIELD_HANDOVER") == "1"
-	stress := handover || os.Getenv("MULTIDNS_FIELD_CELLULAR") == "1"
+	burst := os.Getenv("MULTIDNS_FIELD_BURST") == "1"
+	stress := handover || os.Getenv("MULTIDNS_FIELD_CELLULAR") == "1" || burst
 	var shared atomic.Int64
 	var congested atomic.Uint64
-	for i := range 38 {
+	var started atomic.Int64
+	for i := range pathCount {
 		var count atomic.Uint64
 		addr := testDNS(b, dns.HandlerFunc(func(w dns.ResponseWriter, m *dns.Msg) {
 			n := count.Add(1)
 			// An optional shared access link with finite buffering. It is
-			// common to all 38 synthetic paths and observes outstanding
+			// common to all synthetic paths and observes outstanding
 			// large requests, independent of the client's admission logic.
 			if handover && len(m.Question[0].Name) > 170 {
 				outstanding := shared.Add(1)
@@ -90,6 +96,18 @@ func benchmarkField(b *testing.B, group int) {
 						return
 					}
 					time.Sleep(25 * time.Millisecond)
+				}
+			}
+			if burst && len(m.Question[0].Name) > 170 {
+				at := time.Now().UnixMilli()
+				started.CompareAndSwap(0, at)
+				// Apply two short common stalls to every synthetic path.
+				elapsed := at - started.Load()
+				if elapsed < 140 || (elapsed >= 4700 && elapsed < 4980) {
+					if (n+uint64(i))%8 == 0 {
+						return
+					}
+					time.Sleep(40 * time.Millisecond)
 				}
 			}
 			if stress {
@@ -244,6 +262,7 @@ func benchmarkField(b *testing.B, group int) {
 		stop := make(chan struct{})
 		echoDone := make(chan error, 1)
 		var times []float64
+		var maxPending int64
 		go func() {
 			<-start
 			for {
@@ -268,6 +287,7 @@ func benchmarkField(b *testing.B, group int) {
 					echoDone <- fmt.Errorf("echo mismatch")
 					return
 				}
+				maxPending = max(maxPending, c.proxyUploadPending.Load())
 				times = append(times, float64(time.Since(at).Microseconds())/1000)
 				time.Sleep(40 * time.Millisecond)
 			}
@@ -284,6 +304,10 @@ func benchmarkField(b *testing.B, group int) {
 		}
 		elapsed := time.Since(at)
 		if phase == "up" {
+			c.adaptiveMu.Lock()
+			b.ReportMetric(float64(c.writeOffer.cuts), "up-cuts")
+			b.ReportMetric(float64(c.writeOffer.recoveries), "up-recovers")
+			c.adaptiveMu.Unlock()
 			b.ReportMetric(float64(tailBytes.Load())/1024, "up-tail-KiB")
 			b.ReportMetric(float64(elapsed.Nanoseconds()-tailStart.Load())/1e6, "up-tail-ms")
 		}
@@ -291,6 +315,9 @@ func benchmarkField(b *testing.B, group int) {
 		after := c.Stats()
 		if err := <-echoDone; err != nil {
 			b.Fatal(err)
+		}
+		if phase == "up" {
+			b.ReportMetric(float64(maxPending)/1024, "up-peak-KiB")
 		}
 		for _, conn := range conns {
 			conn.Close()
@@ -382,7 +409,7 @@ var cellularPaths = [38][5]int{
 }
 
 func fieldCellularReply(server *Server, i int, n uint64, w dns.ResponseWriter, m *dns.Msg) {
-	cfg := cellularPaths[i]
+	cfg := cellularPaths[i%len(cellularPaths)]
 	k := n*0x9E3779B97F4A7C15 + uint64(i+1)*0xBF58476D1CE4E5B9
 	k = (k ^ (k >> 30)) * 0xBF58476D1CE4E5B9
 	k = (k ^ (k >> 27)) * 0x94D049BB133111EB

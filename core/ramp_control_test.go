@@ -212,3 +212,66 @@ func TestRev4SharedDelayOwnsBackoff(t *testing.T) {
 		t.Fatal("new samples or counters lost")
 	}
 }
+
+func TestRev4CellularRecoveryRequiresDemonstratedCapacity(t *testing.T) {
+	var paths [8]pathState
+	start := time.Unix(1000, 0)
+	epoch := func(g *cellularOffer, ms, used, losses, delay int) {
+		for i := range 251 {
+			now := start.Add(time.Duration(ms)*time.Millisecond + time.Duration(i)*500*time.Microsecond)
+			g.observe(now, now.Add(-time.Duration(delay)*time.Millisecond), &paths[i%8], i < losses, used, 810)
+		}
+	}
+	var g cellularOffer
+	epoch(&g, 0, 750, 0, 55)
+	epoch(&g, 150, 700, 0, 55)
+	epoch(&g, 300, 740, 0, 55)
+	if g.proven != 700 {
+		t.Fatal("peak was treated as sustainable", g)
+	}
+	epoch(&g, 450, 750, 20, 55)
+	if g.limit != 500 || g.cuts != 1 {
+		t.Fatal("loss response was weakened", g)
+	}
+	for _, test := range []struct {
+		name                      string
+		delay, used, losses, want int
+	}{
+		{"prompt", 55, 490, 0, 562},
+		{"late", 105, 490, 0, 500},
+		{"idle", 55, 320, 0, 500},
+		{"renewed loss", 55, 490, 4, 500},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := g
+			for i := range 3 {
+				epoch(&f, 650+i*175, test.used, test.losses, test.delay)
+			}
+			if f.limit != test.want {
+				t.Fatal("unexpected recovery", f)
+			}
+		})
+	}
+	near := g
+	near.proven = 510
+	for i := range 3 {
+		epoch(&near, 650+i*175, 490, 0, 55)
+	}
+	if near.limit != 510 {
+		t.Fatal("overshot previous capacity", near)
+	}
+	epoch(&g, 1100, 500, 18, 55)
+	if g.proven != 0 || g.limit != 405 {
+		t.Fatal("second burst kept old capacity", g)
+	}
+	for i := range 3 {
+		epoch(&g, 1300+i*175, 400, 0, 55)
+	}
+	if g.limit != 405 {
+		t.Fatal("accelerated growth after second burst", g)
+	}
+	g.onDelayCut(start.Add(2 * time.Second))
+	if g.proven != 0 || g.clean != 0 || g.limit != 0 {
+		t.Fatal("delay cut kept recovery history", g)
+	}
+}

@@ -58,9 +58,9 @@ func ParseImportLink(link string) (Profile, error) {
 		Key:             l.Key,
 		Name:            l.Name,
 		DefaultAction:   "tunnel",
-		Groups:          []Group{{Name: "Server", Resolvers: append([]string(nil), l.Resolvers...)}},
+		Pool:            l.Resolvers,
 	}
-	if err := p.Validate(); err != nil {
+	if err := p.validateInput(); err != nil {
 		return Profile{}, err
 	}
 	return p, nil

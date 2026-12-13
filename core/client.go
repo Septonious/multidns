@@ -67,6 +67,7 @@ type Client struct {
 	rev4RetryAt                                 time.Time
 	diagnostics                                 atomic.Bool
 	started                                     time.Time
+	firstPathUS, sweepUS, connectedUS           atomic.Int64
 	leasedData, leasedReads, leasedWrites       int
 	bulkWrites                                  int
 	writeGuard                                  transmitGuard
@@ -189,7 +190,13 @@ func NewClientContext(parent context.Context, p Profile, protector Protector) (*
 	}
 	c.groups = append([]Group(nil), p.Groups...)
 	c.health = map[string]*ResolverHealth{}
-	if p.Automatic {
+	switch {
+	case p.Automatic && p.ProtocolVersion == 4:
+		if err := c.startDiscovery(); err != nil {
+			c.Close()
+			return nil, err
+		}
+	case p.Automatic:
 		ctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
 		c.TestLatency(ctx, nil)
 		cancel()
@@ -201,8 +208,8 @@ func NewClientContext(parent context.Context, p Profile, protector Protector) (*
 			c.Close()
 			return nil, fmt.Errorf("no healthy resolvers passed startup checks")
 		}
-	}
-	if p.Adaptive || p.Automatic {
+		go c.maintain()
+	case p.Adaptive:
 		go c.maintain()
 	}
 	if p.ProtocolVersion == 4 {
@@ -245,6 +252,9 @@ func (c *Client) StatsJSON() string {
 	}
 	b, _ := json.Marshal(struct {
 		Stats
+		FirstPathMS         float64            `json:"first_resolver_ms,omitempty"`
+		SweepMS             float64            `json:"initial_sweep_ms,omitempty"`
+		ConnectedMS         float64            `json:"first_probe_ms,omitempty"`
 		Bearer              string             `json:"bearer,omitempty"`
 		Groups              []Group            `json:"groups"`
 		Resolvers           []ResolverHealth   `json:"resolvers"`
@@ -263,7 +273,9 @@ func (c *Client) StatsJSON() string {
 		ReorderMS           float64            `json:"tx_reorder_wait_ms,omitempty"`
 		InvalidDetail       invalidReplyStats  `json:"invalid_reply_detail"`
 	}{
-		Stats: c.Stats(), Bearer: c.BearerName(), Groups: c.groupsSnapshot(), Resolvers: c.healthSnapshot(), Spares: spares,
+		FirstPathMS: float64(c.firstPathUS.Load()) / 1000, SweepMS: float64(c.sweepUS.Load()) / 1000,
+		ConnectedMS: float64(c.connectedUS.Load()) / 1000,
+		Stats:       c.Stats(), Bearer: c.BearerName(), Groups: c.groupsSnapshot(), Resolvers: c.healthSnapshot(), Spares: spares,
 		Queued: queued, OldestMS: oldestMS, ReceiveGuard: guard, TransmitGuard: writeGuard,
 		ReceivePacingWaits: rateDelayed[0], TransmitPacingWaits: rateDelayed[1], DirectionLimitMbps: limit, DeliveryPacingWaits: deliveryWaits,
 		TXWaits: c.txWaits.Load(), RXWaits: c.rxWaits.Load(), ReorderWaits: c.reorderWaits.Load(),
@@ -637,6 +649,9 @@ func (c *Client) Probe(ctx context.Context) error {
 	out, e := c.rpc(ctx, frame{Op: opProbe, Data: b}, 0)
 	if e == nil && string(out) != string(b) {
 		e = fmt.Errorf("probe mismatch")
+	}
+	if e == nil && c.Profile.ProtocolVersion == 4 {
+		c.connectedUS.CompareAndSwap(0, time.Since(c.started).Microseconds())
 	}
 	return e
 }

@@ -2,6 +2,7 @@ package org.multidns.app;
 
 import static org.junit.Assert.*;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -47,7 +48,12 @@ public class TrafficMeterTest {
             .put("protocol_version", 4)
             .put("client_id", "12345678")
             .put("default_action", "block")
-            .put("group_size", 2)
+            .put("group_size", 1)
+            .put("group_count", 1)
+            .put("automatic_groups", false)
+            .put("groups", new JSONArray().put(new JSONObject().put("resolvers",
+                new JSONArray().put("192.0.2.1").put("[2001:db8::1]:1053"))))
+            .put("resolver_pool", new JSONArray().put("192.0.2.1").put("192.0.2.2"))
             .put("timeout_ms", 1500)
             .put("latency_target_ms", 30)
             .put("loaded_rtt_limit_ms", 500)
@@ -61,7 +67,10 @@ public class TrafficMeterTest {
     assertTrue(profile.getBoolean("adaptive"));
     assertEquals("block", profile.getString("default_action"));
     assertEquals("12345678", profile.getString("client_id"));
-    assertEquals(2, profile.getInt("group_size"));
+    for (String field : new String[] {"groups", "group_count", "group_size", "automatic_groups"})
+      assertFalse(profile.has(field));
+    assertEquals("192.0.2.1,[2001:db8::1]:1053,192.0.2.2",
+        android.text.TextUtils.join(",", MainActivity.resolverAddresses(profile)));
     assertEquals(4, profile.getInt("protocol_version"));
   }
 }

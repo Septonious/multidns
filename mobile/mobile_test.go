@@ -107,3 +107,30 @@ func TestStopCancelsLatencyTest(t *testing.T) {
 		t.Fatal("latency test ignored cancellation")
 	}
 }
+
+func TestRev4GroupMigrationAndLink(t *testing.T) {
+	p, err := mobileProfile(`{"protocol_version":4,"domain":"t.test","client_id":"12345678","key":"00112233445566778899aabbccddeeff","group_count":1,"group_size":1,"automatic_groups":false,"groups":[{"resolvers":["192.0.2.1","2001:db8::1"]}],"resolver_pool":["192.0.2.1:53","[2001:0db8::1]:53","192.0.2.1:5353"]}`)
+	if err != nil || !p.Automatic || p.GroupCount != 2 || len(p.Pool) != 3 {
+		t.Fatal("wrong resolver pool", err)
+	}
+	link, err := core.BuildImportLink(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := ProfileFromLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal([]byte(data), &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"groups", "group_size", "group_count", "automatic_groups"} {
+		if _, ok := fields[field]; ok {
+			t.Errorf("link retained %s", field)
+		}
+	}
+	if string(fields["resolver_pool"]) != `["192.0.2.1:53","[2001:db8::1]:53","192.0.2.1:5353"]` || Validate(data) != nil {
+		t.Fatal("link lost resolver addresses")
+	}
+}

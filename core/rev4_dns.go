@@ -13,7 +13,7 @@ import (
 
 // This identifies the build. The Rev4.2 wire version and authenticated
 // envelope are unchanged. See docs/REV4_RC_4.2.4_RC6.md for field testing.
-const TransportVersion = "4.2.4-rc6"
+const TransportVersion = "4.2.4-rc7"
 
 // Upload (opWrite) frames omit the selective-ACK and carry rev4RPCBase bytes of
 // header. Frames that acknowledge the download direction (opRead and the control

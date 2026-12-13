@@ -187,6 +187,11 @@ public class AppUiTest {
     edit.setAccessible(true);
     edit.invoke(activity, 0);
     render(activity, "editor", 360, 800);
+    View editor = (View) get(activity, "root");
+    assertNotNull(findText(editor, "IP addresses or IP:port · up to 100"));
+    assertNotNull(findText(editor, android.text.TextUtils.join("\n", MainActivity.resolverAddresses(profile()))));
+    assertNull(findText(editor, "Group settings"));
+    assertNull(findText(editor, "Organize resolvers"));
     TunnelService.state = "Connected";
     TunnelService.instance = new TunnelService();
     JSONArray live = new JSONArray();

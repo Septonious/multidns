@@ -1,9 +1,10 @@
-# MultiDNS 4.2.4-rc6
+# MultiDNS 4.2.4-rc7
 
 This field candidate targets Android ARM64 and Linux amd64. It keeps the
 Rev4.2 wire format and existing Rev4 credentials. The app and packaged server
 accept Rev4 only. Existing 4.2.3 Rev4 servers can remain in place.
 
+[RC7 automatic pairing and cellular test results](docs/REV4_RC_4.2.4_RC7.md) ·
 [RC6 upload queues, measurement and integration](docs/REV4_RC_4.2.4_RC6.md) ·
 [RC5 upload ramp and field plan](docs/REV4_RC_4.2.4_RC5.md) ·
 [RC4 cellular uploads and field plan](docs/REV4_RC_4.2.4_RC4.md) ·
@@ -60,9 +61,13 @@ service is active and an authenticated client probe succeeds.
 ## Client
 
 Use an eight-digit UID and the server-issued 32-character hexadecimal
-credential. Existing V1 profiles require new Rev4 credentials. The profile
-editor preserves routing and group choices. The mobile engine chooses
-transport settings automatically.
+credential. Existing V1 profiles require new Rev4 credentials. The editor
+accepts one list of up to 100 resolver addresses. The client
+pairs reachable resolvers automatically. One may operate alone if the count
+is odd. Older groups and spares are combined into a single list. Routing
+rules and app selections remain in place. Review old spares before connecting
+if some addresses should stay unused. The [example profile](examples/profile.json)
+uses documentation addresses and placeholders.
 
 Split routing applies ordered rules (domain suffix/exact, CIDR, port and
 protocol). The first match wins with `default_action` as fallback. Android

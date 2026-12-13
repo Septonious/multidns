@@ -112,7 +112,7 @@ func (e *Engine) SetNetworkType(kind string) {
 }
 
 func removeManualSettings(fields map[string]json.RawMessage) {
-	for _, name := range []string{"resolver_settings", "window", "latency_target_ms", "loaded_rtt_limit_ms", "timeout_ms", "mode"} {
+	for _, name := range []string{"resolver_settings", "window", "latency_target_ms", "loaded_rtt_limit_ms", "timeout_ms", "mode", "automatic_groups", "group_size", "group_count"} {
 		delete(fields, name)
 	}
 }
@@ -396,6 +396,7 @@ func ProfileFromLink(link string) (string, error) {
 		return "", err
 	}
 	removeManualSettings(fields)
+	delete(fields, "groups") // resolver_pool includes all imported endpoints
 	b, err = json.Marshal(fields)
 	return string(b), err
 }

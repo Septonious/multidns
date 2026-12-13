@@ -123,32 +123,68 @@ func (c *Client) handshakeRev4(ctx context.Context, h *rev4ClientHello) (*rev4Cl
 	if e != nil {
 		return nil, e
 	}
-	// Prefer the active group order, then spares. A failed path is not a
-	// reason to create a different session identity.
-	paths := []string{}
-	seen := map[string]bool{}
-	for _, g := range c.groupsSnapshot() {
-		for _, addr := range g.Resolvers {
-			if !seen[addr] {
-				paths = append(paths, addr)
-				seen[addr] = true
+	// Send one hello first. On a slow path allow one overlapping attempt
+	// using the same authenticated identity. The server caches its welcome.
+	// Re-read the live groups on fallback because discovery is still running.
+	type result struct {
+		addr  string
+		reply pathReply
+	}
+	replies := make(chan result, 2)
+	tried := make(map[string]bool)
+	pool := c.Profile.ResolverPool()
+	next := func() string {
+		for _, g := range c.groupsSnapshot() {
+			for _, addr := range g.Resolvers {
+				if !tried[addr] {
+					return addr
+				}
 			}
 		}
-	}
-	for _, addr := range c.Profile.ResolverPool() {
-		if !seen[addr] {
-			paths = append(paths, addr)
-			seen[addr] = true
+		for _, addr := range pool {
+			if !tried[addr] {
+				return addr
+			}
 		}
+		return ""
 	}
-	for _, addr := range paths {
-		if e = ctx.Err(); e != nil {
-			return nil, e
+	_, delay := c.controlTargets(nil)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	fallback := timer.C
+	parallel, pending := 1, 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		attemptCtx, finish := context.WithTimeout(ctx, time.Duration(2*min(c.Profile.TimeoutMS, 700))*time.Millisecond)
-		a := c.exchangePathDNS(attemptCtx, q, addr, opProbe)
-		finish()
-		if a.err != nil {
+		for pending < parallel {
+			addr := next()
+			if addr == "" {
+				break
+			}
+			tried[addr] = true
+			pending++
+			go func() {
+				attemptCtx, finish := context.WithTimeout(ctx, time.Duration(2*min(c.Profile.TimeoutMS, 700))*time.Millisecond)
+				defer finish()
+				replies <- result{addr, c.exchangePathDNS(attemptCtx, q, addr, opProbe)}
+			}()
+		}
+		if pending == 0 {
+			return nil, fmt.Errorf("no resolver completed the authenticated Rev4 handshake")
+		}
+		var r result
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-fallback:
+			parallel, fallback = 2, nil
+			continue
+		case r = <-replies:
+			pending--
+		}
+		a := r.reply
+		if a.err != nil || a.generation != c.networkChanges.Load() {
 			continue
 		}
 		raw, e := rev4DNSReply(a.message, q.Question[0].Name)
@@ -167,15 +203,11 @@ func (c *Client) handshakeRev4(ctx context.Context, h *rev4ClientHello) (*rev4Cl
 		if e != nil {
 			return nil, e
 		}
-		c.recordTransportSuccess(addr, a)
+		c.recordTransportSuccess(r.addr, a)
 		s := &rev4ClientSession{id: h.hello.Identity, send: send, receive: receive, created: h.created}
 		s.lastReply.Store(time.Now().UnixNano())
 		return s, nil
 	}
-	if e = ctx.Err(); e != nil {
-		return nil, e
-	}
-	return nil, fmt.Errorf("no resolver completed the authenticated Rev4 handshake")
 }
 
 func (c *Client) makeRPC(ctx context.Context, f *frame) (*dns.Msg, *rev4Request, error) {

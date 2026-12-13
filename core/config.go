@@ -69,9 +69,39 @@ func ParseProfile(s string) (Profile, error) {
 	if input.Obfuscation != "" && input.Obfuscation != "none" {
 		return Profile{}, fmt.Errorf("unsupported legacy obfuscation setting")
 	}
-	err := input.Validate()
+	err := input.validateInput()
 	return input.Profile, err
 }
+
+// validateInput is shared by JSON and import links. Rev4 accepts legacy
+// lists as addresses only. The runtime owns group membership and sizing.
+func (p *Profile) validateInput() error {
+	if p.ProtocolVersion == 4 {
+		var pool []string
+		seen := make(map[string]bool)
+		for _, raw := range p.ResolverPool() {
+			addr, err := Endpoint(raw)
+			if err != nil {
+				return err
+			}
+			if !seen[addr] {
+				if len(pool) == 100 {
+					return fmt.Errorf("maximum 100 candidate resolvers")
+				}
+				seen[addr] = true
+				pool = append(pool, addr)
+			}
+		}
+		if len(pool) == 0 {
+			return fmt.Errorf("at least one resolver is required")
+		}
+		p.Automatic, p.Adaptive = true, true
+		p.Pool, p.Groups = pool, nil
+		p.GroupSize, p.GroupCount = 2, (len(pool)+1)/2
+	}
+	return p.Validate()
+}
+
 func (p *Profile) Validate() error {
 	p.Domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(p.Domain)), ".")
 	if p.Domain == "" || len(p.Domain) > 100 {
@@ -244,14 +274,15 @@ func Endpoint(s string) (string, error) {
 	if e != nil {
 		return "", fmt.Errorf("invalid resolver %q; use IP or IP:port", s)
 	}
-	if _, e = netip.ParseAddr(h); e != nil {
+	ip, e := netip.ParseAddr(h)
+	if e != nil {
 		return "", fmt.Errorf("resolver must be an IP address")
 	}
 	port, e := strconv.Atoi(p)
 	if e != nil || port < 1 || port > 65535 {
 		return "", fmt.Errorf("invalid resolver port")
 	}
-	return net.JoinHostPort(h, strconv.Itoa(port)), nil
+	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
 }
 func (p Profile) Route(host string, port int, proto string) string {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
