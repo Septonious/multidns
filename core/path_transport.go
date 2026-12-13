@@ -121,6 +121,7 @@ func (c *Client) recordTransportSuccess(addr string, a pathReply) {
 	if previous != p.preferTCP {
 		p.txRTT, p.txVariance, p.minRTT = 0, 0, 0
 		p.probeFloor = 0
+		p.baselineRetry = time.Time{}
 		p.txChecked = time.Time{}
 		p.nextSend = time.Time{}
 		p.limit = min(p.limit, 8)

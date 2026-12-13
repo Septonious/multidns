@@ -11,6 +11,9 @@ import (
 )
 
 type ResolverHealth struct {
+	TXRTTMS             float64 `json:"tx_rtt_ms,omitempty"`
+	TXVarianceMS        float64 `json:"tx_rtt_variance_ms,omitempty"`
+	TXMinMS             float64 `json:"tx_min_rtt_ms,omitempty"`
 	TXLatePrimaries     uint64  `json:"tx_late_primaries,omitempty"`
 	RXLatePrimaries     uint64  `json:"rx_late_primaries,omitempty"`
 	RXRTTMS             float64 `json:"rx_rtt_ms,omitempty"`
@@ -137,6 +140,7 @@ func (c *Client) healthSnapshot() []ResolverHealth {
 			copy.RXCapacity = c.readLimitLocked(p)
 			copy.RXRTTMS, copy.RXMinRTTMS, copy.ProbeFloorMS = p.rx.rtt, p.rx.minimum, p.probeFloor
 			copy.TXCapacity = p.limit
+			copy.TXRTTMS, copy.TXVarianceMS, copy.TXMinMS = p.txRTT, p.txVariance, p.minRTT
 			if p.preferTCP {
 				copy.TXCapacity = min(copy.TXCapacity, 4)
 			}
@@ -541,7 +545,15 @@ loop:
 		if skipActive {
 			c.adaptiveMu.Lock()
 			h, p := c.health[addr], c.paths[addr]
-			recent := h != nil && h.Healthy && p != nil && time.Since(p.lastSuccess) < 3*time.Second && !(p.preferTCP && !time.Now().Before(p.udpProbeAt))
+			now := time.Now()
+			recent := h != nil && h.Healthy && p != nil && now.Sub(p.lastSuccess) < 3*time.Second && !(p.preferTCP && !now.Before(p.udpProbeAt))
+			// A busy path may have carried data before the first maintenance
+			// pass. Acquire its missing reference once. Rate-limit retries
+			// independently of ordinary inactive-path and TCP health checks.
+			if recent && c.Profile.ProtocolVersion == 4 && c.onCellular() && p.probeFloor == 0 && !now.Before(p.baselineRetry) {
+				p.baselineRetry = now.Add(10 * time.Second)
+				recent = false
+			}
 			c.adaptiveMu.Unlock()
 			if recent {
 				continue

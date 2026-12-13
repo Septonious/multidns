@@ -47,6 +47,7 @@ func (c *Client) ResetSockets() {
 		c.promptWriteAt = time.Time{}
 		for _, p := range c.paths {
 			p.probeFloor = 0
+			p.baselineRetry = time.Time{}
 			p.txDeficit, p.rxDeficit = 0, 0
 			p.outcomeCount, p.outcomePos, p.outcomeLosses = 0, 0, 0
 			p.bulkParked = false

@@ -1,10 +1,11 @@
-# MultiDNS 4.2.4-rc3
+# MultiDNS 4.2.4-rc4
 
 This field candidate updates the Android and Go clients. The existing 4.2.3
 server, profiles and credentials remain compatible. Use the Android artifact
 from this branch's Rev4 qualification run. The repository's historical
 `dist/` directory does not track candidate builds.
 
+[RC4 cellular uploads and field plan](docs/REV4_RC_4.2.4_RC4.md) ·
 [RC3 upload recovery and field plan](docs/REV4_RC_4.2.4_RC3.md) ·
 [RC2 speed tests and field plan](docs/REV4_RC_4.2.4_RC2.md) ·
 [RC1 analysis](docs/REV4_RC_4.2.4.md) ·

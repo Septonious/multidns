@@ -13,7 +13,8 @@ import (
 type pathState struct {
 	txDeficit, rxDeficit                    float64
 	txLate, rxLate                          deliveryRisk
-	probeFloor                              float64 // authenticated, low-load RTT reference in ms
+	probeFloor                              float64 // authenticated RTT reference in ms
+	baselineRetry                           time.Time
 	rx                                      readControl
 	preferTCP                               bool
 	tcpCursor                               uint32

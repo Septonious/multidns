@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,6 +41,7 @@ func TestRev4SpeedBothDirections(t *testing.T) {
 		}
 	})
 	for _, d := range []string{"upload", "download"} {
+		c.SetDiagnostics(d == "upload")
 		before := c.Stats()
 		last := 0
 		ctx, stop := context.WithTimeout(context.Background(), 12*time.Second)
@@ -52,6 +54,14 @@ func TestRev4SpeedBothDirections(t *testing.T) {
 		stop()
 		if result.State != "done" || result.Bytes != 65536 || last != 65536 || result.Mbps <= 0 || result.BaselineMS == 0 || result.Mbps != float64(result.Bytes)*8/1e6/result.Elapsed {
 			t.Fatalf("%s: %+v", d, result)
+		}
+		times := result.CompletionMS
+		if d == "upload" {
+			if len(times) != target.requests || !slices.IsSorted(times) || times[len(times)-1] != int64(result.Elapsed*1000) {
+				t.Fatal("incorrect completion times", times)
+			}
+		} else if times != nil {
+			t.Fatal("recorded timings with diagnostics disabled")
 		}
 		after := c.Stats()
 		if d == "download" && (sent.Load() != 65536 || after.Downloaded-before.Downloaded < 65536) || d == "upload" && (received.Load() != 65536 || after.Uploaded-before.Uploaded < 65536) {

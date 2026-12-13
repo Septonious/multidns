@@ -35,6 +35,8 @@ type SpeedTestResult struct {
 	ProbeCount    int     `json:"loaded_probes"`
 	Missed        int     `json:"missed_probes"`
 	Message       string  `json:"message,omitempty"`
+	// Elapsed milliseconds at each verified chunk, in completion order.
+	CompletionMS []int64 `json:"completion_ms,omitempty"`
 }
 
 type speedTarget struct {
@@ -97,6 +99,7 @@ func (c *Client) measureSpeed(ctx context.Context, direction string, t speedTarg
 	defer stop()
 	detach := context.AfterFunc(c.ctx, stop)
 	defer detach()
+	captureTiming := c.DiagnosticsEnabled()
 	result := SpeedTestResult{Direction: direction, State: "preparing", Start: time.Since(c.started).Seconds(), Total: t.chunk * t.requests}
 	fail := func(message string) SpeedTestResult {
 		result.State, result.Message, result.Mbps = "failed", message, 0
@@ -201,6 +204,14 @@ func (c *Client) measureSpeed(ctx context.Context, direction string, t speedTarg
 		}
 		result.Bytes += t.chunk
 		result.Elapsed = time.Since(start).Seconds()
+		if captureTiming {
+			if c.DiagnosticsEnabled() {
+				result.CompletionMS = append(result.CompletionMS, int64(result.Elapsed*1000))
+			} else {
+				result.CompletionMS = nil
+				captureTiming = false
+			}
+		}
 		result.Mbps = float64(result.Bytes) * 8 / 1e6 / result.Elapsed
 		publish(result)
 	}
