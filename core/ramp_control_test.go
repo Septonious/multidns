@@ -183,3 +183,32 @@ func TestRev4EarlyPathGrowthNeedsCleanBusyCellular(t *testing.T) {
 		})
 	}
 }
+
+func TestRev4SharedDelayOwnsBackoff(t *testing.T) {
+	c := largeCellularClient(t)
+	c.adaptiveMu.Lock()
+	defer c.adaptiveMu.Unlock()
+	start := time.Unix(1000, 0)
+	path := &pathState{probeFloor: 40}
+	c.bulkWrites = 700
+	c.writeOffer = cellularOffer{samples: 200, limit: 500, cuts: 2, last: start}
+	for i := range 260 {
+		now := start.Add(time.Duration(i) * time.Millisecond)
+		c.observeTransmitDelayLocked(path, now, now.Add(-170*time.Millisecond))
+	}
+	if c.writeGuard.cuts != 1 || c.writeOffer.limit != 0 || c.writeOffer.samples != 0 || c.writeOffer.cuts != 2 {
+		t.Fatal("delay and loss cuts stacked", c.writeGuard, c.writeOffer)
+	}
+	for i := range 800 {
+		now := c.writeGuard.lastCut.Add(time.Duration(i+10) * time.Millisecond)
+		c.writeOffer.observe(now, now.Add(-50*time.Millisecond), path, true, 700, 810)
+	}
+	if c.writeOffer.samples != 0 {
+		t.Fatal("old burst survived delay cut")
+	}
+	now := c.writeGuard.lastCut.Add(1200 * time.Millisecond)
+	c.writeOffer.observe(now, now.Add(-50*time.Millisecond), path, false, 700, 810)
+	if c.writeOffer.samples != 1 || c.writeOffer.cuts != 2 {
+		t.Fatal("new samples or counters lost")
+	}
+}

@@ -13,6 +13,13 @@ type cellularOffer struct {
 	limit, cuts, recoveries int
 }
 
+// A shared delay cut already limits all writes. Retire the softer
+// loss response, and do not count delayed outcomes from the same
+// congestion episode towards another cut.
+func (g *cellularOffer) onDelayCut(now time.Time) {
+	*g = cellularOffer{cuts: g.cuts, recoveries: g.recoveries, adjusted: now.Add(time.Second)}
+}
+
 func (g *cellularOffer) current(now time.Time) int {
 	if g.limit == 0 || now.Sub(g.last) >= 2*time.Second {
 		return 0

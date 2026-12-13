@@ -49,7 +49,9 @@ resolver policies. Upload also stayed slower later in the test.
   temporarily reduce new cellular work. The sample must span 125 ms,
   include at least 128 outcomes and have at least 2.5% timeouts under load.
   Recovery needs demand and low loss. Idle state expires after two seconds.
-  The controller leaves in-flight packets and repair traffic alone.
+  A shared delay cut clears the soft loss limit and lets one second of
+  replies drain before collecting new loss evidence. In-flight packets
+  and repair traffic retain their existing handling.
 - Diagnostic snapshots include the bearer and optional transmit guard fields
   `offer_limit`, `offer_cuts` and `offer_recoveries`. The offer limits new
   bulk demand and remains separate from the shared delay guard.
