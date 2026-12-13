@@ -1,7 +1,5 @@
 package core
 
-import "time"
-
 // poolConcurrencyBudget sums each resolver's learned per-path ceiling to size
 // the aggregate upload and read budgets. A resolver qualified by the capability
 // probe (workstream 4) contributes exactly the in-flight it was measured to
@@ -41,22 +39,4 @@ func (c *Client) transmitLimitLocked() int {
 		return hard
 	}
 	return min(hard, c.writeGuard.limit)
-}
-
-// observeTransmitDelayLocked feeds smoothed upload ACK latency into the pool-wide
-// upload guard. Unlike read replies, upload ACKs carry no deliberate server
-// long-poll wait, so no 80 ms discount is applied. The low-load reference is the
-// path's authenticated probe floor, or its observed minimum when no floor exists.
-func (c *Client) observeTransmitDelayLocked(p *pathState, now, sent time.Time) {
-	base := p.probeFloor
-	if base == 0 {
-		base = p.minRTT
-	}
-	if base <= 0 || p.txRTT <= 0 {
-		return
-	}
-	excess := max(0, p.txRTT-base)
-	if c.writeGuard.observe(now, sent, excess, float64(c.Profile.LatencyTargetMS), c.leasedWrites, cap(c.dataSlots)) {
-		c.wakeAdmissionsLocked()
-	}
 }

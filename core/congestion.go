@@ -208,7 +208,6 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 		if c.wideCellularPool() && p.txRTT <= cellularServiceMS && c.stableCellularUpload(p) {
 			c.promptWriteAt = now
 		}
-		c.observeTransmitDelayLocked(p, now, now.Add(-elapsed))
 		// A variance allowance cannot override the absolute loaded-RTT guard.
 		hard := c.writeRTTLimit()
 		if p.txRTT > hard && now.Sub(p.lastCut) > 200*time.Millisecond && !now.Add(-elapsed).Before(p.lastCut) {

@@ -66,7 +66,8 @@ type Client struct {
 	diagnostics                                 atomic.Bool
 	started                                     time.Time
 	leasedData, leasedReads, leasedWrites       int
-	writeGuard                                  receiveGuard
+	bulkWrites                                  int
+	writeGuard                                  transmitGuard
 
 	dataHedges, controlHedges   atomic.Uint64
 	txWaits, rxWaits            atomic.Uint64
@@ -223,7 +224,7 @@ func (c *Client) StatsJSON() string {
 	spares := append([]string(nil), c.spares...)
 	queued := len(c.admissions)
 	guard := c.readGuard.snapshot(c.receiveLimitLocked())
-	writeGuard := c.writeGuard.snapshot(c.transmitLimitLocked())
+	writeGuard := c.writeGuard.snapshot(c.transmitLimitLocked(), c.bulkWrites)
 	rateDelayed := [2]uint64{c.rxPacer.delayed, c.txPacer.delayed}
 	oldestMS := 0.0
 	for _, a := range c.admissions {
@@ -239,22 +240,22 @@ func (c *Client) StatsJSON() string {
 	}
 	b, _ := json.Marshal(struct {
 		Stats
-		Groups              []Group           `json:"groups"`
-		Resolvers           []ResolverHealth  `json:"resolvers"`
-		Spares              []string          `json:"spares"`
-		Queued              int               `json:"admission_queued"`
-		OldestMS            float64           `json:"oldest_admission_ms"`
-		ReceiveGuard        receiveGuardStats `json:"receive_guard"`
-		TransmitGuard       receiveGuardStats `json:"transmit_guard"`
-		ReceivePacingWaits  uint64            `json:"receive_pacing_waits,omitempty"`
-		TransmitPacingWaits uint64            `json:"transmit_pacing_waits,omitempty"`
-		DeliveryPacingWaits uint64            `json:"delivery_pacing_waits,omitempty"`
-		DirectionLimitMbps  int               `json:"direction_limit_mbps,omitempty"`
-		TXWaits             uint64            `json:"tx_waits,omitempty"`
-		RXWaits             uint64            `json:"rx_waits,omitempty"`
-		ReorderWaits        uint64            `json:"tx_reorder_waits,omitempty"`
-		ReorderMS           float64           `json:"tx_reorder_wait_ms,omitempty"`
-		InvalidDetail       invalidReplyStats `json:"invalid_reply_detail"`
+		Groups              []Group            `json:"groups"`
+		Resolvers           []ResolverHealth   `json:"resolvers"`
+		Spares              []string           `json:"spares"`
+		Queued              int                `json:"admission_queued"`
+		OldestMS            float64            `json:"oldest_admission_ms"`
+		ReceiveGuard        receiveGuardStats  `json:"receive_guard"`
+		TransmitGuard       transmitGuardStats `json:"transmit_guard"`
+		ReceivePacingWaits  uint64             `json:"receive_pacing_waits,omitempty"`
+		TransmitPacingWaits uint64             `json:"transmit_pacing_waits,omitempty"`
+		DeliveryPacingWaits uint64             `json:"delivery_pacing_waits,omitempty"`
+		DirectionLimitMbps  int                `json:"direction_limit_mbps,omitempty"`
+		TXWaits             uint64             `json:"tx_waits,omitempty"`
+		RXWaits             uint64             `json:"rx_waits,omitempty"`
+		ReorderWaits        uint64             `json:"tx_reorder_waits,omitempty"`
+		ReorderMS           float64            `json:"tx_reorder_wait_ms,omitempty"`
+		InvalidDetail       invalidReplyStats  `json:"invalid_reply_detail"`
 	}{
 		Stats: c.Stats(), Groups: c.groupsSnapshot(), Resolvers: c.healthSnapshot(), Spares: spares,
 		Queued: queued, OldestMS: oldestMS, ReceiveGuard: guard, TransmitGuard: writeGuard,
@@ -426,7 +427,10 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 				results <- result{e: raceCtx.Err()}
 				return
 			}
-			if (f.Op == opWrite || f.Op == opRead) && !urgentRepair && f.isBulk() {
+			// The ordered head can change while waiting for an ACK. Classify
+			// the exchange once, at dispatch, before that can happen.
+			bulkData := (f.Op == opWrite || f.Op == opRead) && !urgentRepair && f.isBulk()
+			if bulkData {
 				if err := c.paceData(raceCtx, addr, f.Op); err != nil {
 					results <- result{e: err}
 					return
@@ -507,7 +511,10 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 			if err != nil && raceCtx.Err() == nil {
 				c.recordFailure(err)
 			}
-			c.recordEnd(addr, attempt.elapsed, size, f.Op, err, raceCtx.Err() != nil, attempt.generation)
+			c.recordEnd(addr, attempt.elapsed, size, f.Op, err, raceCtx.Err() != nil, exchangeFeedback{
+				generation:  attempt.generation,
+				bulkPrimary: bulkData && index == 0 && !f.Retry && !attempt.fallback,
+			})
 			if err == nil {
 				c.replies.Add(1)
 			}

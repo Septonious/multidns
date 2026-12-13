@@ -78,7 +78,12 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 		if len(block) > 1024 {
 			setActive(true)
 		}
-		window := s.window(opWrite)
+		// Draining ACKs without source bytes cannot dispatch another write.
+		// Avoid taking the pool lock and walking every path in that case.
+		window := 0
+		if len(block) > 0 {
+			window = s.window(opWrite)
+		}
 		for len(block) > 0 && next-completed < window && next-acknowledged < max(64, s.writeLimit) {
 			size := min(s.client.uploadSize, len(block))
 			data := append([]byte(nil), block[:size]...)

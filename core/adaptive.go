@@ -211,7 +211,13 @@ func (c *Client) recordStart(addr string) {
 	h.InFlight++
 	h.Queries++
 }
-func (c *Client) recordEnd(addr string, elapsed time.Duration, size int, op byte, err error, canceled bool, generation ...uint64) {
+
+type exchangeFeedback struct {
+	generation  uint64
+	bulkPrimary bool
+}
+
+func (c *Client) recordEnd(addr string, elapsed time.Duration, size int, op byte, err error, canceled bool, feedback ...exchangeFeedback) {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
 	h := c.health[addr]
@@ -219,7 +225,7 @@ func (c *Client) recordEnd(addr string, elapsed time.Duration, size int, op byte
 		return
 	}
 	h.InFlight = max(0, h.InFlight-1)
-	if canceled || c.Profile.ProtocolVersion == 4 && len(generation) > 0 && generation[0] != c.networkChanges.Load() {
+	if canceled || c.Profile.ProtocolVersion == 4 && len(feedback) > 0 && feedback[0].generation != c.networkChanges.Load() {
 		return
 	}
 	h.Checked = time.Now()
@@ -227,6 +233,9 @@ func (c *Client) recordEnd(addr string, elapsed time.Duration, size int, op byte
 		c.pathLocked(addr).risk(op).observe(h.Checked, err != nil)
 	}
 	c.updateCapacityLocked(addr, size, op, err, elapsed)
+	if op == opWrite && err == nil && size > 0 && len(feedback) > 0 && feedback[0].bulkPrimary && c.Profile.ProtocolVersion == 4 && c.Profile.Adaptive {
+		c.observeTransmitDelayLocked(c.pathLocked(addr), h.Checked, h.Checked.Add(-elapsed))
+	}
 	if err != nil {
 		h.Failures++
 		h.LastError = failureSummary(err)

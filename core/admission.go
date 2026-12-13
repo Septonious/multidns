@@ -388,6 +388,9 @@ func (c *Client) reservePathLocked(addr string, op byte, bulk bool) *pathState {
 		c.leasedReads++
 	} else if op == opWrite {
 		c.leasedWrites++
+		if bulk {
+			c.bulkWrites++
+		}
 	}
 	return p
 }
@@ -403,6 +406,12 @@ func (c *Client) releasePathLocked(p *pathState, op byte, bulk bool) {
 		c.leasedReads--
 	} else if op == opWrite {
 		c.leasedWrites--
+		if bulk {
+			c.bulkWrites--
+			if c.bulkWrites == 0 {
+				c.writeGuard.resetWindow()
+			}
+		}
 	}
 	if p.waiting > 0 {
 		p.signal()

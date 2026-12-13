@@ -114,6 +114,13 @@ func benchmarkField(b *testing.B, group int) {
 	echo := dial(echoTCP(b))
 	defer echo.Close()
 	b.Logf("upload bytes/query %d", c.uploadSize)
+	if os.Getenv("MULTIDNS_FIELD_HANDOFF") == "1" {
+		limits := foregroundHandoff(c, time.Now().Add(-10*time.Second))
+		b.Logf("TX limit after foreground bursts: %v", limits)
+		if limits != [2]int{682, 682} {
+			b.Fatalf("foreground traffic changed upload limit: %v", limits)
+		}
+	}
 	for _, phase := range []string{"down", "up"} {
 		streams := 4
 		if phase == "down" {

@@ -161,7 +161,7 @@ func TestRev4OldNetworkFeedbackDoesNotRestoreDelay(t *testing.T) {
 	c.recordStart(addr)
 	c.ResetSockets()
 	c.recordTransportSuccess(addr, pathReply{network: "udp", generation: generation})
-	c.recordEnd(addr, 500*time.Millisecond, 768, opRead, nil, false, generation)
+	c.recordEnd(addr, 500*time.Millisecond, 768, opRead, nil, false, exchangeFeedback{generation: generation})
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
 	h := c.health[addr]
