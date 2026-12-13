@@ -48,7 +48,8 @@ type Stats struct {
 	Streams    int64  `json:"streams"`
 }
 type Client struct {
-	// Last timely, clean upload ACK, protected by adaptiveMu.
+	// Shared cellular feedback and last prompt upload ACK, protected by adaptiveMu.
+	writeOffer                                  cellularOffer
 	promptWriteAt                               time.Time
 	deliveryMu                                  sync.Mutex
 	delivery                                    directionPacer
@@ -225,6 +226,8 @@ func (c *Client) StatsJSON() string {
 	queued := len(c.admissions)
 	guard := c.readGuard.snapshot(c.receiveLimitLocked())
 	writeGuard := c.writeGuard.snapshot(c.transmitLimitLocked(), c.bulkWrites)
+	writeGuard.OfferLimit = c.writeOffer.current(time.Now())
+	writeGuard.OfferCuts, writeGuard.OfferRecoveries = c.writeOffer.cuts, c.writeOffer.recoveries
 	rateDelayed := [2]uint64{c.rxPacer.delayed, c.txPacer.delayed}
 	oldestMS := 0.0
 	for _, a := range c.admissions {
@@ -240,6 +243,7 @@ func (c *Client) StatsJSON() string {
 	}
 	b, _ := json.Marshal(struct {
 		Stats
+		Bearer              string             `json:"bearer,omitempty"`
 		Groups              []Group            `json:"groups"`
 		Resolvers           []ResolverHealth   `json:"resolvers"`
 		Spares              []string           `json:"spares"`
@@ -257,7 +261,7 @@ func (c *Client) StatsJSON() string {
 		ReorderMS           float64            `json:"tx_reorder_wait_ms,omitempty"`
 		InvalidDetail       invalidReplyStats  `json:"invalid_reply_detail"`
 	}{
-		Stats: c.Stats(), Groups: c.groupsSnapshot(), Resolvers: c.healthSnapshot(), Spares: spares,
+		Stats: c.Stats(), Bearer: c.BearerName(), Groups: c.groupsSnapshot(), Resolvers: c.healthSnapshot(), Spares: spares,
 		Queued: queued, OldestMS: oldestMS, ReceiveGuard: guard, TransmitGuard: writeGuard,
 		ReceivePacingWaits: rateDelayed[0], TransmitPacingWaits: rateDelayed[1], DirectionLimitMbps: limit, DeliveryPacingWaits: deliveryWaits,
 		TXWaits: c.txWaits.Load(), RXWaits: c.rxWaits.Load(), ReorderWaits: c.reorderWaits.Load(),
@@ -506,7 +510,7 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 			}
 			// A tiny WAIT is not evidence that this path can carry large replies.
 			if attempt.fallback && f.Op == opRead && (err != nil || size > 0) {
-				c.recordTCPFallback(addr, err, raceCtx.Err() != nil)
+				c.recordTCPFallback(addr, err, raceCtx.Err() != nil, attempt.generation)
 			}
 			if err != nil && raceCtx.Err() == nil {
 				c.recordFailure(err)
@@ -732,16 +736,28 @@ func (s *Conn) group(seq uint32, op byte) int {
 }
 
 // window scales sustained transfers across independent groups, within the
-// server's 64-chunk reorder/credit limit and the client's shared request budget.
+// peer's negotiated reorder bound and the client's shared request budget.
 func (s *Conn) window(operation ...byte) int {
-	base := s.client.Profile.Window
-	if !s.client.Profile.Adaptive {
-		return base
-	}
 	op := byte(opRead)
 	if len(operation) > 0 {
 		op = operation[0]
 	}
+	return s.transferWindow(op, false)
+}
+
+// A substantial pending write establishes upload demand before the first
+// ordered 4 KiB have returned. Keep it paced and under the same per-flow
+// share as steady-state bulk data. A small interactive write stays small.
+func (s *Conn) queuedUpload(n int) bool {
+	return n >= 4096 && s.client.Profile.ProtocolVersion == 4 && s.client.Profile.Adaptive &&
+		s.writeLimit >= largeUploadWindow && cap(s.client.dataSlots) >= largeUploadWindow
+}
+
+func (s *Conn) transferWindow(op byte, demand bool) int {
+	if !s.client.Profile.Adaptive {
+		return s.client.Profile.Window
+	}
+	base := s.client.Profile.Window
 	capacity := max(1, s.client.dataCapacity(op))
 	peers := 1
 	if op == opWrite {
@@ -764,6 +780,9 @@ func (s *Conn) window(operation ...byte) int {
 		shiftCap = 8
 	}
 	traffic := s.traffic.Load()
+	if demand && op == opWrite {
+		traffic -= min(traffic, s.readBytes.Load())
+	}
 	if op == opRead && s.client.Profile.ProtocolVersion == 4 {
 		// Uploaded bytes do not imply demand for replies. An interactive
 		// response should not start 64 long polls on an upload-only socket.
@@ -776,11 +795,15 @@ func (s *Conn) window(operation ...byte) int {
 	if traffic >= 4096 {
 		desired = min(ceiling, base<<min(shiftCap, int(traffic/4096)))
 	}
+	if demand && op == opWrite {
+		// Start with at most 48 chunks. Each ordered KiB opens another
+		// eight, bounded by the negotiated window and available capacity.
+		desired = max(desired, min(48, base*6)+8*int(min(32, traffic/1024)))
+	}
 	// Share a pool window across active flows, with two refill positions per
 	// flow. Previously every stream independently offered the entire pool budget.
 	share := (capacity+peers-1)/peers + 2
-	return max(1, min(ceiling, min(desired, share)))
-
+	return max(1, min(ceiling, desired, share))
 }
 
 func (s *Conn) opContext(read bool) (context.Context, context.CancelFunc) {
@@ -955,13 +978,14 @@ func (s *Conn) Write(b []byte) (int, error) {
 		index, size int
 		err         error
 	}
-	window := s.window(opWrite)
+	demand := s.queuedUpload(len(b))
+	window := s.transferWindow(opWrite, demand)
 	results := make(chan completion, largeUploadWindow)
 	pending := make(map[int]completion, window)
 	startSeq := s.writeSeq
 	next, acknowledged, completed, offset, total := 0, 0, 0, 0, 0
 	for offset < len(b) || acknowledged < next {
-		window = s.window(opWrite)
+		window = s.transferWindow(opWrite, demand)
 		// A selective ACK frees a worker even when an earlier chunk is still
 		// on a slower path. Retain the independent negotiated reorder bound.
 		for offset < len(b) && next-completed < window && next-acknowledged < max(64, s.writeLimit) {
@@ -974,7 +998,7 @@ func (s *Conn) Write(b []byte) (int, error) {
 			go func() {
 				// Rev4.2 upload frames omit the selective-ACK (download-only, and
 				// carried redundantly on opRead), keeping the RPC header at 7 bytes.
-				f := frame{Op: opWrite, Stream: s.id, Seq: seq, Data: data, Bulk: len(b) > 1024 && s.traffic.Load() >= 4096}
+				f := frame{Op: opWrite, Stream: s.id, Seq: seq, Data: data, Bulk: demand || len(b) > 1024 && s.traffic.Load() >= 4096}
 				if s.client.Profile.ProtocolVersion == 4 && f.Bulk {
 					s.trackWrite(&f)
 				}

@@ -26,10 +26,10 @@ type pathReply struct {
 // DNS answer. TCP connections use the same protection, cancellation and reuse.
 func (c *Client) exchangePathDNS(ctx context.Context, m *dns.Msg, addr string, op byte) pathReply {
 	started := time.Now()
-	generation := c.networkChanges.Load()
 	network := "udp"
 	canary := false
 	c.adaptiveMu.Lock()
+	generation := c.networkChanges.Load()
 	p := c.pathLocked(addr)
 	if p.preferTCP {
 		network = "tcp"
@@ -68,6 +68,11 @@ func (c *Client) exchangePathDNS(ctx context.Context, m *dns.Msg, addr string, o
 	}
 	if network == "udp" && a.err != nil && ctx.Err() == nil && c.ctx.Err() == nil {
 		c.adaptiveMu.Lock()
+		if c.Profile.ProtocolVersion == 4 && generation != c.networkChanges.Load() {
+			c.adaptiveMu.Unlock()
+			a.started, a.generation = started, generation
+			return a
+		}
 		p.udpFailures++
 		fallback := canary || op == opProbe || p.udpFailures >= 2 && time.Since(p.udpSuccess) > 2*time.Second
 		if h := c.health[addr]; h != nil {

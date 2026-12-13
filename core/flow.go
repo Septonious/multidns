@@ -94,12 +94,15 @@ func (c *Client) forgetReader(stream uint32) {
 
 // Failed TCP fallback is directional. A tiny health probe or successful upload
 // must not immediately put a broken large-reply path back into download use.
-func (c *Client) recordTCPFallback(addr string, err error, canceled bool) {
+func (c *Client) recordTCPFallback(addr string, err error, canceled bool, generation uint64) {
 	if !c.Profile.Adaptive || canceled {
 		return
 	}
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
+	if c.Profile.ProtocolVersion == 4 && generation != c.networkChanges.Load() {
+		return
+	}
 	if h := c.health[addr]; h != nil && err != nil {
 		h.TCPFallbackFailures++
 	}

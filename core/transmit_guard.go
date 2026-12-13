@@ -19,6 +19,9 @@ type transmitGuard struct {
 
 type transmitGuardStats struct {
 	receiveGuardStats
+	OfferLimit      int `json:"offer_limit,omitempty"`
+	OfferCuts       int `json:"offer_cuts,omitempty"`
+	OfferRecoveries int `json:"offer_recoveries,omitempty"`
 	DrainingWindows int `json:"draining_windows,omitempty"`
 	BulkInFlight    int `json:"bulk_in_flight"`
 	LastCutFrom     int `json:"last_cut_from,omitempty"`

@@ -51,11 +51,28 @@ func benchmarkField(b *testing.B, group int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	go server.Cleanup(ctx)
-	stress := os.Getenv("MULTIDNS_FIELD_CELLULAR") == "1"
+	handover := os.Getenv("MULTIDNS_FIELD_HANDOVER") == "1"
+	stress := handover || os.Getenv("MULTIDNS_FIELD_CELLULAR") == "1"
+	var shared atomic.Int64
+	var congested atomic.Uint64
 	for i := range 38 {
 		var count atomic.Uint64
 		addr := testDNS(b, dns.HandlerFunc(func(w dns.ResponseWriter, m *dns.Msg) {
 			n := count.Add(1)
+			// An optional shared access link with finite buffering. It is
+			// common to all 38 synthetic paths and observes outstanding
+			// large requests, independent of the client's admission logic.
+			if handover && len(m.Question[0].Name) > 170 {
+				outstanding := shared.Add(1)
+				defer shared.Add(-1)
+				if outstanding > 540 {
+					congested.Add(1)
+					if n%12 == 0 {
+						return
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+			}
 			if stress {
 				fieldCellularReply(server, i, n, w, m)
 				return
@@ -91,7 +108,23 @@ func benchmarkField(b *testing.B, group int) {
 		b.Fatal(err)
 	}
 	defer c.Close()
-	c.SetBearer("cellular")
+	if handover {
+		// Start on a different network with uneven previously earned
+		// capacities. No public traffic or resolver addresses are used.
+		c.SetBearer("wifi")
+		c.adaptiveMu.Lock()
+		for i, addr := range p.ResolverPool() {
+			c.pathLocked(addr).limit = [...]int{56, 20, 6, 4}[i%4]
+		}
+		c.adaptiveMu.Unlock()
+		c.SetBearer("cellular")
+		c.ResetSockets()
+		b.Logf("post-switch write capacity %d", c.dataCapacity(opWrite))
+	} else if os.Getenv("MULTIDNS_FIELD_WIFI") == "1" {
+		c.SetBearer("wifi")
+	} else {
+		c.SetBearer("cellular")
+	}
 	c.TestLatency(ctx, nil)
 	socks, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -216,6 +249,7 @@ func benchmarkField(b *testing.B, group int) {
 			}
 		}()
 		before := c.Stats()
+		congested.Store(0)
 		at = time.Now()
 		close(start)
 		for range streams * 2 {
@@ -238,13 +272,27 @@ func benchmarkField(b *testing.B, group int) {
 			b.Fatalf("%s bytes %d rate %.2f samples %d", phase, received.Load(), mbps, len(times))
 		}
 		var rates []float64
-		// Omit the first second of ramp-up and the partial final second.
-		// Keep every other second, even a complete stall.
-		for sec := 1; sec < min(len(bins), int(elapsed/time.Second)); sec++ {
+		// Count from the first byte offered, including startup and stalls.
+		// The overall score above also includes the partial final second.
+		for sec := 0; sec < min(len(bins), int(elapsed/time.Second)); sec++ {
 			rates = append(rates, float64(bins[sec].Load())*8e-6)
 		}
 		if len(rates) > 0 {
-			b.Logf("%s full seconds after startup (Mbps) %.2f", phase, rates)
+			b.Logf("%s full seconds from start (Mbps) %.2f", phase, rates)
+			if phase == "up" {
+				for _, horizon := range []int{1, 3, 6} {
+					if len(rates) >= horizon {
+						var sum float64
+						for _, v := range rates[:horizon] {
+							sum += v
+						}
+						b.ReportMetric(sum/float64(horizon), fmt.Sprintf("up-first-%ds-Mbps", horizon))
+					}
+				}
+				if handover {
+					b.Logf("large requests above shared threshold %d", congested.Load())
+				}
+			}
 		}
 		jitter := 0.0
 		for i := 1; i < len(times); i++ {
@@ -263,7 +311,7 @@ func benchmarkField(b *testing.B, group int) {
 // 4.2.3 upload intervals. The first two columns are smoothed RTT and variation
 // in milliseconds. The last three are write loss, DNS error and empty response
 // probabilities in basis points. Independent draws approximate the observations.
-// There is no model of carrier-wide contention or correlated loss.
+// The optional handover fixture adds shared contention separately.
 var cellularPaths = [38][5]int{
 	{84, 5, 113, 0, 0},
 	{99, 20, 957, 60, 0},

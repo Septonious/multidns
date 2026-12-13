@@ -135,8 +135,13 @@ func (c *Client) dataCapacity(op byte) int {
 			capacity = min(capacity, c.receiveLimitLocked())
 		} else {
 			capacity = min(capacity, c.transmitLimitLocked())
-			if c.wideCellularPool() && now.Sub(c.promptWriteAt) < time.Second {
-				capacity = min(capacity, c.cellularWriteFlight())
+			if c.wideCellularPool() {
+				if now.Sub(c.promptWriteAt) < time.Second {
+					capacity = min(capacity, c.cellularWriteFlight())
+				}
+				if offer := c.writeOffer.current(now); offer > 0 {
+					capacity = min(capacity, offer)
+				}
 			}
 		}
 	}

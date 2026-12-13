@@ -89,7 +89,7 @@ func TestFailedDownloadFallbackDoesNotDisableUploadOrReviveOnProbe(t *testing.T)
 	defer c.Close()
 	addr := p.Groups[0].Resolvers[0]
 	c.recordStart(addr)
-	c.recordTCPFallback(addr, errors.New("TCP refused"), false)
+	c.recordTCPFallback(addr, errors.New("TCP refused"), false, c.networkChanges.Load())
 	c.recordEnd(addr, 40*time.Millisecond, 0, opProbe, nil, false)
 	c.adaptiveMu.Lock()
 	if c.pathAvailableLocked(addr, opRead, true) {
@@ -103,7 +103,7 @@ func TestFailedDownloadFallbackDoesNotDisableUploadOrReviveOnProbe(t *testing.T)
 		t.Error("cooldown did not allow a recovery read")
 	}
 	c.adaptiveMu.Unlock()
-	c.recordTCPFallback(addr, nil, false)
+	c.recordTCPFallback(addr, nil, false, c.networkChanges.Load())
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
 	if c.pathLocked(addr).readFailures != 0 || !c.pathLocked(addr).readRetryAt.IsZero() {

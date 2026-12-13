@@ -48,14 +48,16 @@ type pathState struct {
 	baselineAt                               time.Time
 }
 
+func (c *Client) initialWriteLimit(addr string) int {
+	return min(c.pathCeiling(addr), max(2, min(8, c.Profile.Window)))
+}
 func (c *Client) pathLocked(addr string) *pathState {
 	if c.paths == nil {
 		c.paths = make(map[string]*pathState)
 	}
 	p := c.paths[addr]
 	if p == nil {
-		p = &pathState{limit: min(8, c.Profile.Window), wake: make(chan struct{})}
-		p.limit = min(c.pathCeiling(addr), max(2, p.limit))
+		p = &pathState{limit: c.initialWriteLimit(addr), wake: make(chan struct{})}
 		p.rx.limit = min(8, max(2, c.Profile.Window))
 		c.paths[addr] = p
 	}
@@ -116,7 +118,7 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 	if size <= 0 && err == nil {
 		// WAIT is not a congestion sample, but it can cautiously restore the
 		// startup floor when real queued work is starved after an old loss cut.
-		startup := min(c.pathCeiling(addr), max(2, min(8, c.Profile.Window)))
+		startup := c.initialWriteLimit(addr)
 		if (c.Profile.ProtocolVersion != 4 || op == opWrite) && (p.waiting > 0 || len(c.admissions) > 0) && p.limit < startup && now.Sub(p.lastCut) > time.Second && now.Sub(p.lastIdleGrowth) > 500*time.Millisecond {
 			p.limit++
 			p.recoveries++
@@ -246,12 +248,17 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 		return
 	}
 	p.successes++
-	// Grow faster only when busy paths have a sustained run of prompt ACKs.
-	// Keep the tighter startup rule below the steady-state window.
+	// A busy, clean path can earn its first few credits before a full
+	// history is available. The normal loss and delay cuts above still win.
 	round := p.limit
-	if c.stableCellularUpload(p) && p.flight-p.reads >= p.limit/2 {
-		round = max(4, (round+1)/2)
-		if c.wideCellularPool() && p.limit < 40 && p.outcomeLosses == 0 {
+	if p.flight-p.reads >= p.limit/2 {
+		if c.stableCellularUpload(p) {
+			round = max(4, (round+1)/2)
+			if c.wideCellularPool() && p.limit < 40 && p.outcomeLosses == 0 {
+				round = max(4, (p.limit+3)/4)
+			}
+		} else if c.wideCellularPool() && p.bulk > 0 && p.limit < 20 && p.outcomeCount >= 8 && p.outcomeCount < 64 &&
+			p.outcomeLosses == 0 && p.lastCut.IsZero() && p.txRTT <= cellularServiceMS && p.txLate.score(now) < .02 && c.promptUpload(p) {
 			round = max(4, (p.limit+3)/4)
 		}
 	}
@@ -377,7 +384,11 @@ func (c *Client) pathBulkParkedLocked(p *pathState) bool {
 func (c *Client) stableCellularUpload(p *pathState) bool {
 	return c.Profile.ProtocolVersion == 4 && c.onCellular() &&
 		p.outcomeCount >= 64 && p.outcomeLosses*100 <= 2*p.outcomeCount &&
-		p.txRTT > 0 && p.minRTT > 0 && p.txRTT <= p.minRTT+float64(c.Profile.LatencyTargetMS) &&
+		c.promptUpload(p)
+}
+
+func (c *Client) promptUpload(p *pathState) bool {
+	return p.txRTT > 0 && p.minRTT > 0 && p.txRTT <= p.minRTT+float64(c.Profile.LatencyTargetMS) &&
 		p.txRTT < c.writeRTTLimit() && !p.preferTCP
 }
 

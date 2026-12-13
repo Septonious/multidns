@@ -53,12 +53,15 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 	var total int64
 	startSeq := s.writeSeq
 	next, acknowledged, completed := 0, 0, 0
-	active := false
+	active, demand := false, false
 	setActive := func(on bool) {
 		if active == on {
 			return
 		}
 		active = on
+		if !on {
+			demand = false
+		}
 		if on {
 			s.client.activeUploads.Add(1)
 		} else {
@@ -82,7 +85,7 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 		// Avoid taking the pool lock and walking every path in that case.
 		window := 0
 		if len(block) > 0 {
-			window = s.window(opWrite)
+			window = s.transferWindow(opWrite, demand)
 		}
 		for len(block) > 0 && next-completed < window && next-acknowledged < max(64, s.writeLimit) {
 			size := min(s.client.uploadSize, len(block))
@@ -91,7 +94,7 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 			index, seq := next, s.writeSeq
 			next++
 			s.writeSeq++
-			bulk := active && s.traffic.Load() >= 4096
+			bulk := active && (demand || s.traffic.Load() >= 4096)
 			go func() {
 				// opWrite carries no selective-ACK in Rev4.2: it only ever acked the
 				// download direction, which the continuous opRead flow already covers,
@@ -133,6 +136,7 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 			pending[result.index] = result
 		case result := <-input:
 			block, sourceErr = result.b, result.e
+			demand = demand || s.queuedUpload(len(block))
 			if len(block) > 0 {
 				s.notifyActivity()
 			}

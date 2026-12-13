@@ -45,7 +45,21 @@ func (c *Client) ResetSockets() {
 		c.readGuard = receiveGuard{}
 		c.writeGuard = transmitGuard{}
 		c.promptWriteAt = time.Time{}
-		for _, p := range c.paths {
+		c.writeOffer = cellularOffer{}
+		for addr, p := range c.paths {
+			// Path limits are learned on one access network. Leave pending
+			// leases and session counters intact while they drain, but do
+			// not spend the previous network's window on the new route.
+			p.limit = c.initialWriteLimit(addr)
+			p.successes, p.delaySamples, p.lossBurst = 0, 0, 0
+			p.lastCut, p.lastLoss, p.lastIdleGrowth = time.Time{}, time.Time{}, time.Time{}
+			p.lastCutMild = false
+			p.rx = readControl{limit: min(8, max(2, c.Profile.Window)), lossCuts: p.rx.lossCuts, delayCuts: p.rx.delayCuts}
+			p.retryAt, p.readRetryAt = time.Time{}, time.Time{}
+			p.probeFailures, p.readFailures = 0, 0
+			p.failureSince, p.lastSuccess = time.Time{}, time.Time{}
+			p.udpSuccess, p.udpProbeAt, p.udpFailures = time.Time{}, time.Time{}, 0
+			p.preferTCP = false
 			p.probeFloor = 0
 			p.baselineRetry = time.Time{}
 			p.txDeficit, p.rxDeficit = 0, 0
@@ -53,13 +67,12 @@ func (c *Client) ResetSockets() {
 			p.bulkParked = false
 			p.lastIssue = time.Time{}
 			p.txLate, p.rxLate = deliveryRisk{}, deliveryRisk{}
-			p.rx.minimum, p.rx.rtt, p.rx.variance = 0, 0, 0
-			p.rx.checked, p.rx.baselineAt, p.rx.nextSend = time.Time{}, time.Time{}, time.Time{}
 			p.txRTT, p.txVariance, p.minRTT = 0, 0, 0
 			p.txChecked, p.baselineAt, p.lastFailure, p.nextSend = time.Time{}, time.Time{}, time.Time{}, time.Time{}
 		}
 		for _, h := range c.health {
 			h.RTTMS, h.RTTVarianceMS, h.MinRTTMS = 0, 0, 0
+			h.UploadRate, h.DownloadRate, h.Goodput, h.Failures = 0, 0, 0, 0
 		}
 		c.wakeAdmissionsLocked()
 		c.adaptiveMu.Unlock()
