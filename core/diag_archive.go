@@ -19,8 +19,9 @@ const DiagArchiveSchema = 2
 // DiagSample is one timestamped diagnostics snapshot. Snapshot holds the raw
 // StatsJSON captured at TMS milliseconds into the recording.
 type DiagSample struct {
-	TMS      int64           `json:"t_ms"`
-	Snapshot json.RawMessage `json:"snapshot"`
+	TMS       int64             `json:"t_ms"`
+	Snapshot  json.RawMessage   `json:"snapshot"`
+	Transport []TransportSample `json:"transport,omitempty"`
 }
 
 // DiagnosticsRecorder keeps a bounded, time-ordered ring of StatsJSON snapshots
@@ -32,6 +33,7 @@ type DiagnosticsRecorder struct {
 	start   time.Time
 	limit   int
 	samples []DiagSample
+	pending []TransportSample
 }
 
 // NewDiagnosticsRecorder returns a recorder that retains at most capacity
@@ -51,7 +53,8 @@ func (r *DiagnosticsRecorder) Record(snapshot string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.samples = append(r.samples, DiagSample{TMS: time.Since(r.start).Milliseconds(), Snapshot: json.RawMessage(snapshot)})
+	r.samples = append(r.samples, DiagSample{TMS: time.Since(r.start).Milliseconds(), Snapshot: json.RawMessage(snapshot), Transport: r.pending})
+	r.pending = nil
 	if len(r.samples) > r.limit {
 		r.samples = append(r.samples[:0], r.samples[len(r.samples)-r.limit:]...)
 	}
@@ -199,6 +202,8 @@ type diagResolverRow struct {
 }
 
 type diagFinal struct {
+	DownloadLimitMbps  int               `json:"download_limit_mbps"`
+	UploadLimitMbps    int               `json:"upload_limit_mbps"`
 	SessionSeconds     float64           `json:"session_seconds"`
 	DataBudget         int               `json:"data_budget"`
 	DataInFlight       int               `json:"data_in_flight"`
@@ -238,6 +243,9 @@ func buildDiagSummary(man diagManifest, f diagFinal) string {
 	fmt.Fprintf(&b, "resolvers        %d configured, %d reporting\n", man.Profile.ResolverCount, len(f.Resolvers))
 	fmt.Fprintf(&b, "timeline samples %d\n\n", man.TimelineSamples)
 
+	if f.DownloadLimitMbps > 0 && f.UploadLimitMbps > 0 {
+		fmt.Fprintf(&b, "Limits at export (Mbps)    %d down · %d up\n", f.DownloadLimitMbps, f.UploadLimitMbps)
+	}
 	fmt.Fprintf(&b, "Throughput (session average)\n")
 	fmt.Fprintf(&b, "  download       %.2f Mbps (%s)\n", mbps(f.Downloaded, f.SessionSeconds), humanBytes(f.Downloaded))
 	fmt.Fprintf(&b, "  upload         %.2f Mbps (%s)\n", mbps(f.Uploaded, f.SessionSeconds), humanBytes(f.Uploaded))

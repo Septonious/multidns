@@ -72,12 +72,12 @@ type Client struct {
 	bulkWrites                                  int
 	writeGuard                                  transmitGuard
 
-	dataHedges, controlHedges   atomic.Uint64
-	txWaits, rxWaits            atomic.Uint64
-	reorderWaits, reorderWaitUS atomic.Uint64
-	flowCredits                 map[flowKey]*flowCredit
-	activeReaders               map[uint32]time.Time
-	activeUploads               atomic.Int64
+	dataHedges, controlHedges        atomic.Uint64
+	txWaits, rxWaits, limitedReplies atomic.Uint64
+	reorderWaits, reorderWaitUS      atomic.Uint64
+	flowCredits                      map[flowKey]*flowCredit
+	activeReaders                    map[uint32]time.Time
+	activeUploads                    atomic.Int64
 
 	admissionChoice      *admission
 	admissionChoiceAt    time.Time
@@ -237,6 +237,13 @@ func (c *Client) StatsJSON() string {
 	writeGuard := c.writeGuard.snapshot(c.transmitLimitLocked(), c.bulkWrites)
 	writeGuard.OfferLimit = c.writeOffer.current(time.Now())
 	writeGuard.OfferCuts, writeGuard.OfferRecoveries = c.writeOffer.cuts, c.writeOffer.recoveries
+	downLimit, upLimit, limit := 0, 0, 0
+	if c.Profile.ProtocolVersion == 4 {
+		downLimit, upLimit = c.rxPacer.limit(), c.txPacer.limit()
+		if downLimit == upLimit {
+			limit = upLimit
+		}
+	}
 	rateDelayed := [2]uint64{c.rxPacer.delayed, c.txPacer.delayed}
 	oldestMS := 0.0
 	for _, a := range c.admissions {
@@ -246,10 +253,6 @@ func (c *Client) StatsJSON() string {
 	c.deliveryMu.Lock()
 	deliveryWaits := c.delivery.delayed
 	c.deliveryMu.Unlock()
-	limit := 0
-	if c.Profile.ProtocolVersion == 4 {
-		limit = directionBytesPerSecond * 8 / 1_000_000
-	}
 	b, _ := json.Marshal(struct {
 		Stats
 		FirstPathMS         float64            `json:"first_resolver_ms,omitempty"`
@@ -266,6 +269,8 @@ func (c *Client) StatsJSON() string {
 		ReceivePacingWaits  uint64             `json:"receive_pacing_waits,omitempty"`
 		TransmitPacingWaits uint64             `json:"transmit_pacing_waits,omitempty"`
 		DeliveryPacingWaits uint64             `json:"delivery_pacing_waits,omitempty"`
+		DownloadLimitMbps   int                `json:"download_limit_mbps,omitempty"`
+		UploadLimitMbps     int                `json:"upload_limit_mbps,omitempty"`
 		DirectionLimitMbps  int                `json:"direction_limit_mbps,omitempty"`
 		TXWaits             uint64             `json:"tx_waits,omitempty"`
 		RXWaits             uint64             `json:"rx_waits,omitempty"`
@@ -277,7 +282,7 @@ func (c *Client) StatsJSON() string {
 		ConnectedMS: float64(c.connectedUS.Load()) / 1000,
 		Stats:       c.Stats(), Bearer: c.BearerName(), Groups: c.groupsSnapshot(), Resolvers: c.healthSnapshot(), Spares: spares,
 		Queued: queued, OldestMS: oldestMS, ReceiveGuard: guard, TransmitGuard: writeGuard,
-		ReceivePacingWaits: rateDelayed[0], TransmitPacingWaits: rateDelayed[1], DirectionLimitMbps: limit, DeliveryPacingWaits: deliveryWaits,
+		ReceivePacingWaits: rateDelayed[0], TransmitPacingWaits: rateDelayed[1], DirectionLimitMbps: limit, DownloadLimitMbps: downLimit, UploadLimitMbps: upLimit, DeliveryPacingWaits: deliveryWaits,
 		TXWaits: c.txWaits.Load(), RXWaits: c.rxWaits.Load(), ReorderWaits: c.reorderWaits.Load(),
 		ReorderMS: float64(c.reorderWaitUS.Load()) / 1000, InvalidDetail: c.invalidReplyStats(),
 	})
@@ -518,7 +523,7 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 			if err == nil && f.Op == opRead && bytes > size {
 				c.adaptiveMu.Lock()
 				c.rxPacer.refill(time.Now())
-				c.rxPacer.bytes = min(directionBurst, c.rxPacer.bytes+float64(bytes-size))
+				c.rxPacer.bytes = min(c.rxPacer.burst(), c.rxPacer.bytes+float64(bytes-size))
 				c.wakeAdmissionsLocked()
 				c.adaptiveMu.Unlock()
 			}
@@ -835,6 +840,33 @@ func (s *Conn) opContext(read bool) (context.Context, context.CancelFunc) {
 	}
 	return context.WithDeadline(s.ctx, d)
 }
+
+// progressWindow is local to prefetch. An upload stream may receive a
+// long series of short progress messages. Lifetime byte totals alone would
+// eventually solicit 64 future chunks after every such message.
+type progressWindow struct {
+	lastWrite uint32
+	small     int
+}
+
+func (w *progressWindow) delivered(n, chunk int, writes uint32) {
+	// Restore full read-ahead on the first substantial reply, including
+	// when an upload stream switches to downloading a response body.
+	if n*2 >= chunk || n == 0 || writes == w.lastWrite {
+		w.small = 0
+	} else {
+		w.small = min(3, w.small+1)
+	}
+	w.lastWrite = writes
+}
+
+func (w *progressWindow) bound(window uint32) uint32 {
+	if w.small >= 3 {
+		return min(window, 2)
+	}
+	return window
+}
+
 func (s *Conn) prefetch() {
 	defer close(s.reads)
 	type completion struct {
@@ -846,6 +878,7 @@ func (s *Conn) prefetch() {
 	active := make(map[uint32]bool, 64)
 	waiting := make(map[uint32]uint32, 64)
 	delivered, window := uint32(0), uint32(1)
+	var progress progressWindow
 	launch := func(seq, epoch uint32) {
 		active[seq] = true
 		go func() {
@@ -881,7 +914,8 @@ func (s *Conn) prefetch() {
 		if window > 1 {
 			window = uint32(s.window())
 		}
-		for seq := delivered; seq-delivered < window && seq-s.readSeq.Load() < 64; seq++ {
+		ahead := progress.bound(window)
+		for seq := delivered; seq-delivered < ahead && seq-s.readSeq.Load() < 64; seq++ {
 			if active[seq] {
 				continue
 			}
@@ -919,6 +953,12 @@ func (s *Conn) prefetch() {
 			case s.reads <- result:
 			case <-s.ctx.Done():
 				return
+			}
+			if s.client.Profile.ProtocolVersion == 4 && s.client.Profile.Adaptive {
+				progress.delivered(len(result.b), s.readSize, s.writeHead.Load())
+				if progress.bound(window) < window && s.client.diagnostics.Load() {
+					s.client.limitedReplies.Add(1)
+				}
 			}
 			delete(pending, delivered)
 			delete(waiting, delivered)

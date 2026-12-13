@@ -32,7 +32,7 @@ jobs:
       - run: go vet -mod=readonly ./...
       - name: Qualify directional pacing and the download-to-upload handoff
         if: startsWith(github.ref_name, 'transport-rev4-4.')
-        run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4DirectionalHandoff$' -benchtime=1x -count=1 -timeout=90s -v
+        run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4(DirectionalHandoff|AsymmetricLimits)$' -benchtime=1x -count=1 -timeout=90s -v
       - name: Confirm independent 16 MB HTTPS speed tests over a local Rev4 tunnel
         if: startsWith(github.ref_name, 'transport-rev4-4.')
         run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4SpeedTest$' -benchtime=1x -count=1 -timeout=160s -v
@@ -49,6 +49,14 @@ jobs:
           MULTIDNS_FIELD_HANDOFF: '1'
           GOMAXPROCS: '2'
         run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4Field$' -benchtime=1x -count=1 -timeout=210s -v
+      - name: Verify feedback during uploads across 15 pairs on loopback
+        if: startsWith(github.ref_name, 'transport-rev4-4.')
+        env:
+          MULTIDNS_FIELD_FEEDBACK: '1'
+          MULTIDNS_FIELD_BURST: '1'
+          MULTIDNS_FIELD_LONG: '1'
+          GOMAXPROCS: '2'
+        run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4Field$/^15x2$' -benchtime=1x -count=1 -timeout=120s -v
       - name: Measure upload startup after a network change on a shared loopback link
         if: startsWith(github.ref_name, 'transport-rev4-4.')
         env:

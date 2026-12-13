@@ -21,11 +21,18 @@ import (
 // These inputs are synthetic. The optional burst fixture uses 42 paths
 // by repeating the first four delay/loss profiles with distinct random draws.
 func BenchmarkRev4Field(b *testing.B) {
+	feedback := os.Getenv("MULTIDNS_FIELD_FEEDBACK") == "1"
 	count := len(cellularPaths)
 	if os.Getenv("MULTIDNS_FIELD_BURST") == "1" {
 		count = 42
 	}
+	if feedback {
+		count = 30
+	}
 	for _, size := range []int{1, 2} {
+		if feedback && size == 1 {
+			continue
+		}
 		b.Run(fmt.Sprintf("%dx%d", count/size, size), func(b *testing.B) {
 			for range b.N {
 				benchmarkField(b, size, count)
@@ -140,6 +147,12 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 		g := &p.Groups[len(p.Groups)-1]
 		g.Resolvers = append(g.Resolvers, addr)
 	}
+	feedback := os.Getenv("MULTIDNS_FIELD_FEEDBACK") == "1"
+	if feedback {
+		if err := p.validateInput(); err != nil {
+			b.Fatal(err)
+		}
+	}
 	c, err := NewClient(p, nil)
 	if err != nil {
 		b.Fatal(err)
@@ -162,7 +175,13 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 	} else {
 		c.SetBearer("cellular")
 	}
-	c.TestLatency(ctx, nil)
+	if feedback {
+		if err := c.Probe(ctx); err != nil {
+			b.Fatal(err)
+		}
+	} else {
+		c.TestLatency(ctx, nil)
+	}
 	socks, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		b.Fatal(err)
@@ -203,7 +222,14 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 			n *= 2
 		}
 		start := make(chan struct{})
-		done := make(chan error, 2*streams)
+		// Some upload clients receive many small progress messages. Read
+		// and verify each one on the same connection as its upload.
+		withFeedback := feedback && phase == "up"
+		jobs := 2 * streams
+		if withFeedback {
+			jobs += streams
+		}
+		done := make(chan error, jobs)
 		var received atomic.Int64
 		var writers, tailBytes, tailStart atomic.Int64
 		var at time.Time
@@ -225,6 +251,24 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 			conns = append(conns, from, to)
 			if phase == "down" {
 				from, to = to, from
+			}
+			const reportEvery = 64 << 10
+			if withFeedback {
+				go func() {
+					<-start
+					var report [96]byte
+					for j := 1; j <= n/streams/reportEvery; j++ {
+						if _, err := io.ReadFull(from, report[:]); err != nil {
+							done <- err
+							return
+						}
+						if report[0] != byte(j) {
+							done <- fmt.Errorf("unordered progress message %d", j)
+							return
+						}
+					}
+					done <- nil
+				}()
 			}
 			payload := make([]byte, n/streams)
 			for j := range payload {
@@ -250,6 +294,13 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 					if !bytes.Equal(buf[:], payload[j:j+len(buf)]) {
 						done <- fmt.Errorf("%s byte mismatch at %d", phase, j)
 						return
+					}
+					if withFeedback && (j+len(buf))%reportEvery == 0 {
+						report := [96]byte{byte((j + len(buf)) / reportEvery)}
+						if err := writeFull(to, report[:]); err != nil {
+							done <- err
+							return
+						}
 					}
 					received.Add(int64(len(buf)))
 					if sec := int(time.Since(at) / time.Second); sec < len(bins) {
@@ -296,7 +347,7 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 		congested.Store(0)
 		at = time.Now()
 		close(start)
-		for range streams * 2 {
+		for range jobs {
 			if err := <-done; err != nil {
 				close(stop)
 				b.Fatal(phase, err)
@@ -355,6 +406,9 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 		}
 		jitter /= float64(len(times) - 1)
 		slices.Sort(times)
+		if withFeedback {
+			b.ReportMetric(float64(after.Waits-before.Waits), "up-waits")
+		}
 		b.ReportMetric(mbps, phase+"-Mbps")
 		b.ReportMetric(times[(len(times)-1)*95/100], phase+"-p95-ms")
 		b.ReportMetric(jitter, phase+"-jitter-ms")

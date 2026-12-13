@@ -23,7 +23,7 @@ public final class MainActivity extends Activity {
   private SpeedTestCard speedCard;
   private TextView downValue, upValue, healthValue, trafficValue;
   private Button connectButton, scanControl;
-  private ImageButton resumeScan;
+  private ImageButton resumeScan, settingsButton;
   private final ArrayList<TextView> navLabels = new ArrayList<>();
   private LinearLayout rateSection;
   private final ArrayList<LinearLayout> navItems = new ArrayList<>();
@@ -156,6 +156,7 @@ public final class MainActivity extends Activity {
     TextView version = Ui.label(this, BuildConfig.VERSION_NAME, 12, Ui.MUTED, false);
     version.setContentDescription("Version " + BuildConfig.VERSION_NAME);
     brand.addView(version);
+    settingsButton = iconButton(brand, R.drawable.ic_settings, "Settings", this::settings);
     root.addView(brand);
     scroll = new ScrollView(this);
     scroll.setFillViewport(true);
@@ -302,6 +303,7 @@ public final class MainActivity extends Activity {
   }
 
   private void clear() {
+    settingsButton.setVisibility(View.GONE);
     root.requestFocus();
     ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
         .hideSoftInputFromWindow(root.getWindowToken(), 0);
@@ -516,8 +518,60 @@ public final class MainActivity extends Activity {
         42);
   }
 
+  private EditText limitField(LinearLayout box, String label, int value) {
+    EditText input = field(box, label, Integer.toString(value), false);
+    input.setInputType(InputType.TYPE_CLASS_NUMBER);
+    input.setSelectAllOnFocus(true);
+    return input;
+  }
+
+  private int readLimit(EditText input) {
+    try {
+      int n = Integer.parseInt(input.getText().toString());
+      if (n >= 1 && n <= TunnelService.MAX_LIMIT) return n;
+    } catch (NumberFormatException ignored) {
+      // Empty and overflowing values use the same inline guidance.
+    }
+    input.requestFocus();
+    input.setError("Enter a whole number from 1 to " + TunnelService.MAX_LIMIT);
+    return 0;
+  }
+
+  private void settings() {
+    clear();
+    selectTab(0);
+    editing = true;
+    heading("Settings", "");
+    LinearLayout box =
+        section(page, "Throughput limits",
+            "Set 1–" + TunnelService.MAX_LIMIT + " Mbps per direction across all resolvers. "
+                + "Saving applies immediately and affects all profiles on this device.");
+    EditText down = limitField(box, "Download (Mbps)", TunnelService.downloadLimit(this));
+    EditText up = limitField(box, "Upload (Mbps)", TunnelService.uploadLimit(this));
+    button(box, "Save limits", () -> {
+      int download = readLimit(down);
+      if (download == 0) return;
+      int upload = readLimit(up);
+      if (upload == 0) return;
+      try {
+        TunnelService.setThroughputLimits(this, download, upload);
+        servers();
+        toast("Throughput limits saved");
+      } catch (Exception e) {
+        error(e.getMessage());
+      }
+    });
+    button(box, "Reset fields to " + TunnelService.DEFAULT_LIMIT + " Mbps", () -> {
+      down.setText(Integer.toString(TunnelService.DEFAULT_LIMIT));
+      up.setText(Integer.toString(TunnelService.DEFAULT_LIMIT));
+      down.setError(null);
+      up.setError(null);
+    });
+  }
+
   private void servers() {
     clear();
+    settingsButton.setVisibility(View.VISIBLE);
     selectTab(0);
     LinearLayout hero = card(page);
     dashboard = Ui.label(this, TunnelService.state, 18, Ui.INK, true);

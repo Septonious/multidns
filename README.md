@@ -1,9 +1,14 @@
-# MultiDNS 4.2.4-rc7
+# MultiDNS 4.2.4-rc8
 
 This field candidate targets Android ARM64 and Linux amd64. It keeps the
 Rev4.2 wire format and existing Rev4 credentials. The app and packaged server
 accept Rev4 only. Existing 4.2.3 Rev4 servers can remain in place.
 
+On Android, open **Servers → sliders → Settings** to set download and upload
+limits independently. Each defaults to 15 Mbps across all resolvers. Saving
+applies immediately to all profiles on this device. Both accept 1–100 Mbps.
+
+[RC8 throughput settings and 15-pair field results](docs/REV4_RC_4.2.4_RC8.md) ·
 [RC7 automatic pairing and cellular test results](docs/REV4_RC_4.2.4_RC7.md) ·
 [RC6 upload queues, measurement and integration](docs/REV4_RC_4.2.4_RC6.md) ·
 [RC5 upload ramp and field plan](docs/REV4_RC_4.2.4_RC5.md) ·

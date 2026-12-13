@@ -173,6 +173,44 @@ public class AppUiTest {
   }
 
   @Test
+  public void throughputSettings() throws Exception {
+    RuntimeEnvironment.setQualifiers("w320dp-h740dp-mdpi");
+    var controller = Robolectric.buildActivity(MainActivity.class).setup();
+    MainActivity a = controller.get();
+    try {
+      View root = (View) get(a, "root");
+      View settings = (View) get(a, "settingsButton");
+      assertEquals(View.VISIBLE, settings.getVisibility());
+      settings.performClick();
+      render(a, "settings", 320, 740);
+      android.widget.EditText down = (android.widget.EditText) findText(root, "15");
+      assertNotNull(down);
+      down.setText("25");
+      android.widget.EditText up = (android.widget.EditText) findText(root, "15");
+      for (String invalid : new String[] {"", "0", "101", "99999999999"}) {
+        up.setText(invalid);
+        findText(root, "Save limits").performClick();
+        assertNotNull(up.getError());
+        assertEquals(15, TunnelService.downloadLimit(a));
+      }
+      up.setText("7");
+      findText(root, "Save limits").performClick();
+      assertEquals(25, TunnelService.downloadLimit(a));
+      assertEquals(7, TunnelService.uploadLimit(a));
+      settings.performClick();
+      assertNotNull(findText(root, "25"));
+      assertNotNull(findText(root, "7"));
+      findText(root, "Reset fields to 15 Mbps").performClick();
+      assertEquals(7, TunnelService.uploadLimit(a));
+      findText(root, "Save limits").performClick();
+      assertEquals(15, TunnelService.downloadLimit(a));
+      assertEquals(15, TunnelService.uploadLimit(a));
+    } finally {
+      controller.pause().stop().destroy();
+    }
+  }
+
+  @Test
   public void screensAt360dp() throws Exception {
     RuntimeEnvironment.setQualifiers("w360dp-h800dp-mdpi");
     var controller = Robolectric.buildActivity(MainActivity.class).setup();

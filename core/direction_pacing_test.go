@@ -73,11 +73,19 @@ func TestRev4ReadsDoNotGrowUploadWindow(t *testing.T) {
 // counting it. Shared receive and upload limits apply across all streams.
 func BenchmarkRev4DirectionalHandoff(b *testing.B) {
 	for range b.N {
-		benchmarkRev4DirectionalHandoff(b)
+		benchmarkRev4DirectionalHandoff(b, DefaultLimitMbps, DefaultLimitMbps, 1<<20)
 	}
 }
 
-func benchmarkRev4DirectionalHandoff(b *testing.B) {
+// Exercise asymmetric limits across all eight active streams. A short
+// transfer keeps this slowest-rate case practical for the packaging gate.
+func BenchmarkRev4AsymmetricLimits(b *testing.B) {
+	for range b.N {
+		benchmarkRev4DirectionalHandoff(b, 2, 1, 1<<16)
+	}
+}
+
+func benchmarkRev4DirectionalHandoff(b *testing.B, downMbps, upMbps, streamBytes int) {
 	const streams = 8
 	server := rev4TestServer(b)
 	p := rev4TestProfile()
@@ -96,6 +104,12 @@ func benchmarkRev4DirectionalHandoff(b *testing.B) {
 	}
 	defer c.Close()
 	c.SetDiagnostics(false)
+	if err := c.SetThroughputLimits(downMbps, upMbps); err != nil {
+		b.Fatal(err)
+	}
+	if os.Getenv("MULTIDNS_HANDOFF_LONG") == "1" {
+		streamBytes *= 2
+	}
 
 	for _, phase := range []struct {
 		name string
@@ -103,10 +117,9 @@ func benchmarkRev4DirectionalHandoff(b *testing.B) {
 	}{
 		{"download", true}, {"upload", false},
 	} {
-		// 8 MiB gives several seconds at the pacing ceiling.
-		streamBytes := 1 << 20
-		if os.Getenv("MULTIDNS_HANDOFF_LONG") == "1" {
-			streamBytes *= 2
+		limit := upMbps
+		if phase.down {
+			limit = downMbps
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -186,7 +199,7 @@ func benchmarkRev4DirectionalHandoff(b *testing.B) {
 		b.Logf("%s %.2f Mbps, %d queries, %d waits, %d errors, final TX credits %d", phase.name, rate,
 			after.Queries-before.Queries, after.Waits-before.Waits,
 			after.InvalidReplies-before.InvalidReplies+after.DNSErrors-before.DNSErrors, c.dataCapacity(opWrite))
-		if (rate > 15.15 && os.Getenv("MULTIDNS_HANDOFF_CONTROL") != "1") || delivered.Load() != uint64(streams*streamBytes) {
+		if (rate > float64(limit)*1.01 && os.Getenv("MULTIDNS_HANDOFF_CONTROL") != "1") || delivered.Load() != uint64(streams*streamBytes) {
 			b.Errorf("%s exceeded pacing ceiling or lost payload: %.2f Mbps, %d bytes", phase.name, rate, delivered.Load())
 		}
 	}

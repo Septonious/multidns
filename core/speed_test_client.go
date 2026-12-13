@@ -94,8 +94,21 @@ func (c *Client) measurementDial(ctx context.Context, addr string) (net.Conn, er
 	return measurementConn{local, s}, nil
 }
 
+// A 16 MB measurement at 1 Mbps takes at least 128 seconds. Budget for
+// the selected direction at test start, with headroom for setup and loss.
+func (c *Client) speedTestTimeout(direction string, total int) time.Duration {
+	c.adaptiveMu.Lock()
+	mbps := c.rxPacer.limit()
+	if direction == "upload" {
+		mbps = c.txPacer.limit()
+	}
+	c.adaptiveMu.Unlock()
+	transfer := time.Duration(total) * time.Second / time.Duration(mbps*bytesPerMbps)
+	return max(60*time.Second, 15*time.Second+transfer*3/2)
+}
+
 func (c *Client) measureSpeed(ctx context.Context, direction string, t speedTarget, publish func(SpeedTestResult)) SpeedTestResult {
-	ctx, stop := context.WithTimeout(ctx, 60*time.Second)
+	ctx, stop := context.WithTimeout(ctx, c.speedTestTimeout(direction, t.chunk*t.requests))
 	defer stop()
 	detach := context.AfterFunc(c.ctx, stop)
 	defer detach()
