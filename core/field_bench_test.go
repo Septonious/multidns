@@ -51,10 +51,15 @@ func benchmarkField(b *testing.B, group int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	go server.Cleanup(ctx)
+	stress := os.Getenv("MULTIDNS_FIELD_CELLULAR") == "1"
 	for i := range 38 {
 		var count atomic.Uint64
 		addr := testDNS(b, dns.HandlerFunc(func(w dns.ResponseWriter, m *dns.Msg) {
 			n := count.Add(1)
+			if stress {
+				fieldCellularReply(server, i, n, w, m)
+				return
+			}
 			// Include faster paths with intermittent drops, and two that return errors.
 			ms := 34 + i*7%49
 			if i < 8 {
@@ -115,7 +120,9 @@ func benchmarkField(b *testing.B, group int) {
 			streams = 8
 		}
 		n := 8 << 20
-		if os.Getenv("MULTIDNS_FIELD_LONG") == "1" {
+		if os.Getenv("MULTIDNS_FIELD_LONG") == "2" {
+			n *= 4
+		} else if os.Getenv("MULTIDNS_FIELD_LONG") == "1" {
 			n *= 2
 		}
 		start := make(chan struct{})
@@ -243,4 +250,76 @@ func benchmarkField(b *testing.B, group int) {
 		b.ReportMetric(jitter, phase+"-jitter-ms")
 		b.Logf("%s %.2f Mbps, %d echoes, median %.1f ms p95 %.1f ms mean adjacent deviation %.1f ms, %d queries %d retries %d timeouts %d hedges %d waits", phase, mbps, len(times), times[len(times)/2], times[(len(times)-1)*95/100], jitter, after.Queries-before.Queries, after.Retries-before.Retries, after.Timeouts-before.Timeouts, after.DataHedges-before.DataHedges, after.Waits-before.Waits)
 	}
+}
+
+// Synthetic cellular stress fixture. Anonymous path parameters derived from
+// 4.2.3 upload intervals. The first two columns are smoothed RTT and variation
+// in milliseconds. The last three are write loss, DNS error and empty response
+// probabilities in basis points. Independent draws approximate the observations.
+// There is no model of carrier-wide contention or correlated loss.
+var cellularPaths = [38][5]int{
+	{84, 5, 113, 0, 0},
+	{99, 20, 957, 60, 0},
+	{58, 4, 48, 1, 0},
+	{65, 5, 42, 0, 0},
+	{65, 5, 33, 0, 0},
+	{68, 8, 47, 0, 0},
+	{103, 23, 58, 89, 0},
+	{70, 6, 59, 0, 0},
+	{39, 8, 1163, 73, 0},
+	{82, 15, 931, 37, 0},
+	{40, 7, 1032, 48, 0},
+	{39, 7, 1207, 65, 0},
+	{86, 16, 1011, 80, 0},
+	{42, 9, 1235, 68, 0},
+	{57, 8, 41, 10, 0},
+	{44, 7, 24, 13, 0},
+	{65, 5, 169, 10, 0},
+	{104, 18, 120, 16, 0},
+	{66, 5, 32, 13, 0},
+	{156, 42, 1860, 0, 0},
+	{46, 10, 165, 30, 321},
+	{43, 10, 159, 56, 264},
+	{81, 15, 361, 417, 0},
+	{149, 21, 0, 0, 0},
+	{53, 10, 524, 10, 0},
+	{68, 9, 460, 0, 0},
+	{49, 8, 19, 15, 0},
+	{63, 14, 326, 0, 0},
+	{77, 17, 353, 9, 0},
+	{73, 17, 30, 26, 0},
+	{45, 8, 12, 325, 0},
+	{139, 21, 104, 0, 0},
+	{57, 5, 52, 4, 0},
+	{78, 20, 23, 7, 0},
+	{50, 7, 930, 21, 0},
+	{84, 19, 34, 38, 0},
+	{98, 8, 121, 14, 0},
+	{47, 8, 2, 282, 0},
+}
+
+func fieldCellularReply(server *Server, i int, n uint64, w dns.ResponseWriter, m *dns.Msg) {
+	cfg := cellularPaths[i]
+	k := n*0x9E3779B97F4A7C15 + uint64(i+1)*0xBF58476D1CE4E5B9
+	k = (k ^ (k >> 30)) * 0xBF58476D1CE4E5B9
+	k = (k ^ (k >> 27)) * 0x94D049BB133111EB
+	k ^= k >> 31
+	ms := max(12, cfg[0]+int(k%uint64(4*cfg[1]+1))-2*cfg[1])
+	// Use DNS question length to separate full writes from short reads and control.
+	odds := int((k >> 25) % 10000)
+	write := len(m.Question[0].Name) > 170
+	if (write && odds < cfg[2]) || (!write && odds < 19) {
+		return
+	}
+	time.Sleep(time.Duration(ms/2) * time.Millisecond)
+	reply := fieldReply{w, time.Duration(ms-ms/2) * time.Millisecond}
+	if write && odds < cfg[2]+cfg[3]+cfg[4] {
+		if odds < cfg[2]+cfg[3] {
+			_ = reply.WriteMsg(new(dns.Msg).SetRcode(m, dns.RcodeServerFailure))
+		} else {
+			_ = reply.WriteMsg(new(dns.Msg).SetReply(m))
+		}
+		return
+	}
+	server.ServeDNS(reply, m)
 }

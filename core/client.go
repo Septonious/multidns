@@ -48,6 +48,8 @@ type Stats struct {
 	Streams    int64  `json:"streams"`
 }
 type Client struct {
+	// Last timely, clean upload ACK, protected by adaptiveMu.
+	promptWriteAt                               time.Time
 	deliveryMu                                  sync.Mutex
 	delivery                                    directionPacer
 	orderedHedges                               int
@@ -351,7 +353,7 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 			if index == 0 && primaryRelease != nil {
 				release = primaryRelease
 			} else if index > 0 && primaryRelease != nil {
-				urgentRepair = c.Profile.ProtocolVersion == 4 && (!f.isBulk() || f.repair != nil && f.repair())
+				urgentRepair = c.Profile.ProtocolVersion == 4 && (!f.isBulk() || f.repair != nil && (f.repair() || c.wideCellularPool()))
 				addr, release, err = c.tryAlternative(targets[0], f.Op, f.Stream, bytes, urgentRepair)
 			} else if err = c.waitDirection(raceCtx, f.Op, bytes, f.isBulk()); err == nil {
 				release, err = c.acquirePath(raceCtx, addr, f.Op)
@@ -1051,7 +1053,7 @@ func (s *Conn) notifyActivity() {
 }
 
 // The head can move while a primary is in flight. A timed-out chunk
-// within one quarter of the peer reorder window can soon block that stream.
+// near the head of the reorder window can soon block that stream.
 // Only its alternate may borrow a bounded repair slot, never a new primary.
 func (s *Conn) trackWrite(f *frame) {
 	seq := f.Seq

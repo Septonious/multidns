@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -228,5 +229,70 @@ func TestRev4DeliveryBackpressurePreservesBytes(t *testing.T) {
 	}
 	if c.delivery.bytes > directionBurst-5 || !c.txPacer.at.IsZero() || !c.rxPacer.at.IsZero() {
 		t.Fatal("delivery reused a request budget")
+	}
+}
+
+func TestRev4WidePoolRequiresFreshACKs(t *testing.T) {
+	var paths []string
+	for i := range 20 {
+		paths = append(paths, fmt.Sprintf("127.0.0.1:%d", 5300+i))
+	}
+	c := fieldClient(t, paths...)
+	c.SetBearer("cellular")
+	for _, addr := range paths {
+		seedLoss(c, addr, 0, 120)
+		c.paths[addr].limit = 64
+	}
+	c.leasedWrites = 900
+	if c.dataCapacity(opWrite) != 1280 || c.hedgeDelay(paths[0], opWrite, true) < 150*time.Millisecond || c.repairLimitLocked(opWrite) != 8 {
+		t.Fatal("slow pool started with a short write deadline or a larger repair reserve")
+	}
+	c.recordStart(paths[1])
+	c.recordEnd(paths[1], 50*time.Millisecond, c.uploadSize, opWrite, nil, false)
+	if c.dataCapacity(opWrite) != c.cellularWriteFlight() || c.hedgeDelay(paths[0], opWrite, true) != 100*time.Millisecond {
+		t.Fatal("timely write ACK did not enable bounded upload scheduling")
+	}
+	if c.repairLimitLocked(opWrite) != 48 || c.repairLimitLocked(opRead) != 8 {
+		t.Fatal("read and write repair bounds changed together")
+	}
+	c.leasedWrites = 320
+	if c.repairLimitLocked(opWrite) != 20 {
+		t.Fatal("write repair reserve did not shrink with demand")
+	}
+	c.leasedWrites = 0
+	c.SetBearer("wifi")
+	if c.dataCapacity(opWrite) != 1280 || c.foregroundReserve(64, opWrite) != 1 {
+		t.Fatal("cellular offer limit changed wifi scheduling")
+	}
+	c.SetBearer("cellular")
+	c.promptWriteAt = time.Now().Add(-2 * time.Second)
+	if c.dataCapacity(opWrite) != 1280 || c.hedgeDelay(paths[0], opWrite, true) < 150*time.Millisecond {
+		t.Fatal("stale upload feedback retained")
+	}
+	c.promptWriteAt = time.Now()
+	c.ResetSockets()
+	if !c.promptWriteAt.IsZero() {
+		t.Fatal("handover retained upload timing")
+	}
+}
+
+func TestRev4InteractiveReadUsesReadFeedback(t *testing.T) {
+	c := fieldClient(t, "127.0.0.1:5301")
+	c.SetBearer("cellular")
+	c.dataSlots = make(chan struct{}, 1024)
+	seedLoss(c, c.groups[0].Resolvers[0], .25, 45)
+	c.adaptiveMu.Lock()
+	defer c.adaptiveMu.Unlock()
+	p := c.paths[c.groups[0].Resolvers[0]]
+	now := time.Now()
+	p.lastIssue = now
+	price := func(op byte) float64 { return c.foregroundCostLocked(p, nil, 45, now, op) }
+	if price(opRead) >= price(opWrite) {
+		t.Fatal("write failures displaced healthy reads")
+	}
+	before := price(opRead)
+	p.rxLate.observe(now, true)
+	if price(opRead) <= before {
+		t.Fatal("read errors were ignored")
 	}
 }

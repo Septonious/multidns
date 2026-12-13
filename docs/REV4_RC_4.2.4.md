@@ -53,9 +53,17 @@ capacity. A single comparison cannot isolate its effect on latency.
   smaller cut for isolated loss and can recover more quickly. Repeated losses,
   queue growth and path limits retain backoff. Wi-Fi keeps its cut and growth
   rules. Upload volume alone cannot expand speculative reads.
-- A delayed write near the ordered head can use the existing pool of eight
-  urgent backup slots. Every attempt consumes directional capacity. The
-  sender keeps the original reorder bound.
+- On large cellular pools with recent low-delay write acknowledgements,
+  the client limits the amount of unique upload work it offers to roughly
+  100 kB across active streams. This corresponds to 80 ms at 10 Mbps. The
+  estimate expires after one second without a qualifying acknowledgement.
+  Bulk writes favor paths likely to complete within that time. The client
+  keeps slower paths eligible and reserves room for interactive requests.
+- A delayed write can use a backup to keep the ordered upload moving.
+  The normal limit is eight concurrent urgent backups. On those large
+  cellular pools it scales with the number of active writes, up to 48.
+  Every attempt consumes directional capacity. The original reorder bound,
+  per-path limits and aggregate budget still apply.
 - The Rev4 client shares a **15 Mbps payload budget in each direction** across
   all streams and groups. This is 1,875,000 bytes/s each with at most 3 ms of
   saved credit. Retries and alternate requests consume the same budgets.
@@ -72,34 +80,53 @@ capacity. A single comparison cannot isolate its effect on latency.
 ## Local comparison
 
 Each run uses one authenticated SOCKS client, 38 loopback DNS endpoints,
-synthetic delay, drops and DNS errors. Eight download streams transfer
-16 MiB in total, then four upload streams transfer 16 MiB. A separate echo
-stream measures latency under load. The table gives whole-phase useful
-rates, the 95th percentile of echo RTT and the mean absolute difference
-between consecutive echo RTTs. Speedtest uses its own jitter metric.
+eight download streams followed by four upload streams, and a separate
+echo stream throughout. This test transfers 32 MiB in each direction and
+checks every byte. Anonymous delay, variation and error frequencies reflect
+the 4.2.3 cellular trace. The model generates independent events. It cannot
+reproduce correlated loss, shared carrier queues or the phone's CPU load.
+
+The table reports whole-phase useful throughput, the 95th percentile of
+echo RTT under load and the mean absolute change between consecutive echo
+RTTs. Speedtest uses its own jitter metric. One run per layout and version
+is insufficient to rank the layouts.
 
 | Client | Groups | Mbps down / up | Echo p95 ms down / up | Echo variation ms down / up |
 |---|---|---:|---:|---:|
-| 4.2.3 | 38 singles | 12.84 / 10.67 | 135.5 / 120.8 | 34.4 / 28.7 |
-| 4.2.4-rc1 | 38 singles | 12.85 / 11.72 | 73.0 / 72.1 | 19.4 / 9.2 |
-| 4.2.4-rc1 | 38 singles | 13.20 / 11.92 | 70.1 / 85.3 | 15.7 / 14.4 |
-| 4.2.3 | 19 pairs | 12.92 / 10.60 | 178.1 / 83.6 | 40.3 / 22.4 |
-| 4.2.4-rc1 | 19 pairs | 12.89 / 11.04 | 68.4 / 92.4 | 16.5 / 15.5 |
-| 4.2.4-rc1 | 19 pairs | 13.11 / 11.55 | 72.4 / 89.4 | 13.5 / 16.4 |
+| 4.2.3 | 38 singles | 14.50 / 6.99 | 82.3 / 90.8 | 16.7 / 18.5 |
+| 4.2.4-rc1 | 38 singles | 14.48 / 10.83 | 59.3 / 99.7 | 11.2 / 20.8 |
+| 4.2.3 | 19 pairs | 14.60 / 7.08 | 87.8 / 92.0 | 18.2 / 18.3 |
+| 4.2.4-rc1 | 19 pairs | 14.25 / 10.68 | 63.0 / 91.0 | 10.4 / 15.8 |
 
-All four candidate runs verified every byte. Complete one-second intervals
-after the first second ranged from 10.16 to 14.97 Mbps down and 10.29 to
-14.06 Mbps up. The paired upload p95 was higher than in the single paired
-baseline run. The local baseline already exceeded 10 Mbps upload. Neither
-these samples nor the loopback model certify cellular performance or
-simultaneous full-duplex throughput.
+Upload retries fell from 1,432 to 222 for singles and from 1,523 to 258 for
+pairs. The candidate sent more backup requests, with roughly 285,000
+queries overall per upload versus 283,000 for the control. For singles,
+upload echo p95 and variation both rose. The paired run improved both
+slightly. Check this tradeoff on the device.
 
-Reproduce on Linux with Go 1.25.3 and two logical processors. For the control,
-copy only `core/field_bench_test.go` to a separate checkout of the checkpoint.
+After excluding the first second and the last partial second, the candidate
+reached 10 Mbps in 41 of 47 full upload seconds and all 34 full download
+seconds. Five upload misses occurred during ramp-up and one at the end.
+The highest one-second download reading was 15.04 Mbps, consistent with the
+3 ms credit allowance and 4 KiB sampling. This is a field candidate.
+Sustained performance on cellular and simultaneous full-duplex rates remain
+unverified.
+
+A second fixture with generic delays and loss moved 16 MiB per direction.
+The candidate measured 12.84/12.37 Mbps for singles and 12.71/12.84 for
+pairs. The corresponding 4.2.3 runs measured 12.84/10.67 and 12.92/10.60.
+In that fixture, upload echo variation with pairs rose from 22.4 to 28.1 ms.
+Check jitter in both layouts during field testing.
+
+Reproduce the 32 MiB comparison on Linux with Go 1.25.3. For the control,
+copy only `core/field_bench_test.go` to a separate checkout of `75b2fed`.
+For the 16 MiB generic fixture use `MULTIDNS_FIELD_LONG=1` and omit
+`MULTIDNS_FIELD_CELLULAR`.
 
 ```sh
-GOMAXPROCS=2 MULTIDNS_FIELD_LONG=1 go test -mod=readonly ./core \
-  -run '^$' -bench '^BenchmarkRev4Field$' -benchtime=1x -count=2 -timeout=210s -v
+GOMAXPROCS=2 MULTIDNS_FIELD_LONG=2 MULTIDNS_FIELD_CELLULAR=1 \
+  go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4Field$' \
+  -benchtime=1x -count=1 -timeout=210s -v
 ```
 
 ## Next field check

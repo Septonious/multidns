@@ -37,6 +37,13 @@ jobs:
         env:
           MULTIDNS_FIELD_LONG: '1'
         run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4Field$' -benchtime=1x -count=1 -timeout=180s -v
+      - name: Exercise mixed cellular delay and loss on loopback
+        if: github.ref_name == 'transport-rev4-4.2.4-rc1'
+        env:
+          MULTIDNS_FIELD_LONG: '2'
+          MULTIDNS_FIELD_CELLULAR: '1'
+          GOMAXPROCS: '2'
+        run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4Field$' -benchtime=1x -count=1 -timeout=210s -v
       - run: |
           for f in deploy/multidns deploy/install-rev4 scripts/test-management.sh; do bash -n "$f"; done
   linux:

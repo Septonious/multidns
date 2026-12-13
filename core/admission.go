@@ -187,6 +187,15 @@ func (c *Client) selectAndLeaseLocked(a *admission) (string, func(), bool) {
 					rtt += float64(next.Sub(now)) / float64(time.Millisecond)
 				}
 			}
+			// Favor paths likely to complete within one upload flight. Retain
+			// positive weight for every eligible path when the fast ones fill.
+			if op == opWrite && c.wideCellularPool() && now.Sub(c.promptWriteAt) < time.Second {
+				if service := rtt + 2*p.txVariance; service > cellularServiceMS {
+					ratio := cellularServiceMS / service
+					cube := ratio * ratio * ratio
+					deliver *= cube * cube
+				}
+			}
 			weight := float64(free) * deliver * deliver / rtt
 			sum += weight
 			*deficit += weight
@@ -255,6 +264,22 @@ func (c *Client) armAdmissionTimerLocked() {
 	c.admissionTimer = timer
 }
 
+// Permit one repair per 16 active writes above the eight-slot baseline.
+// Keep the existing per-path, global and byte limits.
+func (c *Client) repairLimitLocked(op byte) int {
+	if op == opWrite && c.wideCellularPool() && time.Since(c.promptWriteAt) < time.Second {
+		return max(8, min(48, c.leasedWrites/16))
+	}
+	return 8
+}
+
+func (c *Client) foregroundReserve(limit int, op byte) int {
+	if op == opWrite && c.wideCellularPool() {
+		return max(1, min(3, limit/8))
+	}
+	return 1
+}
+
 func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 	return c.pathAvailableAtLocked(addr, op, bulk, time.Now())
 }
@@ -292,14 +317,14 @@ func (c *Client) pathAvailableAtLocked(addr string, op byte, bulk bool, now time
 		}
 	}
 	settings := c.resolverSettings(addr)
-	// Small windows retain all their credits; larger windows keep one position
+	// Small windows retain all their credits; larger windows keep a small reserve
 	// available for a short foreground request.
 	limit := c.sharedPathLimitLocked(p)
 	if p.preferTCP {
 		limit = min(limit, 5)
 	}
 	if bulk && limit > 8 {
-		limit--
+		limit -= c.foregroundReserve(limit, op)
 	}
 	if p.flight >= limit {
 		return false
@@ -322,7 +347,7 @@ func (c *Client) pathAvailableAtLocked(addr string, op byte, bulk bool, now time
 	if c.Profile.ProtocolVersion == 4 {
 		tx := p.limit
 		if bulk && tx > 8 {
-			tx--
+			tx -= c.foregroundReserve(tx, op)
 		}
 		if p.flight-p.reads >= tx {
 			return false
@@ -394,7 +419,7 @@ func (c *Client) tryPath(addr string, op byte, streams ...uint32) (func(), error
 func (c *Client) tryAlternative(primary string, op byte, stream uint32, bytes int, foreground bool) (string, func(), error) {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
-	if foreground && c.orderedHedges >= 8 || !foreground && len(c.admissions) > 0 {
+	if foreground && c.orderedHedges >= c.repairLimitLocked(op) || !foreground && len(c.admissions) > 0 {
 		return "", nil, errPathBusy
 	}
 	pacer := c.directionPacer(op)
@@ -419,6 +444,10 @@ func (c *Client) tryAlternative(primary string, op byte, stream uint32, bytes in
 				}
 			}
 			v := c.foregroundCostLocked(p, c.health[addr], rtt, now, op)
+			// Avoid using the final interactive slot for a backup if possible.
+			if op == opWrite && c.wideCellularPool() && p.limit >= 12 && p.flight >= p.limit-2 {
+				v += 100
+			}
 			if v < cost {
 				best, cost = addr, v
 			}
@@ -625,7 +654,11 @@ func (c *Client) leaseFlowLocked(addr string, op byte, bulk bool, stream uint32,
 // backup. An unreliable but fast resolver stays eligible as a last resort.
 // A recent failure decays with time, so recovered paths can earn traffic.
 func (c *Client) foregroundCostLocked(p *pathState, h *ResolverHealth, rtt float64, now time.Time, op byte) float64 {
-	cost := rtt * (1 + float64(p.flight)/float64(max(1, p.limit)))
+	load := float64(p.flight) / float64(max(1, p.limit))
+	if c.wideCellularPool() && op != opWrite {
+		load *= .2
+	}
+	cost := rtt * (1 + load)
 	if c.Profile.ProtocolVersion != 4 {
 		return cost
 	}
@@ -635,9 +668,14 @@ func (c *Client) foregroundCostLocked(p *pathState, h *ResolverHealth, rtt float
 			cost += 1000
 		}
 	}
-	cost += 600*c.pathRecentLoss(p) + 600*p.risk(op).score(now)
-	if age := now.Sub(p.lastIssue); age < time.Second {
-		cost += 80 * (1 - age.Seconds())
+	cost += 600 * p.risk(op).score(now)
+	// On large cellular pools the write-loss window can be dominated by
+	// long upload questions. Read failures already feed their own risk score.
+	if op != opRead || !c.wideCellularPool() {
+		cost += 600 * c.pathRecentLoss(p)
+		if age := now.Sub(p.lastIssue); age < time.Second {
+			cost += 80 * (1 - age.Seconds())
+		}
 	}
 	if p.preferTCP {
 		cost += 50

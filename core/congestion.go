@@ -205,6 +205,9 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 			p.txVariance = .75*p.txVariance + .25*absFloat(rtt-p.txRTT)
 			p.txRTT = .875*p.txRTT + .125*rtt
 		}
+		if c.wideCellularPool() && p.txRTT <= cellularServiceMS && c.stableCellularUpload(p) {
+			c.promptWriteAt = now
+		}
 		c.observeTransmitDelayLocked(p, now, now.Add(-elapsed))
 		// A variance allowance cannot override the absolute loaded-RTT guard.
 		hard := c.writeRTTLimit()
@@ -243,11 +246,14 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 		return
 	}
 	p.successes++
-	// A full, prompt ACK round on a busy cellular path can earn two
-	// credits. Preserve the existing loss, delay and post-cut guards.
+	// Grow faster only when busy paths have a sustained run of prompt ACKs.
+	// Keep the tighter startup rule below the steady-state window.
 	round := p.limit
 	if c.stableCellularUpload(p) && p.flight-p.reads >= p.limit/2 {
 		round = max(4, (round+1)/2)
+		if c.wideCellularPool() && p.limit < 40 && p.outcomeLosses == 0 {
+			round = max(4, (p.limit+3)/4)
+		}
 	}
 	if p.successes >= round && p.limit < c.pathCeiling(addr) {
 		p.limit++

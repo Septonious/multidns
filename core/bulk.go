@@ -4,6 +4,22 @@ import (
 	"time"
 )
 
+// Limit the amount of unique upload work offered by all streams to about
+// one 80 ms flight at 10 Mbps on large cellular pools. A smaller DNS payload
+// needs more requests for the same flight. Actual admission still requires
+// earned path credits, aggregate capacity, and payload pacing.
+const cellularServiceMS = 75
+
+func (c *Client) wideCellularPool() bool {
+	return c.Profile.ProtocolVersion == 4 && c.onCellular() && cap(c.dataSlots) >= largeUploadWindow
+}
+
+func (c *Client) cellularWriteFlight() int {
+	const bytes = 10_000_000 / 8 * 80 / 1000
+	n := max(1, c.uploadSize)
+	return min(cap(c.dataSlots), (bytes+n-1)/n)
+}
+
 // Payload/time from one exchange is a service rate, not aggregate goodput.
 // Multiply by usable parallelism before distributing unique bulk work. Keep
 // group redundancy as a delayed hedge rather than duplicating every chunk.
@@ -119,6 +135,9 @@ func (c *Client) dataCapacity(op byte) int {
 			capacity = min(capacity, c.receiveLimitLocked())
 		} else {
 			capacity = min(capacity, c.transmitLimitLocked())
+			if c.wideCellularPool() && now.Sub(c.promptWriteAt) < time.Second {
+				capacity = min(capacity, c.cellularWriteFlight())
+			}
 		}
 	}
 	return min(cap(c.dataSlots), capacity)
@@ -144,5 +163,10 @@ func (c *Client) hedgeDelay(addr string, op byte, bulk bool) time.Duration {
 	// that keeps the ordered upload window advancing — without it a dropped chunk
 	// waits a full timeout and head-of-line-stalls the whole flow, collapsing
 	// in-flight. The few percent of duplicate wire buys far more than it costs.
+	// An available low-delay alternative can rescue a late write before
+	// the peer reorder window fills. Keep measured deadlines on slow pools.
+	if op == opWrite && bulk && c.wideCellularPool() && time.Since(c.promptWriteAt) < time.Second {
+		delay = min(100*time.Millisecond, delay)
+	}
 	return min(time.Second, max(20*time.Millisecond, delay))
 }
