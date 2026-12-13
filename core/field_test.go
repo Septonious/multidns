@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func fieldClient(t *testing.T, paths ...string) *Client {
+func fieldClient(t testing.TB, paths ...string) *Client {
 	t.Helper()
 	c, err := NewClient(rev4TestProfile(paths...), nil)
 	if err != nil {
@@ -294,5 +294,67 @@ func TestRev4InteractiveReadUsesReadFeedback(t *testing.T) {
 	p.rxLate.observe(now, true)
 	if price(opRead) <= before {
 		t.Fatal("read errors were ignored")
+	}
+}
+
+func TestRev4ReducedWriteBudgetKeepsRoomForHead(t *testing.T) {
+	const addr = "127.0.0.1:5301"
+	var paths []string
+	for i := range 20 {
+		paths = append(paths, fmt.Sprintf("127.0.0.1:%d", 5301+i))
+	}
+	c := fieldClient(t, paths...)
+	c.SetBearer("cellular")
+	seedLoss(c, addr, 0, 45)
+	c.adaptiveMu.Lock()
+	defer c.adaptiveMu.Unlock()
+	for _, tc := range []struct{ limit, reserve int }{{460, 8}, {64, 2}, {24, 0}} {
+		c.writeGuard.limit = tc.limit
+		c.leasedData = tc.limit - tc.reserve
+		c.leasedWrites = c.leasedData
+		if c.pathAvailableLocked(addr, opWrite, true) || c.pathAvailableLocked(addr, opWrite, false) != (tc.reserve > 0) {
+			t.Fatalf("bad priority at %d", tc.limit)
+		}
+		c.leasedWrites = tc.limit
+		if c.pathAvailableLocked(addr, opWrite, false) {
+			t.Fatal("repair exceeded the guard")
+		}
+		c.leasedWrites = tc.limit - tc.reserve - 1
+		if !c.pathAvailableLocked(addr, opWrite, true) {
+			t.Fatal("unused bulk budget")
+		}
+	}
+}
+
+func TestRev4LocalSlotQueueDoesNotMarkPrimaryLate(t *testing.T) {
+	addr := testDNS(t, rev4TestServer(t))
+	c := fieldClient(t, addr)
+	seedLoss(c, addr, 0, 20)
+	// Block local dispatch long enough for the old backup timer to expire.
+	for range cap(c.slots) {
+		c.slots <- struct{}{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	f := frame{Op: opWrite, Stream: 17, Data: []byte("sample"), Bulk: true}
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = c.race(ctx, f, 0) }()
+	for len(c.dataSlots) == 0 && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("primary did not reach local slots")
+	}
+	time.Sleep(c.hedgeDelay(addr, opWrite, true) + 50*time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cancellation stuck before dispatch")
+	}
+	c.adaptiveMu.Lock()
+	defer c.adaptiveMu.Unlock()
+	if c.health[addr].TXLatePrimaries != 0 || c.queries.Load() != 0 {
+		t.Fatal("local delay recorded as network latency")
 	}
 }

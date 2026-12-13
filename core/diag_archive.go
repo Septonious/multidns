@@ -89,16 +89,17 @@ type diagProfile struct {
 }
 
 type diagManifest struct {
-	Schema           int         `json:"schema_version"`
-	Tool             string      `json:"tool"`
-	ExportedAt       string      `json:"exported_at"`
-	Platform         string      `json:"platform,omitempty"`
-	AppVersion       string      `json:"app_version,omitempty"`
-	TransportVersion string      `json:"transport_version"`
-	Note             string      `json:"note,omitempty"`
-	SessionSeconds   float64     `json:"session_seconds"`
-	TimelineSamples  int         `json:"timeline_samples"`
-	Profile          diagProfile `json:"profile"`
+	SpeedTests       []SpeedTestResult `json:"speed_tests,omitempty"`
+	Schema           int               `json:"schema_version"`
+	Tool             string            `json:"tool"`
+	ExportedAt       string            `json:"exported_at"`
+	Platform         string            `json:"platform,omitempty"`
+	AppVersion       string            `json:"app_version,omitempty"`
+	TransportVersion string            `json:"transport_version"`
+	Note             string            `json:"note,omitempty"`
+	SessionSeconds   float64           `json:"session_seconds"`
+	TimelineSamples  int               `json:"timeline_samples"`
+	Profile          diagProfile       `json:"profile"`
 }
 
 // WriteDiagnosticsArchive writes a self-contained diagnostics archive (a ZIP)
@@ -106,13 +107,14 @@ type diagManifest struct {
 // human-readable summary. The user credential is never included — neither the
 // manifest nor any snapshot serializes Profile.Key. samples may be nil, in
 // which case only the final frame is written.
-func (c *Client) WriteDiagnosticsArchive(w io.Writer, platform, appVersion, note string, samples []DiagSample) error {
+func (c *Client) WriteDiagnosticsArchive(w io.Writer, platform, appVersion, note string, samples []DiagSample, tests ...SpeedTestResult) error {
 	final := c.StatsJSON()
 	var f diagFinal
 	_ = json.Unmarshal([]byte(final), &f)
 
 	resolvers := c.Profile.ResolverPool()
 	man := diagManifest{
+		SpeedTests:       tests,
 		Schema:           DiagArchiveSchema,
 		Tool:             "multidns",
 		ExportedAt:       time.Now().UTC().Format(time.RFC3339),

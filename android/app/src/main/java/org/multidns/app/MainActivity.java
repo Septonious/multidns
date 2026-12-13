@@ -20,6 +20,7 @@ public final class MainActivity extends Activity {
   private int selected = -1;
   private LinearLayout page, root;
   private ScrollView scroll;
+  private SpeedTestCard speedCard;
   private TextView downValue, upValue, healthValue, trafficValue;
   private Button connectButton, scanControl;
   private ImageButton resumeScan;
@@ -321,6 +322,7 @@ public final class MainActivity extends Activity {
     upValue = null;
     healthValue = null;
     trafficValue = null;
+    speedCard = null;
     scanStatus = null;
     scanResults = null;
     rateSection = null;
@@ -355,6 +357,7 @@ public final class MainActivity extends Activity {
           busy ? Ui.RED : Ui.ON_ACCENT); // Keep one unambiguous connection control.
     }
     connectionSummary();
+    if (speedCard != null) speedCard.refresh();
     if (state.startsWith("Connection failed") && trafficValue != null) trafficValue.setText(state);
   }
 
@@ -584,6 +587,7 @@ public final class MainActivity extends Activity {
     trafficValue = text(hero, "");
     trafficValue.setTextColor(Ui.MUTED);
     trafficValue.setTextSize(12);
+    speedCard = new SpeedTestCard(card(page));
     LinearLayout tools = new LinearLayout(this);
     tools.setGravity(Gravity.CENTER_VERTICAL);
     tools.setPadding(0, dp(8), 0, dp(12));
@@ -1139,19 +1143,6 @@ public final class MainActivity extends Activity {
       live.setTextColor(Ui.GREEN);
       live.setPadding(0, 0, 0, dp(12));
     }
-    resolverContainer = new LinearLayout(this);
-    resolverContainer.setOrientation(LinearLayout.VERTICAL);
-    page.addView(resolverContainer);
-    if (!resolverLive)
-      for (String endpoint : profileEndpoints()) {
-        JSONObject result = latencyRows.get(endpoint);
-        if (result == null && !latencyRunning)
-          try {
-            result = new JSONObject(getSharedPreferences("latency", 0).getString(endpoint, "{}"));
-          } catch (Exception ignored) {
-          }
-        renderLatency(endpoint, result);
-      }
     LinearLayout debug = card(page);
     LinearLayout toggleRow = new LinearLayout(this);
     toggleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1162,7 +1153,7 @@ public final class MainActivity extends Activity {
     toggle.setChecked(getSharedPreferences("ui", 0).getBoolean("debug", false));
     toggleRow.addView(toggle);
     debug.addView(toggleRow);
-    text(debug, "Detailed transport data. Off by default.").setTextColor(Ui.MUTED);
+    text(debug, "Include transport data and speed tests in the ZIP.").setTextColor(Ui.MUTED);
     debugCopy = button(debug, "Copy debug report", () -> copyDebug(TunnelService.debugStats));
     debugCopy.setEnabled(toggle.isChecked() && !TunnelService.debugStats.equals("{}"));
     debugExport =
@@ -1187,6 +1178,19 @@ public final class MainActivity extends Activity {
           debugCopy.setEnabled(on && !TunnelService.debugStats.equals("{}"));
           debugExport.setEnabled(on && connected());
         });
+    resolverContainer = new LinearLayout(this);
+    resolverContainer.setOrientation(LinearLayout.VERTICAL);
+    page.addView(resolverContainer);
+    if (!resolverLive)
+      for (String endpoint : profileEndpoints()) {
+        JSONObject result = latencyRows.get(endpoint);
+        if (result == null && !latencyRunning)
+          try {
+            result = new JSONObject(getSharedPreferences("latency", 0).getString(endpoint, "{}"));
+          } catch (Exception ignored) {
+          }
+        renderLatency(endpoint, result);
+      }
     updateResolverCards();
   }
 

@@ -114,6 +114,63 @@ public class AppUiTest {
   }
 
   @Test
+  public void independentSpeedTestsAt320dp() throws Exception {
+    RuntimeEnvironment.setQualifiers("w320dp-h760dp-mdpi");
+    var controller = Robolectric.buildActivity(MainActivity.class).setup();
+    try {
+      MainActivity activity = controller.get();
+      page(activity, "servers");
+      SpeedTestCard tests = (SpeedTestCard) get(activity, "speedCard");
+      View card = (View) get(tests, "card");
+      assertEquals(View.GONE, card.getVisibility());
+      TextView down = (TextView) get(tests, "download");
+      TextView up = (TextView) get(tests, "upload");
+      TextView downResult = (TextView) get(tests, "downResult");
+      TextView upResult = (TextView) get(tests, "upResult");
+      JSONObject report = new JSONObject();
+      tests.render(report);
+      assertTrue(down.isEnabled() && up.isEnabled());
+      JSONObject previous =
+          new JSONObject()
+              .put("mbps", 10.86)
+              .put("elapsed_s", 11.79)
+              .put("baseline_ms", 45)
+              .put("loaded_p95_ms", 86)
+              .put("loaded_probes", 21)
+              .put("jitter_ms", 9);
+      JSONObject active =
+          new JSONObject()
+              .put("state", "running")
+              .put("direction", "upload")
+              .put("bytes", 4000000)
+              .put("total_bytes", 16000000)
+              .put("mbps", 6.12);
+      tests.render(report.put("download", previous).put("active", active));
+      assertFalse(down.isEnabled());
+      assertEquals("Stop", up.getText().toString());
+      assertTrue(up.isEnabled());
+      assertTrue(downResult.getText().toString().contains("10.86 Mbps"));
+      assertEquals(View.GONE, upResult.getVisibility());
+      assertTrue(((TextView) get(tests, "message")).getText().toString().contains("6.12 Mbps"));
+      render(activity, "speed-upload", 320, 760);
+      assertTrue(up.getWidth() > 0 && down.getWidth() > 0);
+      assertTrue(up.getRight() <= ((View) up.getParent()).getWidth());
+      tests.render(report.put("active", active.put("state", "stopping")));
+      assertFalse(up.isEnabled());
+      report.remove("active");
+      tests.render(report.put("upload", new JSONObject(previous.toString()).put("mbps", 6.12)));
+      assertTrue(up.isEnabled() && down.isEnabled());
+      assertTrue(upResult.getText().toString().contains("6.12 Mbps"));
+      assertTrue(downResult.getText().toString().contains("86 ms p95"));
+      render(activity, "speed-results", 320, 760);
+      tests.refresh();
+      assertEquals(View.GONE, card.getVisibility());
+    } finally {
+      controller.pause().stop().destroy();
+    }
+  }
+
+  @Test
   public void screensAt360dp() throws Exception {
     RuntimeEnvironment.setQualifiers("w360dp-h800dp-mdpi");
     var controller = Robolectric.buildActivity(MainActivity.class).setup();

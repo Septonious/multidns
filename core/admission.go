@@ -304,8 +304,17 @@ func (c *Client) pathAvailableAtLocked(addr string, op byte, bulk bool, now time
 			return false
 		}
 	}
-	if op == opWrite && c.leasedWrites >= c.transmitLimitLocked() {
-		return false
+	if op == opWrite {
+		limit := c.transmitLimitLocked()
+		// After a delay cut the write limit can sit far below dataSlots.
+		// Preserve a small reserve *inside* that limit so a missing ordered
+		// write or interactive request need not wait behind a full bulk flight.
+		if bulk && limit < cap(c.dataSlots) && limit >= 32 {
+			limit -= min(8, limit/32)
+		}
+		if c.leasedWrites >= limit {
+			return false
+		}
 	}
 	p := c.pathLocked(addr)
 	if now.Before(p.retryAt) {

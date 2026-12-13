@@ -323,6 +323,12 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 		// not supply evidence of slow delivery.
 		trackDeadline = c.Profile.ProtocolVersion == 4 && (bulk || f.Op == opRead)
 	}
+	// Start the backup clock at dispatch. Time spent waiting for local slots
+	// or pacing is not evidence that the remote resolver is slow.
+	var dispatched chan struct{}
+	if adaptiveData && hedgeDelay > 0 && c.Profile.ProtocolVersion == 4 {
+		dispatched = make(chan struct{})
+	}
 	backupNow := make(chan struct{})
 	var startBackups sync.Once
 	results := make(chan result, len(targets))
@@ -334,6 +340,14 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 		go func(addr string, index int) {
 			urgentRepair := false
 			if index > 0 && hedgeDelay > 0 {
+				if dispatched != nil {
+					select {
+					case <-dispatched:
+					case <-raceCtx.Done():
+						results <- result{e: raceCtx.Err()}
+						return
+					}
+				}
 				timer := time.NewTimer(hedgeDelay)
 				select {
 				case <-timer.C:
@@ -449,6 +463,9 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 					c.controlHedges.Add(1)
 				}
 			}
+			if index == 0 && dispatched != nil {
+				close(dispatched)
+			}
 			attempt := c.exchangePathDNS(raceCtx, m, addr, f.Op)
 			r, err := attempt.message, attempt.err
 			wireDone = attempt.done
@@ -563,11 +580,6 @@ func (c *Client) rpcACK(ctx context.Context, f frame, base int, ack func() uint3
 						idleWaits++
 						delay = time.Duration(20<<min(3, idleWaits-1)) * time.Millisecond
 					}
-					// Idle head reads live for minutes. Re-evaluate their
-					// placement instead of pinning them to yesterday's best path.
-					if c.Profile.Adaptive {
-						group = c.chooseGroup(group, f.Bulk, f.Op)
-					}
 				}
 			}
 		} else {
@@ -582,7 +594,11 @@ func (c *Client) rpcACK(ctx context.Context, f frame, base int, ack func() uint3
 			}
 			c.retries.Add(1)
 			f.Retry = true
-			group = c.chooseGroup(group+1, f.Bulk, f.Op)
+			// Adaptive data reacquires a path from the live pool on every
+			// attempt. Scoring all groups here produces an unused result.
+			if !c.Profile.Adaptive || (f.Op != opRead && f.Op != opWrite) {
+				group = c.chooseGroup(group+1, f.Bulk, f.Op)
+			}
 			delay = time.Millisecond
 		}
 		timer := time.NewTimer(delay)

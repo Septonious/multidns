@@ -35,7 +35,29 @@ public final class TunnelService extends VpnService {
 
   static volatile TunnelService instance;
   private volatile boolean stopping;
-  private Engine engine;
+  private volatile Engine engine;
+
+  private static Engine speedEngine() {
+    TunnelService live = instance;
+    return live != null && !live.stopping && "Connected".equals(state) ? live.engine : null;
+  }
+
+  static void startSpeedTest(String direction) throws Exception {
+    Engine active = speedEngine();
+    if (active == null) throw new Exception("Connect before testing");
+    active.startSpeedTest(direction);
+  }
+
+  static void cancelSpeedTest() {
+    Engine active = speedEngine();
+    if (active != null) active.cancelSpeedTest();
+  }
+
+  static String speedTestStatus() {
+    Engine active = speedEngine();
+    return active == null ? null : active.speedTestStatus();
+  }
+
   private ParcelFileDescriptor tun;
   private Thread nativeThread;
   private boolean collectingStats;
@@ -301,6 +323,7 @@ public final class TunnelService extends VpnService {
     network = next;
     setUnderlyingNetworks(next == null ? new Network[0] : new Network[] {next});
     if (next == null) {
+      if (engine != null) engine.cancelSpeedTest();
       if (tun != null) state = "Waiting for network";
       return;
     }
