@@ -117,7 +117,8 @@ func (c *Client) removeAdmissionLocked(a *admission) {
 // parking and pacer accounting the waiter used to run inline.
 func (c *Client) selectAndLeaseLocked(a *admission) (string, func(), bool) {
 	op, bulk := a.op, a.isBulk()
-	if p := c.directionPacer(op); p != nil && a.bytes > 0 && p.wait(time.Now(), a.bytes, bulk) > 0 {
+	now := time.Now()
+	if p := c.directionPacer(op); p != nil && a.bytes > 0 && p.wait(now, a.bytes, bulk) > 0 {
 		return "", nil, false
 	}
 	var inline [100]string
@@ -129,66 +130,79 @@ func (c *Client) selectAndLeaseLocked(a *admission) (string, func(), bool) {
 			}
 		}
 	}
-	// A rate-limited resolver answers quickly at low load, so its RTT hides a hard
-	// throughput cap; past that cap it drops queries. Those drops cut the shared
-	// upload window and make in-flight sawtooth, stalling bulk for every path. Park
-	// chronically lossy paths from bulk dispatch while clean paths carry it — they
-	// stay available for foreground and hedges.
-	parkLossy := false
-	if bulk && op == opWrite {
-		healthy, lossy := 0, 0
-		for _, addr := range candidates {
-			if !c.pathAvailableLocked(addr, op, bulk) {
-				continue
-			}
-			if c.pathBulkParkedLocked(c.pathLocked(addr)) {
+	// Snapshot eligibility once. Both dispatch passes run with adaptiveMu
+	// held, so the clock and the available slots must agree across passes.
+	eligible := candidates[:0]
+	healthy, lossy := 0, 0
+	for _, addr := range candidates {
+		if !c.pathAvailableAtLocked(addr, op, bulk, now) {
+			continue
+		}
+		eligible = append(eligible, addr)
+		if bulk && op == opWrite {
+			if c.pathBulkParkedLocked(c.paths[addr]) {
 				lossy++
 			} else {
 				healthy++
 			}
 		}
-		parkLossy = healthy >= 3 && healthy >= lossy
 	}
+	parkLossy := healthy >= 3 && healthy >= lossy
 	chosen := ""
 	best := math.MaxFloat64
 	sum := 0.0
-	for _, addr := range candidates {
-		if !c.pathAvailableLocked(addr, op, bulk) {
-			continue
-		}
-		p := c.pathLocked(addr)
+	var selected *float64
+	for _, addr := range eligible {
+		p := c.paths[addr]
+		h := c.health[addr]
 		rtt := 100.0
-		if h := c.health[addr]; h != nil && h.RTTMS > 0 {
+		if h != nil && h.RTTMS > 0 {
 			rtt = h.RTTMS
 		}
-		cost := rtt * (1 + float64(p.flight)/float64(max(1, p.limit)))
+		var cost float64
+		var deficit *float64
 		if bulk {
 			if parkLossy && p.bulkParked {
 				continue
 			}
-			if c.dispatchDeficits == nil {
-				c.dispatchDeficits = map[string]float64{}
+			free, deliver := max(1, p.limit-p.flight), max(.05, 1-c.pathRecentLoss(p))
+			deficit = &p.txDeficit
+			if c.Profile.ProtocolVersion == 4 {
+				// Do not spend one direction's scheduling credit on the other.
+				// Prefer a path ready to send over one with a pacing backlog.
+				next := p.nextSend
+				if op == opRead {
+					deficit = &p.rxDeficit
+					free = max(1, c.readLimitLocked(p)-p.reads)
+					deliver = 1
+					next = p.rx.nextSend
+					if p.rx.rtt > 0 && now.Sub(p.rx.checked) < 10*time.Second {
+						rtt = p.rx.rtt
+					}
+				} else if p.txRTT > 0 && now.Sub(p.txChecked) < 10*time.Second {
+					rtt = p.txRTT
+				}
+				deliver /= 1 + 6*p.risk(op).score(now)
+				if next.After(now) {
+					rtt += float64(next.Sub(now)) / float64(time.Millisecond)
+				}
 			}
-			// Weight by delivered rate, not offered rate, and square the delivery
-			// factor so a low-RTT path cannot buy back a high drop rate.
-			deliver := 1 - c.pathRecentLoss(p)
-			if deliver < 0.05 {
-				deliver = 0.05
-			}
-			weight := float64(max(1, p.limit-p.flight)) * deliver * deliver / rtt
+			weight := float64(free) * deliver * deliver / rtt
 			sum += weight
-			c.dispatchDeficits[addr] += weight
-			cost = -c.dispatchDeficits[addr]
+			*deficit += weight
+			cost = -*deficit
+		} else {
+			cost = c.foregroundCostLocked(p, h, rtt, now, op)
 		}
 		if cost < best {
-			chosen, best = addr, cost
+			chosen, best, selected = addr, cost, deficit
 		}
 	}
 	if chosen == "" {
 		return "", nil, false
 	}
-	if bulk {
-		c.dispatchDeficits[chosen] -= sum
+	if selected != nil {
+		*selected -= sum
 	}
 	if pacer := c.directionPacer(op); pacer != nil {
 		pacer.bytes -= float64(a.bytes)
@@ -242,6 +256,10 @@ func (c *Client) armAdmissionTimerLocked() {
 }
 
 func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
+	return c.pathAvailableAtLocked(addr, op, bulk, time.Now())
+}
+
+func (c *Client) pathAvailableAtLocked(addr string, op byte, bulk bool, now time.Time) bool {
 	// Reserve global credits in the fair queue, before assigning a resolver.
 	// Otherwise unsent reads can occupy path leases behind the global RX cap.
 	if cap(c.dataSlots) > 0 && c.leasedData >= cap(c.dataSlots) {
@@ -265,11 +283,11 @@ func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 		return false
 	}
 	p := c.pathLocked(addr)
-	if time.Now().Before(p.retryAt) {
+	if now.Before(p.retryAt) {
 		return false
 	}
 	if h := c.health[addr]; h != nil && !h.Healthy {
-		if time.Now().Before(p.retryAt) || p.flight > 0 {
+		if p.flight > 0 {
 			return false
 		}
 	}
@@ -287,7 +305,7 @@ func (c *Client) pathAvailableLocked(addr string, op byte, bulk bool) bool {
 		return false
 	}
 	if op == opRead {
-		if time.Now().Before(p.readRetryAt) || time.Now().Before(p.rx.retryAt) {
+		if now.Before(p.readRetryAt) || now.Before(p.rx.retryAt) {
 			return false
 		}
 		rx := c.readLimitLocked(p)
@@ -383,10 +401,11 @@ func (c *Client) tryAlternative(primary string, op byte, stream uint32, bytes in
 	if pacer != nil && bytes > 0 && pacer.wait(time.Now(), bytes, !foreground) > 0 {
 		return "", nil, errPathBusy
 	}
+	now := time.Now()
 	best, cost := "", math.MaxFloat64
 	for _, g := range c.groups {
 		for _, addr := range g.Resolvers {
-			if addr == primary || !c.pathAvailableLocked(addr, op, !foreground) {
+			if addr == primary || !c.pathAvailableAtLocked(addr, op, !foreground, now) {
 				continue
 			}
 			p := c.pathLocked(addr)
@@ -399,7 +418,7 @@ func (c *Client) tryAlternative(primary string, op byte, stream uint32, bytes in
 					rtt = h.RTTMS
 				}
 			}
-			v := rtt * (1 + float64(p.flight)/float64(max(1, p.limit)))
+			v := c.foregroundCostLocked(p, c.health[addr], rtt, now, op)
 			if v < cost {
 				best, cost = addr, v
 			}
@@ -512,7 +531,7 @@ func (c *Client) nextAdmissionLocked() *admission {
 			checked[class] = true
 			for _, g := range c.groups {
 				for _, addr := range g.Resolvers {
-					if c.pathAvailableLocked(addr, a.op, bulk) {
+					if c.pathAvailableAtLocked(addr, a.op, bulk, now) {
 						available[class] = true
 						return true
 					}
@@ -600,4 +619,28 @@ func (c *Client) leaseFlowLocked(addr string, op byte, bulk bool, stream uint32,
 		c.releasePathLocked(p, op, bulk)
 		c.adaptiveMu.Unlock()
 	}
+}
+
+// Include variability and delivery risk when choosing an ordered head or
+// backup. An unreliable but fast resolver stays eligible as a last resort.
+// A recent failure decays with time, so recovered paths can earn traffic.
+func (c *Client) foregroundCostLocked(p *pathState, h *ResolverHealth, rtt float64, now time.Time, op byte) float64 {
+	cost := rtt * (1 + float64(p.flight)/float64(max(1, p.limit)))
+	if c.Profile.ProtocolVersion != 4 {
+		return cost
+	}
+	if h != nil {
+		cost += min(rtt, 2*h.RTTVarianceMS)
+		if !h.Healthy {
+			cost += 1000
+		}
+	}
+	cost += 600*c.pathRecentLoss(p) + 600*p.risk(op).score(now)
+	if age := now.Sub(p.lastIssue); age < time.Second {
+		cost += 80 * (1 - age.Seconds())
+	}
+	if p.preferTCP {
+		cost += 50
+	}
+	return cost
 }

@@ -11,6 +11,8 @@ import (
 // prevent ten busy streams from flooding the same recursive resolver.
 // Admission happens before global slots and before starting an exchange timer.
 type pathState struct {
+	txDeficit, rxDeficit                    float64
+	txLate, rxLate                          deliveryRisk
 	probeFloor                              float64 // authenticated, low-load RTT reference in ms
 	rx                                      readControl
 	preferTCP                               bool
@@ -170,7 +172,11 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 			return
 		}
 		if mild {
-			p.limit = max(2, p.limit-max(1, (p.limit+7)/8))
+			step := 8
+			if c.stableCellularUpload(p) {
+				step = 16
+			}
+			p.limit = max(2, p.limit-max(1, (p.limit+step-1)/step))
 		} else {
 			p.limit = max(2, p.limit/2)
 		}
@@ -237,7 +243,13 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 		return
 	}
 	p.successes++
-	if p.successes >= p.limit && p.limit < c.pathCeiling(addr) {
+	// A full, prompt ACK round on a busy cellular path can earn two
+	// credits. Preserve the existing loss, delay and post-cut guards.
+	round := p.limit
+	if c.stableCellularUpload(p) && p.flight-p.reads >= p.limit/2 {
+		round = max(4, (round+1)/2)
+	}
+	if p.successes >= round && p.limit < c.pathCeiling(addr) {
 		p.limit++
 		p.successes = 0
 		p.signal()
@@ -352,4 +364,42 @@ func (c *Client) pathBulkParkedLocked(p *pathState) bool {
 		p.bulkParked = true
 	}
 	return p.bulkParked
+}
+
+// Isolated loss on an otherwise clean, busy cellular path still cuts its
+// window. A complete pause on top of that cut drains an entire ACK clock.
+func (c *Client) stableCellularUpload(p *pathState) bool {
+	return c.Profile.ProtocolVersion == 4 && c.onCellular() &&
+		p.outcomeCount >= 64 && p.outcomeLosses*100 <= 2*p.outcomeCount &&
+		p.txRTT > 0 && p.minRTT > 0 && p.txRTT <= p.minRTT+float64(c.Profile.LatencyTargetMS) &&
+		p.txRTT < c.writeRTTLimit() && !p.preferTCP
+}
+
+// A primary that lost a race was often cancelled before it could report a
+// timeout. Keep that evidence separate from confirmed loss and AIMD. Count
+// service deadline misses and errors, decay on replies and forget idle history.
+// This is a scheduling signal, not a packet loss estimate.
+type deliveryRisk struct {
+	value float64
+	at    time.Time
+}
+
+func (r *deliveryRisk) score(now time.Time) float64 {
+	if now.Sub(r.at) > 5*time.Second {
+		return 0
+	}
+	return r.value
+}
+func (r *deliveryRisk) observe(now time.Time, late bool) {
+	r.value = r.score(now) * 31 / 32
+	if late {
+		r.value += 1.0 / 32
+	}
+	r.at = now
+}
+func (p *pathState) risk(op byte) *deliveryRisk {
+	if op == opRead {
+		return &p.rxLate
+	}
+	return &p.txLate
 }

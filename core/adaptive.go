@@ -11,6 +11,8 @@ import (
 )
 
 type ResolverHealth struct {
+	TXLatePrimaries     uint64  `json:"tx_late_primaries,omitempty"`
+	RXLatePrimaries     uint64  `json:"rx_late_primaries,omitempty"`
 	RXRTTMS             float64 `json:"rx_rtt_ms,omitempty"`
 	RXMinRTTMS          float64 `json:"rx_min_rtt_ms,omitempty"`
 	ProbeFloorMS        float64 `json:"probe_floor_ms,omitempty"`
@@ -221,6 +223,9 @@ func (c *Client) recordEnd(addr string, elapsed time.Duration, size int, op byte
 		return
 	}
 	h.Checked = time.Now()
+	if c.Profile.ProtocolVersion == 4 && (op == opWrite || op == opRead) {
+		c.pathLocked(addr).risk(op).observe(h.Checked, err != nil)
+	}
 	c.updateCapacityLocked(addr, size, op, err, elapsed)
 	if err != nil {
 		h.Failures++
@@ -251,7 +256,10 @@ func (c *Client) recordEnd(addr string, elapsed time.Duration, size int, op byte
 		}
 		// Briefly route new work elsewhere without displaying a disconnect.
 		// This also stops an overloaded recursor accumulating a fresh burst.
-		if op != opRead {
+		isolated := op == opWrite && h.Failures == 1 && path.lossBurst == 1 &&
+			failureKind(err) == "timeout" && c.stableCellularUpload(path) &&
+			time.Since(path.txChecked) < time.Duration(path.txRTT*float64(time.Millisecond))
+		if op != opRead && !isolated {
 			path.retryAt = time.Now().Add(time.Duration(min(100, max(25, h.RTTMS/2)) * float64(time.Millisecond)))
 		}
 		quiet := max(150*time.Millisecond, time.Duration(3*h.RTTMS*float64(time.Millisecond)))
@@ -599,6 +607,25 @@ func (c *Client) maintain() {
 			if c.Profile.Automatic {
 				c.regroup()
 			}
+		}
+	}
+}
+
+// The timer starts at admission. This is a local service deadline, including
+// pacing time, and can elapse even if the primary ultimately succeeds.
+func (c *Client) recordLatePrimary(ctx context.Context, addr string, op byte, generation uint64) {
+	c.adaptiveMu.Lock()
+	defer c.adaptiveMu.Unlock()
+	if ctx.Err() != nil || generation != c.networkChanges.Load() {
+		return
+	}
+	p := c.pathLocked(addr)
+	p.risk(op).observe(time.Now(), true)
+	if h := c.health[addr]; h != nil && c.diagnostics.Load() {
+		if op == opRead {
+			h.RXLatePrimaries++
+		} else {
+			h.TXLatePrimaries++
 		}
 	}
 }

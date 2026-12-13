@@ -48,6 +48,8 @@ type Stats struct {
 	Streams    int64  `json:"streams"`
 }
 type Client struct {
+	deliveryMu                                  sync.Mutex
+	delivery                                    directionPacer
 	orderedHedges                               int
 	txPacer, rxPacer                            directionPacer
 	admissionTimer                              *time.Timer
@@ -64,10 +66,12 @@ type Client struct {
 	leasedData, leasedReads, leasedWrites       int
 	writeGuard                                  receiveGuard
 
-	dataHedges, controlHedges atomic.Uint64
-	flowCredits               map[flowKey]*flowCredit
-	activeReaders             map[uint32]time.Time
-	activeUploads             atomic.Int64
+	dataHedges, controlHedges   atomic.Uint64
+	txWaits, rxWaits            atomic.Uint64
+	reorderWaits, reorderWaitUS atomic.Uint64
+	flowCredits                 map[flowKey]*flowCredit
+	activeReaders               map[uint32]time.Time
+	activeUploads               atomic.Int64
 
 	admissionChoice      *admission
 	admissionChoiceAt    time.Time
@@ -83,17 +87,16 @@ type Client struct {
 	// hot-path reads are lock-free; writers build a new map and swap it in.
 	qualified atomic.Pointer[map[string]ResolverSettings]
 
-	adaptiveMu       sync.Mutex
-	groups           []Group
-	health           map[string]*ResolverHealth
-	paths            map[string]*pathState
-	spares           []string
-	deficits         []float64
-	pathDeficits     map[string]float64
-	dispatchDeficits map[string]float64
-	waitingWrites    int
-	admissions       []*admission
-	socketOpened     map[string]bool
+	adaptiveMu    sync.Mutex
+	groups        []Group
+	health        map[string]*ResolverHealth
+	paths         map[string]*pathState
+	spares        []string
+	deficits      []float64
+	pathDeficits  map[string]float64
+	waitingWrites int
+	admissions    []*admission
+	socketOpened  map[string]bool
 
 	namesMu sync.RWMutex
 	names   map[string]nameEntry
@@ -225,6 +228,13 @@ func (c *Client) StatsJSON() string {
 		oldestMS = max(oldestMS, float64(time.Since(a.started).Microseconds())/1000)
 	}
 	c.adaptiveMu.Unlock()
+	c.deliveryMu.Lock()
+	deliveryWaits := c.delivery.delayed
+	c.deliveryMu.Unlock()
+	limit := 0
+	if c.Profile.ProtocolVersion == 4 {
+		limit = directionBytesPerSecond * 8 / 1_000_000
+	}
 	b, _ := json.Marshal(struct {
 		Stats
 		Groups              []Group           `json:"groups"`
@@ -236,8 +246,20 @@ func (c *Client) StatsJSON() string {
 		TransmitGuard       receiveGuardStats `json:"transmit_guard"`
 		ReceivePacingWaits  uint64            `json:"receive_pacing_waits,omitempty"`
 		TransmitPacingWaits uint64            `json:"transmit_pacing_waits,omitempty"`
+		DeliveryPacingWaits uint64            `json:"delivery_pacing_waits,omitempty"`
+		DirectionLimitMbps  int               `json:"direction_limit_mbps,omitempty"`
+		TXWaits             uint64            `json:"tx_waits,omitempty"`
+		RXWaits             uint64            `json:"rx_waits,omitempty"`
+		ReorderWaits        uint64            `json:"tx_reorder_waits,omitempty"`
+		ReorderMS           float64           `json:"tx_reorder_wait_ms,omitempty"`
 		InvalidDetail       invalidReplyStats `json:"invalid_reply_detail"`
-	}{c.Stats(), c.groupsSnapshot(), c.healthSnapshot(), spares, queued, oldestMS, guard, writeGuard, rateDelayed[0], rateDelayed[1], c.invalidReplyStats()})
+	}{
+		Stats: c.Stats(), Groups: c.groupsSnapshot(), Resolvers: c.healthSnapshot(), Spares: spares,
+		Queued: queued, OldestMS: oldestMS, ReceiveGuard: guard, TransmitGuard: writeGuard,
+		ReceivePacingWaits: rateDelayed[0], TransmitPacingWaits: rateDelayed[1], DirectionLimitMbps: limit, DeliveryPacingWaits: deliveryWaits,
+		TXWaits: c.txWaits.Load(), RXWaits: c.rxWaits.Load(), ReorderWaits: c.reorderWaits.Load(),
+		ReorderMS: float64(c.reorderWaitUS.Load()) / 1000, InvalidDetail: c.invalidReplyStats(),
+	})
 	return string(b)
 }
 func freshNonce() uint64 {
@@ -282,6 +304,8 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 		targets, hedgeDelay = c.controlTargets(targets)
 	}
 	var primaryRelease func()
+	var trackDeadline bool
+	generation := c.networkChanges.Load()
 	if adaptiveData {
 		var primary string
 		primary, primaryRelease, e = c.acquirePriorityPath(ctx, targets, f.Op, f.Bulk, f.Stream, f.foreground, bytes)
@@ -291,7 +315,11 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 		// A backup comes from the live pool at send time. Group shape must not
 		// decide whether an ordered stream can escape a lost primary packet.
 		targets = []string{primary, ""}
-		hedgeDelay = c.hedgeDelay(primary, f.Op, f.isBulk())
+		bulk := f.isBulk()
+		hedgeDelay = c.hedgeDelay(primary, f.Op, bulk)
+		// Foreground writes intentionally race before one RTT. They do
+		// not supply evidence of slow delivery.
+		trackDeadline = c.Profile.ProtocolVersion == 4 && (bulk || f.Op == opRead)
 	}
 	backupNow := make(chan struct{})
 	var startBackups sync.Once
@@ -302,10 +330,14 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 	defer cancel()
 	for index, addr := range targets {
 		go func(addr string, index int) {
+			urgentRepair := false
 			if index > 0 && hedgeDelay > 0 {
 				timer := time.NewTimer(hedgeDelay)
 				select {
 				case <-timer.C:
+					if trackDeadline {
+						c.recordLatePrimary(raceCtx, targets[0], f.Op, generation)
+					}
 				case <-backupNow:
 				case <-raceCtx.Done():
 					timer.Stop()
@@ -319,8 +351,8 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 			if index == 0 && primaryRelease != nil {
 				release = primaryRelease
 			} else if index > 0 && primaryRelease != nil {
-				addr, release, err = c.tryAlternative(targets[0], f.Op, f.Stream, bytes,
-					c.Profile.ProtocolVersion == 4 && !f.isBulk())
+				urgentRepair = c.Profile.ProtocolVersion == 4 && (!f.isBulk() || f.repair != nil && f.repair())
+				addr, release, err = c.tryAlternative(targets[0], f.Op, f.Stream, bytes, urgentRepair)
 			} else if err = c.waitDirection(raceCtx, f.Op, bytes, f.isBulk()); err == nil {
 				release, err = c.acquirePath(raceCtx, addr, f.Op)
 			}
@@ -378,7 +410,7 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 				results <- result{e: raceCtx.Err()}
 				return
 			}
-			if (f.Op == opWrite || f.Op == opRead) && f.isBulk() {
+			if (f.Op == opWrite || f.Op == opRead) && !urgentRepair && f.isBulk() {
 				if err := c.paceData(raceCtx, addr, f.Op); err != nil {
 					results <- result{e: err}
 					return
@@ -513,6 +545,13 @@ func (c *Client) rpcACK(ctx context.Context, f frame, base int, ack func() uint3
 				return nil, fmt.Errorf("server rejected operation %d", f.Op)
 			case statusWait:
 				c.waits.Add(1)
+				if c.diagnostics.Load() {
+					if f.Op == opWrite {
+						c.txWaits.Add(1)
+					} else if f.Op == opRead {
+						c.rxWaits.Add(1)
+					}
+				}
 				if len(waitOnce) > 0 && waitOnce[0] {
 					return nil, errReadPending
 				}
@@ -638,6 +677,7 @@ type Conn struct {
 	readSize   int
 	readWake   chan struct{}
 	traffic    atomic.Uint64
+	readBytes  atomic.Uint64
 
 	client                      *Client
 	id                          uint32
@@ -699,6 +739,14 @@ func (s *Conn) window(operation ...byte) int {
 		shiftCap = 8
 	}
 	traffic := s.traffic.Load()
+	if op == opRead && s.client.Profile.ProtocolVersion == 4 {
+		// Uploaded bytes do not imply demand for replies. An interactive
+		// response should not start 64 long polls on an upload-only socket.
+		traffic = s.readBytes.Load()
+		if traffic < uint64(s.readSize) {
+			base = min(base, 2)
+		}
+	}
 	desired := base
 	if traffic >= 4096 {
 		desired = min(ceiling, base<<min(shiftCap, int(traffic/4096)))
@@ -841,6 +889,11 @@ func (s *Conn) Read(b []byte) (int, error) {
 			return 0, ctx.Err()
 		}
 	}
+	if s.client.Profile.ProtocolVersion == 4 {
+		if err := s.waitDelivery(min(len(b), len(s.buffer))); err != nil {
+			return 0, err // preserve the buffered bytes for the next Read
+		}
+	}
 	n := copy(b, s.buffer)
 	s.buffer = s.buffer[n:]
 	if len(s.buffer) == 0 {
@@ -851,6 +904,7 @@ func (s *Conn) Read(b []byte) (int, error) {
 		}
 	}
 	s.client.downloaded.Add(uint64(n))
+	s.readBytes.Add(uint64(n))
 	s.traffic.Add(uint64(n))
 	return n, nil
 }
@@ -897,7 +951,7 @@ func (s *Conn) Write(b []byte) (int, error) {
 				// carried redundantly on opRead), keeping the RPC header at 7 bytes.
 				f := frame{Op: opWrite, Stream: s.id, Seq: seq, Data: data, Bulk: len(b) > 1024 && s.traffic.Load() >= 4096}
 				if s.client.Profile.ProtocolVersion == 4 && f.Bulk {
-					f.foreground = func() bool { return s.writeHead.Load() == seq }
+					s.trackWrite(&f)
 				}
 				_, err := s.client.rpc(ctx, f, s.group(seq, opWrite))
 				results <- completion{index, size, err}
@@ -994,4 +1048,13 @@ func (s *Conn) notifyActivity() {
 		close(s.activity)
 	}
 	s.activity = make(chan struct{})
+}
+
+// The head can move while a primary is in flight. A timed-out chunk
+// within one quarter of the peer reorder window can soon block that stream.
+// Only its alternate may borrow a bounded repair slot, never a new primary.
+func (s *Conn) trackWrite(f *frame) {
+	seq := f.Seq
+	f.foreground = func() bool { return s.writeHead.Load() == seq }
+	f.repair = func() bool { return seq-s.writeHead.Load() < uint32(max(1, s.writeLimit/4)) }
 }

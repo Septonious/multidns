@@ -66,6 +66,14 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 		}
 	}
 	defer func() { setActive(false); s.notifyActivity() }()
+	var stalled time.Time
+	finishStall := func() {
+		if !stalled.IsZero() {
+			s.client.reorderWaitUS.Add(uint64(time.Since(stalled).Microseconds()))
+			stalled = time.Time{}
+		}
+	}
+	defer finishStall()
 	for {
 		if len(block) > 1024 {
 			setActive(true)
@@ -85,7 +93,7 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 				// so leaving it off keeps every upload query at the 7-byte RPC header.
 				f := frame{Op: opWrite, Stream: s.id, Seq: seq, Data: data, Bulk: bulk}
 				if s.client.Profile.ProtocolVersion == 4 && f.Bulk {
-					f.foreground = func() bool { return s.writeHead.Load() == seq }
+					s.trackWrite(&f)
 				}
 				_, err := s.client.rpc(ctx, f, s.base)
 				results <- completion{index, size, err}
@@ -99,6 +107,16 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 		}
 		if completed == next && len(block) == 0 {
 			setActive(false)
+		}
+		// Only count stalls when bytes and worker credit are both available.
+		// Durations sum over streams, so they can exceed wall time.
+		if len(block) > 0 && next-completed < window && next-acknowledged >= max(64, s.writeLimit) && s.client.diagnostics.Load() {
+			if stalled.IsZero() {
+				stalled = time.Now()
+				s.client.reorderWaits.Add(1)
+			}
+		} else {
+			finishStall()
 		}
 		var input <-chan readResult
 		if len(block) == 0 && sourceErr == nil {

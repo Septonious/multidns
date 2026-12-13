@@ -83,3 +83,40 @@ func (c *Client) waitDirection(ctx context.Context, op byte, bytes int, bulk boo
 		}
 	}
 }
+
+// Replies requested on different paths can bunch up behind a missing chunk.
+// Smooth ordered delivery across streams without holding a resolver lease or
+// consuming the request budget twice. A Read consumes at most one chunk.
+func (s *Conn) waitDelivery(n int) error {
+	c := s.client
+	bulk := n >= chunkSize/2 && s.readBytes.Load() >= 4096
+	var ctx context.Context
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		c.deliveryMu.Lock()
+		delay := c.delivery.wait(time.Now(), n, bulk)
+		if delay == 0 {
+			c.delivery.bytes -= float64(n)
+		} else if c.diagnostics.Load() {
+			c.delivery.delayed++
+		}
+		c.deliveryMu.Unlock()
+		if delay == 0 {
+			return nil
+		}
+		if ctx == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = s.opContext(true)
+			defer cancel()
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+	}
+}

@@ -37,6 +37,7 @@ func (c *Client) controlTargets(preferred []string) ([]string, time.Duration) {
 	if len(healthy) > 0 {
 		candidates = healthy
 	}
+	now := time.Now()
 	cost := func(addr string) float64 {
 		rtt := 100.0
 		pending := 0
@@ -46,7 +47,11 @@ func (c *Client) controlTargets(preferred []string) ([]string, time.Duration) {
 			}
 			pending = h.InFlight
 		}
-		return rtt * (1 + float64(pending)/float64(max(2, c.pathLocked(addr).limit)))
+		p := c.pathLocked(addr)
+		if c.Profile.ProtocolVersion == 4 {
+			return c.foregroundCostLocked(p, c.health[addr], rtt, now, opProbe)
+		}
+		return rtt * (1 + float64(pending)/float64(max(2, p.limit)))
 	}
 	sort.SliceStable(candidates, func(i, j int) bool { return cost(candidates[i]) < cost(candidates[j]) })
 	candidates = candidates[:min(2, len(candidates))]

@@ -46,6 +46,11 @@ func (c *Client) ResetSockets() {
 		c.writeGuard = receiveGuard{}
 		for _, p := range c.paths {
 			p.probeFloor = 0
+			p.txDeficit, p.rxDeficit = 0, 0
+			p.outcomeCount, p.outcomePos, p.outcomeLosses = 0, 0, 0
+			p.bulkParked = false
+			p.lastIssue = time.Time{}
+			p.txLate, p.rxLate = deliveryRisk{}, deliveryRisk{}
 			p.rx.minimum, p.rx.rtt, p.rx.variance = 0, 0, 0
 			p.rx.checked, p.rx.baselineAt, p.rx.nextSend = time.Time{}, time.Time{}, time.Time{}
 			p.txRTT, p.txVariance, p.minRTT = 0, 0, 0

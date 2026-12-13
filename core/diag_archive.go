@@ -279,10 +279,10 @@ func buildDiagSummary(man diagManifest, f diagFinal) string {
 func diagBottlenecks(f diagFinal, rows []diagResolverRow) []string {
 	var out []string
 	if f.UploadPayloadBytes > 0 && f.UploadPayloadBytes < 400 {
-		out = append(out, fmt.Sprintf("upstream payload is %d B/query — the DNS QNAME ceiling, so upload is query-rate bound: throughput depends on sustaining a high clean query rate, not on bigger queries", f.UploadPayloadBytes))
+		out = append(out, fmt.Sprintf("upstream payload is %d B/query at most. Compare useful bytes with write attempts over the upload interval.", f.UploadPayloadBytes))
 	}
 	if f.DataBudget > 0 && f.DataInFlight*4 < f.DataBudget {
-		out = append(out, fmt.Sprintf("data in-flight (%d) is far below the budget (%d) — concurrency is limited downstream of the global budget, not by it", f.DataInFlight, f.DataBudget))
+		out = append(out, fmt.Sprintf("final in-flight count (%d) is below the budget (%d). Check the timeline for occupancy under load.", f.DataInFlight, f.DataBudget))
 	}
 	withStreams, lossy, lowRX := 0, 0, 0
 	for _, r := range rows {
@@ -297,13 +297,13 @@ func diagBottlenecks(f diagFinal, rows []diagResolverRow) []string {
 		}
 	}
 	if len(rows) > 0 && withStreams*2 < len(rows) {
-		out = append(out, fmt.Sprintf("only %d of %d resolvers carry assigned streams — stream distribution is concentrated on a few paths", withStreams, len(rows)))
+		out = append(out, fmt.Sprintf("%d of %d resolvers have assigned streams at export time.", withStreams, len(rows)))
 	}
 	if lowRX > 0 {
-		out = append(out, fmt.Sprintf("%d healthy resolver(s) collapsed to rx_capacity <= 2 — downstream read AIMD is loss-cutting hard", lowRX))
+		out = append(out, fmt.Sprintf("%d healthy resolver(s) have rx_capacity <= 2 at export time.", lowRX))
 	}
 	if lossy > 0 {
-		out = append(out, fmt.Sprintf("%d resolver(s) over 10%% recent loss — likely rate-limited; their drops cut the shared upload window, so they are parked from bulk dispatch while cleaner paths carry it", lossy))
+		out = append(out, fmt.Sprintf("%d resolver(s) show at least 10%% recent loss among recorded write outcomes. The cause is unknown.", lossy))
 	}
 	return out
 }

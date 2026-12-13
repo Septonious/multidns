@@ -80,14 +80,11 @@ func (c *Client) bulkTargets(targets []string, op byte, bulk ...bool) ([]string,
 func (c *Client) dataCapacity(op byte) int {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
-	seen := map[string]bool{}
+	// Validation and automatic grouping both guarantee unique endpoints.
+	now := time.Now()
 	capacity := 0
 	for _, g := range c.groups {
 		for _, addr := range g.Resolvers {
-			if seen[addr] {
-				continue
-			}
-			seen[addr] = true
 			if h := c.health[addr]; h != nil && !h.Healthy {
 				continue
 			}
@@ -95,7 +92,7 @@ func (c *Client) dataCapacity(op byte) int {
 			limit := c.sharedPathLimitLocked(path)
 			settings := c.resolverSettings(addr)
 			if op == opRead {
-				if time.Now().Before(path.readRetryAt) || time.Now().Before(path.rx.retryAt) {
+				if now.Before(path.readRetryAt) || now.Before(path.rx.retryAt) {
 					continue
 				}
 				limit = min(c.readLimitLocked(path), max(1, limit-(path.flight-path.reads)))
