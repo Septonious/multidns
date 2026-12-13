@@ -10,29 +10,23 @@ import (
 	"time"
 )
 
-func TestXORHasZeroWireOverheadAndAuthenticatesCiphertext(t *testing.T) {
+func TestRetiredFrameFlagAndTamperingRejected(t *testing.T) {
 	key := "0123456789abcdef"
-	f := frame{Op: opWrite, Session: 42, Stream: 7, Seq: 9, Nonce: freshNonce(), Data: []byte("TLS ciphertext stays exactly the same size")}
+	f := frame{Op: opWrite, Session: 42, Stream: 7, Seq: 9, Nonce: freshNonce(), Data: []byte("payload")}
 	plain := f.pack(key)
-	f.XOR = true
-	masked := f.pack(key)
-	if len(masked) != len(plain) || bytes.Equal(masked[30:len(masked)-8], f.Data) {
-		t.Fatal("obfuscation length or mask")
+	if got, err := unpack(plain, key); err != nil || !bytes.Equal(got.Data, f.Data) {
+		t.Fatal("round trip failed", err)
 	}
-	got, err := unpack(masked, key)
-	if err != nil || !got.XOR || got.Op != f.Op || !bytes.Equal(got.Data, f.Data) {
-		t.Fatalf("roundtrip: %v", err)
+	plain[31] ^= 1
+	if _, err := unpack(plain, key); err == nil {
+		t.Fatal("tampered payload accepted")
 	}
-	masked[31] ^= 1
-	if _, err = unpack(masked, key); err == nil {
-		t.Fatal("tampered ciphertext accepted")
-	}
-	masked = f.pack(key)
-	masked[1] ^= 0x80
-	if _, err = unpack(masked, key); err == nil {
-		t.Fatal("tampered flag accepted")
+	f.Op |= 0x80
+	if _, err := unpack(f.pack(key), key); err == nil {
+		t.Fatal("retired frame flag accepted")
 	}
 }
+
 func TestTunerMeasuresMTUAndConcurrencyWithoutChangingProfile(t *testing.T) {
 	p, server := testProfile(t)
 	p.TimeoutMS = 150
@@ -66,7 +60,6 @@ func TestTunerMeasuresMTUAndConcurrencyWithoutChangingProfile(t *testing.T) {
 		server.ServeDNS(w, m)
 	}))
 	p.Groups = []Group{{Resolvers: []string{addr}}}
-	p.Obfuscation = "xor"
 	c, err := NewClient(p, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -100,10 +93,9 @@ func TestTunerMeasuresMTUAndConcurrencyWithoutChangingProfile(t *testing.T) {
 		t.Fatal("report exposed key")
 	}
 }
-func TestConfiguredLimitsAndXORTunnelTransfer(t *testing.T) {
+func TestConfiguredLimitsAndTunnelTransfer(t *testing.T) {
 	p, _ := testProfile(t)
 	p.Adaptive = true
-	p.Obfuscation = "xor"
 	p.ResolverSettings = map[string]ResolverSettings{}
 	for _, addr := range p.ResolverPool() {
 		p.ResolverSettings[addr] = ResolverSettings{MTU: 512, UploadMTU: 32, TXWorkers: 3, RXWorkers: 2}
@@ -121,7 +113,7 @@ func TestConfiguredLimitsAndXORTunnelTransfer(t *testing.T) {
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(4 * time.Second))
-	data := bytes.Repeat([]byte("configured-obfuscated"), 300)
+	data := bytes.Repeat([]byte("configured-limits"), 300)
 	done := make(chan error, 1)
 	go func() { _, err := conn.Write(data); done <- err }()
 	out := make([]byte, len(data))

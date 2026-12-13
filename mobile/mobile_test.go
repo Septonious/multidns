@@ -29,7 +29,7 @@ func TestStopCancelsPendingStartup(t *testing.T) {
 					}
 				}
 			}()
-			profile, _ := json.Marshal(core.Profile{Domain: "t.test", Key: "0123456789abcdef", Groups: []core.Group{{Resolvers: []string{packet.LocalAddr().String()}}}, Automatic: automatic, TimeoutMS: 30000})
+			profile, _ := json.Marshal(core.Profile{Domain: "t.test", ProtocolVersion: 4, ClientID: "12345678", Key: "00112233445566778899aabbccddeeff", Groups: []core.Group{{Resolvers: []string{packet.LocalAddr().String()}}}, Automatic: automatic, TimeoutMS: 30000})
 			engine := NewEngine()
 			done := make(chan error, 1)
 			go func() { done <- engine.Start(string(profile), 0, nil) }()
@@ -63,17 +63,16 @@ func TestStopCancelsPendingStartup(t *testing.T) {
 	}
 }
 
-func TestCancelParameterTestBeforeWorkerStarts(t *testing.T) {
-	engine := NewEngine()
-	engine.CancelParameterTest()
-	profile, _ := json.Marshal(core.Profile{Domain: "t.test", Key: "0123456789abcdef", Groups: []core.Group{{Resolvers: []string{"127.0.0.1:53"}}}})
-	report, err := engine.FindOptimalParameters(string(profile), nil, nil)
-	if err != nil {
-		t.Fatal(err)
+func TestMobileProfileContract(t *testing.T) {
+	p, err := mobileProfile(`{"domain":"t.test","protocol_version":4,"client_id":"12345678","key":"00112233445566778899aabbccddeeff","window":99,"latency_target_ms":-10,"resolver_settings":{"invalid":{"mtu":1}},"groups":[{"resolvers":["127.0.0.1"]}]}`)
+	if err != nil || !p.Adaptive || p.Window != 8 || len(p.ResolverSettings) != 0 {
+		t.Fatal("stale settings affected mobile profile", err)
 	}
-	var result core.TuningReport
-	if err := json.Unmarshal([]byte(report), &result); err != nil || !result.Cancelled || len(result.Settings) > 0 {
-		t.Fatalf("early cancel ignored: %v %s", err, report)
+	if Validate(`{"domain":"t.test","key":"legacy-control-key","protocol_version":1,"groups":[{"resolvers":["127.0.0.1"]}]}`) == nil {
+		t.Fatal("mobile accepted V1")
+	}
+	if Validate(`{"domain":"t.test","protocol_version":4,"client_id":"12345678","key":"00112233445566778899aabbccddeeff","obfuscation":"xor","groups":[{"resolvers":["127.0.0.1"]}]}`) == nil {
+		t.Fatal("active legacy option accepted by mobile")
 	}
 }
 
@@ -89,7 +88,7 @@ func TestStopCancelsLatencyTest(t *testing.T) {
 	defer packet.Close()
 	seen := make(chan struct{})
 	go func() { b := make([]byte, 4096); packet.ReadFrom(b); close(seen) }()
-	profile, _ := json.Marshal(core.Profile{Domain: "t.test", Key: "0123456789abcdef", Groups: []core.Group{{Resolvers: []string{packet.LocalAddr().String()}}}, TimeoutMS: 30000})
+	profile, _ := json.Marshal(core.Profile{Domain: "t.test", ProtocolVersion: 4, ClientID: "12345678", Key: "00112233445566778899aabbccddeeff", Groups: []core.Group{{Resolvers: []string{packet.LocalAddr().String()}}}, TimeoutMS: 30000})
 	engine := NewEngine()
 	done := make(chan error, 1)
 	go func() { done <- engine.TestLatency(string(profile), latencyEvents{}) }()

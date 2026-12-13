@@ -40,6 +40,25 @@ func (r fieldReply) WriteMsg(m *dns.Msg) error {
 	return r.ResponseWriter.WriteMsg(m)
 }
 
+// Match the native bridge on the local sender, before the SOCKS handshake.
+type fieldBridgeDialer struct{}
+
+func (fieldBridgeDialer) Dial(network, address string) (net.Conn, error) {
+	return (fieldBridgeDialer{}).DialContext(context.Background(), network, address)
+}
+
+func (fieldBridgeDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.(*net.TCPConn).SetWriteBuffer(32 << 10); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
 func benchmarkField(b *testing.B, group int) {
 	p := rev4TestProfile()
 	p.Domain = "t.field.test"
@@ -132,7 +151,7 @@ func benchmarkField(b *testing.B, group int) {
 	}
 	defer socks.Close()
 	go c.ServeSOCKS(socks)
-	proxyDial, err := proxy.SOCKS5("tcp", socks.Addr().String(), nil, proxy.Direct)
+	proxyDial, err := proxy.SOCKS5("tcp", socks.Addr().String(), nil, fieldBridgeDialer{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -168,6 +187,7 @@ func benchmarkField(b *testing.B, group int) {
 		start := make(chan struct{})
 		done := make(chan error, 2*streams)
 		var received atomic.Int64
+		var writers, tailBytes, tailStart atomic.Int64
 		var at time.Time
 		var bins [90]atomic.Int64
 		var conns []net.Conn
@@ -195,6 +215,10 @@ func benchmarkField(b *testing.B, group int) {
 			go func() {
 				<-start
 				_, err := io.Copy(from, bytes.NewReader(payload))
+				if phase == "up" && writers.Add(1) == int64(streams) {
+					tailStart.Store(time.Since(at).Nanoseconds())
+					tailBytes.Store(int64(n) - received.Load())
+				}
 				done <- err
 			}()
 			go func() {
@@ -259,6 +283,10 @@ func benchmarkField(b *testing.B, group int) {
 			}
 		}
 		elapsed := time.Since(at)
+		if phase == "up" {
+			b.ReportMetric(float64(tailBytes.Load())/1024, "up-tail-KiB")
+			b.ReportMetric(float64(elapsed.Nanoseconds()-tailStart.Load())/1e6, "up-tail-ms")
+		}
 		close(stop)
 		after := c.Stats()
 		if err := <-echoDone; err != nil {

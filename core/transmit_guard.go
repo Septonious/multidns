@@ -46,7 +46,7 @@ func (g *transmitGuard) resetWindow() {
 
 func (c *Client) observeTransmitDelayLocked(p *pathState, now, sent time.Time) {
 	base := p.probeFloor
-	target := float64(c.Profile.LatencyTargetMS)
+	target := c.writeDelayTargetMS(p)
 	wide := c.wideCellularPool()
 	if base == 0 {
 		base = p.minRTT

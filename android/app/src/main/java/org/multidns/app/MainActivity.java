@@ -45,7 +45,7 @@ public final class MainActivity extends Activity {
   private boolean exportingScan, exportingDiag;
   private boolean latencyRunning;
   private boolean scanRefreshing;
-  private long statsAt, statsUploaded, statsDownloaded;
+  private final TrafficMeter meter = new TrafficMeter();
   private final Runnable refresh =
       new Runnable() {
         public void run() {
@@ -99,8 +99,8 @@ public final class MainActivity extends Activity {
     try {
       profiles = ProfileStore.load(this);
       for (int i = 0; i < profiles.length(); i++) {
-        profiles.getJSONObject(i).remove("resolver_settings");
-        profiles.getJSONObject(i).put("adaptive", true);
+        JSONObject savedProfile = profiles.getJSONObject(i);
+        if (savedProfile.optInt("protocol_version") == 4) cleanTransport(savedProfile);
       }
       if (profiles.length() > 0)
         selected = Math.min(profiles.length() - 1, getPreferences(0).getInt("selected", 0));
@@ -326,7 +326,7 @@ public final class MainActivity extends Activity {
     scanStatus = null;
     scanResults = null;
     rateSection = null;
-    statsAt = 0;
+    meter.reset();
   }
 
   private void updateDashboard() {
@@ -365,7 +365,7 @@ public final class MainActivity extends Activity {
     try {
       JSONObject stats = new JSONObject(TunnelService.stats);
       if (!stats.has("uploaded")) {
-        statsAt = 0;
+        meter.reset();
         if (downValue != null) downValue.setText("0.00");
         if (upValue != null) upValue.setText("0.00");
         if (healthValue != null) healthValue.setVisibility(View.GONE);
@@ -376,17 +376,7 @@ public final class MainActivity extends Activity {
       if (rateSection != null) rateSection.setVisibility(View.VISIBLE);
       if (healthValue != null) healthValue.setVisibility(View.VISIBLE);
       if (trafficValue != null) trafficValue.setVisibility(View.VISIBLE);
-      long now = SystemClock.elapsedRealtime();
-      long up = stats.optLong("uploaded"), down = stats.optLong("downloaded");
-      double uploadRate = 0, downloadRate = 0;
-      if (statsAt > 0 && now > statsAt && up >= statsUploaded && down >= statsDownloaded) {
-        uploadRate = (up - statsUploaded) * 0.008 / (now - statsAt);
-        downloadRate = (down - statsDownloaded) * 0.008 / (now - statsAt);
-      }
-      statsAt = now;
-      statsUploaded = up;
-      statsDownloaded = down;
-      JSONArray groups = stats.optJSONArray("groups");
+      meter.update(stats, SystemClock.elapsedRealtime());
       JSONArray resolvers = stats.optJSONArray("resolvers");
       int healthy = 0;
       for (int i = 0; resolvers != null && i < resolvers.length(); i++) {
@@ -395,8 +385,8 @@ public final class MainActivity extends Activity {
             || resolver.optString("status").equals("Degraded")
             || resolver.optString("status").equals("Standby")) healthy++;
       }
-      if (downValue != null) downValue.setText(String.format(Locale.US, "%.2f", downloadRate));
-      if (upValue != null) upValue.setText(String.format(Locale.US, "%.2f", uploadRate));
+      if (downValue != null) downValue.setText(String.format(Locale.US, "%.2f", meter.downloadMbps));
+      if (upValue != null) upValue.setText(String.format(Locale.US, "%.2f", meter.uploadMbps));
       if (healthValue != null)
         healthValue.setText(
             healthy
@@ -405,10 +395,7 @@ public final class MainActivity extends Activity {
                 + " resolvers reachable  ·  "
                 + stats.optInt("group_count", 0)
                 + " groups");
-      if (trafficValue != null)
-        trafficValue.setText(
-            String.format(
-                Locale.US, "%.1f MB received  ·  %.1f MB sent", down / 1000000.0, up / 1000000.0));
+      if (trafficValue != null) trafficValue.setText(meter.description());
       return "";
     } catch (JSONException e) {
       return "Waiting for connection statistics";
@@ -570,8 +557,11 @@ public final class MainActivity extends Activity {
                 stopLatencyTest();
                 try {
                   JSONObject config = new JSONObject(profile().toString());
-                  config.remove("resolver_settings");
-                  config.put("adaptive", true);
+                  if (config.optInt("protocol_version") != 4) {
+                    toast("Edit this server and enter Rev4 credentials before connecting");
+                    return;
+                  }
+                  cleanTransport(config);
                   pendingProfile = config.toString();
                 } catch (JSONException e) {
                   throw new IllegalStateException(e);
@@ -714,11 +704,20 @@ public final class MainActivity extends Activity {
     startManagedService(i);
   }
 
+  // Only normalize Rev4 profiles. Older credentials need explicit replacement.
+  static void cleanTransport(JSONObject p) throws JSONException {
+    for (String field : new String[] {
+      "obfuscation", "latency_target_ms", "resolver_settings", "window",
+      "loaded_rtt_limit_ms", "timeout_ms", "mode"
+    }) p.remove(field);
+    p.put("adaptive", true);
+  }
+
   private JSONObject empty() {
     try {
       return new JSONObject(
           "{\"name\":\"My"
-              + " server\",\"domain\":\"\",\"protocol_version\":4,\"client_id\":\"\",\"key\":\"\",\"groups\":[],\"rules\":[],\"default_action\":\"tunnel\",\"mode\":\"stripe\",\"app_mode\":\"all\",\"apps\":[],\"window\":8,\"timeout_ms\":1500,\"adaptive\":true,\"automatic_groups\":false,\"group_size\":2,\"group_count\":5}");
+              + " server\",\"domain\":\"\",\"protocol_version\":4,\"client_id\":\"\",\"key\":\"\",\"groups\":[],\"rules\":[],\"default_action\":\"tunnel\",\"app_mode\":\"all\",\"apps\":[],\"adaptive\":true,\"automatic_groups\":false,\"group_size\":2,\"group_count\":5}");
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
@@ -735,22 +734,19 @@ public final class MainActivity extends Activity {
     heading(index >= 0 ? "Edit server" : "Add server", "");
     LinearLayout identity = section(page, "Server", "");
     JSONObject original = index >= 0 ? profiles.optJSONObject(index) : empty();
-    Spinner revision = new Spinner(this);
-    revision.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
-        new String[] {"Rev4 · authenticated encryption", "Historical V1 · control only"}));
-    revision.setSelection(original.optInt("protocol_version", 1) == 4 ? 0 : 1);
-    text(identity, "Protocol");
-    Ui.styleSpinner(revision);
-    identity.addView(revision);
+    boolean legacy = original.optInt("protocol_version") != 4;
+    if (legacy)
+      text(identity, "Enter new Rev4 credentials to replace this legacy profile.")
+          .setTextColor(Ui.YELLOW);
     EditText name = field(identity, "Server name", original.optString("name"), false),
         domain = field(identity, "Delegated tunnel domain", original.optString("domain"), false),
-        client = field(identity, "User ID (UID)", original.optString("client_id", ""), false),
-        key = field(identity, "User authentication key", original.optString("key"), false);
+        client = field(identity, "User ID (UID)", legacy ? "" : original.optString("client_id", ""), false),
+        key = field(identity, "User authentication key", legacy ? "" : original.optString("key"), false);
     key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-    text(identity, "Rev4 requires an eight-digit UID and 32 hexadecimal characters from the server.").setTextColor(Ui.MUTED);
+    text(identity, "Rev4 uses an eight-digit UID and a 32-character hexadecimal key. Use HTTPS for privacy.").setTextColor(Ui.MUTED);
     LinearLayout paths =
         section(page, "Resolver groups", "All resolvers carry data. Groups define data backups.");
-    text(paths, "One group per line; separate members with commas.").setTextColor(Ui.MUTED);
+    text(paths, "One group per line. Separate members with commas.").setTextColor(Ui.MUTED);
     StringBuilder groups = new StringBuilder();
     JSONArray gs = original.optJSONArray("groups");
     for (int i = 0; gs != null && i < gs.length(); i++) {
@@ -789,39 +785,7 @@ public final class MainActivity extends Activity {
             error(e.getMessage());
           }
         });
-    LinearLayout tuning = fold(page, "Transport settings", "");
-    text(tuning, "Transport adapts automatically to each resolver.").setTextColor(Ui.ACCENT);
-    CheckBox xor = new CheckBox(this);
-    xor.setText("Legacy V1 XOR obfuscation (not used by Rev4)");
-    xor.setChecked(original.optString("obfuscation").equals("xor"));
-    Ui.styleCheck(xor);
-    tuning.addView(xor);
-    text(
-            tuning,
-            "Rev4 uses authenticated encryption. XOR is only a historical V1 option.")
-        .setTextColor(Ui.MUTED);
-    EditText loadedLimit =
-        field(
-            tuning,
-            "Loaded RTT budget (100–2000 ms)",
-            "" + original.optInt("loaded_rtt_limit_ms", 500),
-            false);
-    loadedLimit.setInputType(InputType.TYPE_CLASS_NUMBER);
-    text(tuning, "Adaptive target, not a guarantee during path failures.").setTextColor(Ui.MUTED);
-    EditText latencyBudget =
-        field(
-            tuning,
-            "Target added network delay (5–500 ms)",
-            "" + original.optInt("latency_target_ms", 30),
-            false);
-    latencyBudget.setInputType(InputType.TYPE_CLASS_NUMBER);
-    EditText exchangeTimeout =
-        field(
-            tuning,
-            "Maximum DNS timeout (100–30000 ms)",
-            "" + original.optInt("timeout_ms", 1500),
-            false);
-    exchangeTimeout.setInputType(InputType.TYPE_CLASS_NUMBER);
+    LinearLayout tuning = fold(page, "Group settings", "");
     CheckBox automatic = new CheckBox(this);
     automatic.setText("Automatically form groups on each connection");
     automatic.setChecked(original.optBoolean("automatic_groups", false));
@@ -845,7 +809,7 @@ public final class MainActivity extends Activity {
     text(
         tuning,
         "Automatic mode tests all candidates concurrently before connecting. Excess healthy"
-            + " resolvers stay as spares; a final group can contain fewer members. Health and group"
+            + " resolvers stay as spares. A final group can contain fewer members. Health and group"
             + " membership are refreshed while connected.");
     EditText candidatePool =
         field(
@@ -880,16 +844,6 @@ public final class MainActivity extends Activity {
           boardGroups.add(new ArrayList<>());
           renderBoard(board, members, candidatePool, boardGroups, standby);
         });
-    Spinner mode = new Spinner(this);
-    mode.setAdapter(
-        new ArrayAdapter<>(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            new String[] {"Stripe", "Affinity"}));
-    mode.setSelection(original.optString("mode").equals("affinity") ? 1 : 0);
-    text(tuning, "Scheduling mode");
-    Ui.styleSpinner(mode);
-    tuning.addView(mode);
     button(
         page,
         "Save server",
@@ -898,17 +852,10 @@ public final class MainActivity extends Activity {
             JSONObject p = new JSONObject(original.toString());
             p.put("name", name.getText().toString().trim());
             p.put("domain", domain.getText().toString().trim());
-            p.put("protocol_version", revision.getSelectedItemPosition() == 0 ? 4 : 1);
+            p.put("protocol_version", 4);
             p.put("client_id", client.getText().toString().trim());
             p.put("key", key.getText().toString());
-            p.put("mode", mode.getSelectedItemPosition() == 1 ? "affinity" : "stripe");
-            p.put("window", 8);
-            p.put("adaptive", true);
-            p.remove("resolver_settings");
-            p.put("obfuscation", revision.getSelectedItemPosition() == 1 && xor.isChecked() ? "xor" : "none");
-            p.put("loaded_rtt_limit_ms", Integer.parseInt(loadedLimit.getText().toString()));
-            p.put("latency_target_ms", Integer.parseInt(latencyBudget.getText().toString()));
-            p.put("timeout_ms", Integer.parseInt(exchangeTimeout.getText().toString()));
+            cleanTransport(p);
             p.put("automatic_groups", automatic.isChecked());
             p.put("group_size", Integer.parseInt(groupSize.getText().toString()));
             p.put("group_count", Integer.parseInt(groupCount.getText().toString()));
@@ -1763,9 +1710,9 @@ public final class MainActivity extends Activity {
             b.write(chunk, 0, n);
           }
           JSONObject p = new JSONObject(b.toString(StandardCharsets.UTF_8.name()));
-          p.remove("resolver_settings");
-          p.put("adaptive", true);
-          p.put("window", 8);
+          if (p.optInt("protocol_version") != 4)
+            throw new JSONException("A Rev4 profile is required");
+          cleanTransport(p);
           if (!p.has("key")) {
             p.put("key", "");
             profiles.put(p);

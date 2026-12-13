@@ -11,6 +11,7 @@ import (
 )
 
 type ResolverHealth struct {
+	TXDelayTargetMS     float64 `json:"tx_delay_target_ms,omitempty"`
 	TXRTTMS             float64 `json:"tx_rtt_ms,omitempty"`
 	TXVarianceMS        float64 `json:"tx_rtt_variance_ms,omitempty"`
 	TXMinMS             float64 `json:"tx_min_rtt_ms,omitempty"`
@@ -140,6 +141,7 @@ func (c *Client) healthSnapshot() []ResolverHealth {
 			copy.RXCapacity = c.readLimitLocked(p)
 			copy.RXRTTMS, copy.RXMinRTTMS, copy.ProbeFloorMS = p.rx.rtt, p.rx.minimum, p.probeFloor
 			copy.TXCapacity = p.limit
+			copy.TXDelayTargetMS = c.writeDelayTargetMS(p)
 			copy.TXRTTMS, copy.TXVarianceMS, copy.TXMinMS = p.txRTT, p.txVariance, p.minRTT
 			if p.preferTCP {
 				copy.TXCapacity = min(copy.TXCapacity, 4)

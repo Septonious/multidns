@@ -223,7 +223,7 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 			c.wakeAdmissionsLocked()
 			return
 		}
-		threshold := min(hard, p.minRTT+max(c.writeDelayTargetMS(p), 4*p.txVariance))
+		threshold := min(hard, p.minRTT+c.writeDelayTargetMS(p))
 		if p.txRTT > threshold {
 			p.delaySamples++
 		} else {
@@ -269,34 +269,22 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 	}
 }
 
-// cellularBulkDelaySlack widens the soft delay-cut latency target for a clean
-// cellular bulk path. Cellular pairs a high, variable base RTT with deep carrier
-// buffers, so the default tight target reads baseline carrier latency as queue
-// growth and cuts the window of a path that is losing nothing, capping bulk
-// upload far below the link. Loss cuts and the absolute loaded-RTT guard still
-// bound it, and local app-side bufferbloat is bounded separately by the upload
-// receive-buffer cap, so tolerating more queueing here is a throughput win with
-// its downside contained.
-//
-// This slack is deliberately NOT extended to Wi-Fi. rc5 tried a ×2 Wi-Fi slack on
-// the theory that the Wi-Fi in-flight sawtooth was spurious cutting; field traces
-// disproved it. Wi-Fi uplink buffers are shallow, so the tight delay-cut was
-// holding the window just below the loss cliff (in-flight ~400); widening it let
-// the window overshoot to ~800, where the uplink drops a whole burst at once (a
-// single sample showed ~600 timeouts), and the ordered upload window then stalls.
-// The sawtooth was the controller working, not misfiring; Wi-Fi keeps the tight
-// target.
-const cellularBulkDelaySlack = 3.0
+// Derive a per-direction delay allowance from the observed unloaded RTT and
+// smoothed jitter. The guardrail is a fraction of the existing absolute limit.
+// Capping the jitter term prevents a burst from raising its own threshold.
+func (c *Client) delayAllowanceMS(baseline, jitter float64) float64 {
+	hard := c.writeRTTLimit()
+	floor := hard / 16
+	ceiling := hard / 4
+	return min(ceiling, max(floor, baseline/2)+min(2*jitter, max(floor, baseline/2)))
+}
 
-// writeDelayTargetMS is the added latency, over a path's own baseline RTT, that
-// the soft delay cut tolerates before backing off. It is the configured latency
-// target except on a clean cellular bulk path, where it is widened.
 func (c *Client) writeDelayTargetMS(p *pathState) float64 {
-	target := float64(c.Profile.LatencyTargetMS)
-	if c.onCellular() && p.bulk > 0 && p.outcomeCount >= 32 && p.outcomeLosses*100 <= 2*p.outcomeCount {
-		target *= cellularBulkDelaySlack
+	base := p.minRTT
+	if base <= 0 || p.probeFloor > 0 && p.probeFloor < base {
+		base = p.probeFloor
 	}
-	return target
+	return c.delayAllowanceMS(base, p.txVariance)
 }
 
 // A busy downloader can increase its read window independently. The larger
@@ -388,7 +376,7 @@ func (c *Client) stableCellularUpload(p *pathState) bool {
 }
 
 func (c *Client) promptUpload(p *pathState) bool {
-	return p.txRTT > 0 && p.minRTT > 0 && p.txRTT <= p.minRTT+float64(c.Profile.LatencyTargetMS) &&
+	return p.txRTT > 0 && p.minRTT > 0 && p.txRTT <= p.minRTT+c.writeDelayTargetMS(p) &&
 		p.txRTT < c.writeRTTLimit() && !p.preferTCP
 }
 

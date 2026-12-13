@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const uploadReadBlock = 32 << 10
+
 // Keep the negotiated selective-ACK window moving across local TCP read
 // boundaries. io.Copy's synchronous Write calls otherwise drain every ~32KiB
 // batch before reading the next one, even when many resolvers have spare room.
@@ -17,6 +19,10 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 	defer s.writeMu.Unlock()
 	ctx, cancel := s.opContext(false)
 	defer cancel()
+	// sourceBytes belongs to the reader until readerDone closes. The gauge
+	// covers only bytes read by this proxy, including the read-ahead block.
+	// External apps and the local TCP stack have their own queues.
+	var sourceBytes, total int64
 	blocks := make(chan readResult, 1)
 	readerDone := make(chan struct{})
 	stopReader := context.AfterFunc(ctx, func() { _ = src.SetReadDeadline(time.Now()) })
@@ -26,12 +32,17 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 			_ = src.SetReadDeadline(time.Now())
 		}
 		<-readerDone
+		s.client.proxyUploadPending.Add(total - sourceBytes)
 	}()
 	go func() {
 		defer close(readerDone)
 		for {
-			b := make([]byte, 32*1024)
+			b := make([]byte, uploadReadBlock)
 			n, err := src.Read(b)
+			if n > 0 {
+				sourceBytes += int64(n)
+				s.client.proxyUploadPending.Add(int64(n))
+			}
 			select {
 			case blocks <- readResult{b[:n], err}:
 			case <-ctx.Done():
@@ -50,7 +61,6 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 	pending := make(map[int]completion)
 	var block []byte
 	var sourceErr error
-	var total int64
 	startSeq := s.writeSeq
 	next, acknowledged, completed := 0, 0, 0
 	active, demand := false, false
@@ -143,20 +153,29 @@ func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 		case <-ctx.Done():
 			return total, ctx.Err()
 		}
+		before := total
 		for {
 			r, ok := pending[acknowledged]
 			if !ok {
 				break
 			}
 			if r.err != nil {
+				s.accountUpload(total - before)
 				return total, r.err
 			}
 			delete(pending, acknowledged)
 			acknowledged++
 			s.writeHead.Store(startSeq + uint32(acknowledged))
 			total += int64(r.size)
-			s.client.uploaded.Add(uint64(r.size))
-			s.traffic.Add(uint64(r.size))
 		}
+		s.accountUpload(total - before)
+	}
+}
+
+func (s *Conn) accountUpload(n int64) {
+	if n > 0 {
+		s.client.proxyUploadPending.Add(-n)
+		s.client.uploaded.Add(uint64(n))
+		s.traffic.Add(uint64(n))
 	}
 }

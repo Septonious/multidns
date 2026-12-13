@@ -19,11 +19,12 @@ import (
 
 type Protector interface{ Protect(fd int) bool }
 type Stats struct {
-	SessionSeconds float64 `json:"session_seconds"`
-	DataBudget     int     `json:"data_budget"`
-	DataInFlight   int     `json:"data_in_flight"`
-	ReadInFlight   int     `json:"read_in_flight"`
-	ActiveUploads  int64   `json:"active_uploads"`
+	SessionSeconds     float64 `json:"session_seconds"`
+	DataBudget         int     `json:"data_budget"`
+	DataInFlight       int     `json:"data_in_flight"`
+	ReadInFlight       int     `json:"read_in_flight"`
+	ActiveUploads      int64   `json:"active_uploads"`
+	ProxyUploadPending int64   `json:"proxy_upload_pending_bytes"`
 
 	UploadPayloadBytes int    `json:"upload_payload_bytes"`
 	LoadedRTTLimitMS   int    `json:"loaded_rtt_limit_ms"`
@@ -110,6 +111,7 @@ type Client struct {
 	session                                                                      uint64
 	next                                                                         atomic.Uint32
 	cursor                                                                       atomic.Uint64
+	proxyUploadPending                                                           atomic.Int64
 	queries, replies, retries, waits, uploaded, downloaded                       atomic.Uint64
 	streams                                                                      atomic.Int64
 	exchanges, timeouts, dnsErrors, invalidReplies, socketErrors, networkChanges atomic.Uint64
@@ -218,7 +220,7 @@ func (c *Client) Close() {
 	c.proxies.Range(func(key, value any) bool { key.(net.Conn).Close(); return true })
 }
 func (c *Client) Stats() Stats {
-	return Stats{SessionSeconds: time.Since(c.started).Seconds(), DataBudget: cap(c.dataSlots), DataInFlight: len(c.dataSlots), ReadInFlight: len(c.readSlots), ActiveUploads: c.activeUploads.Load(), UploadPayloadBytes: c.uploadSize, LoadedRTTLimitMS: c.Profile.LoadedRTTLimitMS, TransportVersion: c.transportVersion(), PeerUploadWindow: c.peerUploadWindow.Load(), Hedges: c.hedges.Load(), DataHedges: c.dataHedges.Load(), ControlHedges: c.controlHedges.Load(), Exchanges: c.exchanges.Load(), Timeouts: c.timeouts.Load(), DNSErrors: c.dnsErrors.Load(), InvalidReplies: c.invalidReplies.Load(), SocketErrors: c.socketErrors.Load(), NetworkChanges: c.networkChanges.Load(), Queries: c.queries.Load(), Replies: c.replies.Load(), Retries: c.retries.Load(), Waits: c.waits.Load(), Uploaded: c.uploaded.Load(), Downloaded: c.downloaded.Load(), Streams: c.streams.Load()}
+	return Stats{SessionSeconds: time.Since(c.started).Seconds(), DataBudget: cap(c.dataSlots), DataInFlight: len(c.dataSlots), ReadInFlight: len(c.readSlots), ActiveUploads: c.activeUploads.Load(), ProxyUploadPending: c.proxyUploadPending.Load(), UploadPayloadBytes: c.uploadSize, LoadedRTTLimitMS: c.Profile.LoadedRTTLimitMS, TransportVersion: c.transportVersion(), PeerUploadWindow: c.peerUploadWindow.Load(), Hedges: c.hedges.Load(), DataHedges: c.dataHedges.Load(), ControlHedges: c.controlHedges.Load(), Exchanges: c.exchanges.Load(), Timeouts: c.timeouts.Load(), DNSErrors: c.dnsErrors.Load(), InvalidReplies: c.invalidReplies.Load(), SocketErrors: c.socketErrors.Load(), NetworkChanges: c.networkChanges.Load(), Queries: c.queries.Load(), Replies: c.replies.Load(), Retries: c.retries.Load(), Waits: c.waits.Load(), Uploaded: c.uploaded.Load(), Downloaded: c.downloaded.Load(), Streams: c.streams.Load()}
 }
 func (c *Client) StatsJSON() string {
 	c.adaptiveMu.Lock()

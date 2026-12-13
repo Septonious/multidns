@@ -75,7 +75,9 @@ public class AppUiTest {
     return new JSONObject()
         .put("name", "Atmoslink")
         .put("domain", "t.example.test")
-        .put("key", "ui-fixture-key-not-production")
+        .put("protocol_version", 4)
+        .put("client_id", "12345678")
+        .put("key", "00112233445566778899aabbccddeeff")
         .put("groups", groups)
         .put("rules", new JSONArray())
         .put("default_action", "tunnel")
@@ -199,19 +201,26 @@ public class AppUiTest {
               .put("rtt_ms", 43 + i * 4));
     TunnelService.stats =
         new JSONObject()
-            .put("transport_version", "0.3.5")
-            .put("uploaded", 2200000)
-            .put("downloaded", 6960000)
+            .put("transport_version", BuildConfig.VERSION_NAME)
+            .put("sample_ms", 1000)
+            .put("uploaded", 2120000)
+            .put("downloaded", 6520000)
             .put("streams", 8)
             .put("group_count", 4)
             .put("resolvers", live)
             .toString();
     ShadowSystemClock.advanceBy(Duration.ofSeconds(2));
     page(activity, "servers");
-    set(activity, "statsAt", android.os.SystemClock.elapsedRealtime() - 1000);
-    set(activity, "statsUploaded", 2120000L);
-    set(activity, "statsDownloaded", 6520000L);
+    TunnelService.stats =
+        new JSONObject(TunnelService.stats)
+            .put("sample_ms", 2000)
+            .put("uploaded", 2200000)
+            .put("downloaded", 6960000)
+            .put("proxy_upload_pending_bytes", 15360)
+            .toString();
     pageSummary(activity);
+    assertEquals("0.64", ((TextView) get(activity, "upValue")).getText().toString());
+    assertEquals("3.52", ((TextView) get(activity, "downValue")).getText().toString());
     render(activity, "connected", 360, 800);
     page(activity, "diagnostics");
     render(activity, "resolvers-live", 360, 800);

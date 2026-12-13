@@ -61,7 +61,6 @@ func TestRev4ProfileAndCapacity(t *testing.T) {
 		{ProtocolVersion: 3, Domain: p.Domain, ClientID: p.ClientID, Key: p.Key, Groups: p.Groups},
 		{ProtocolVersion: 4, Domain: p.Domain, ClientID: "phone", Key: p.Key, Groups: p.Groups},
 		{ProtocolVersion: 4, Domain: p.Domain, ClientID: p.ClientID, Key: "00000000000000000000000000000000", Groups: p.Groups},
-		{ProtocolVersion: 4, Domain: p.Domain, ClientID: p.ClientID, Key: p.Key, Groups: p.Groups, Obfuscation: "xor"},
 	} {
 		if e := bad.Validate(); e == nil {
 			t.Fatal("invalid Rev4 profile accepted")

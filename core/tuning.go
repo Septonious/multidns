@@ -202,7 +202,7 @@ func (c *Client) FindOptimalParameters(ctx context.Context, emit func(string)) T
 					result.Trials = append(result.Trials, trial)
 					// Allow normal jitter, but reject a concurrency step that adds queue
 					// delay or loss. A 10% rate gain is needed to justify extra workers.
-					limit := min(c.writeRTTLimit(), result.BaselineMS+max(float64(c.Profile.LatencyTargetMS), result.BaselineMS*.5))
+					limit := min(c.writeRTTLimit(), result.BaselineMS+c.delayAllowanceMS(result.BaselineMS, 0))
 					stable := trial.stableWithin(limit)
 					// Confirm a latency-only failure once. Scheduling jitter must not lock
 					// an otherwise capable resolver to one worker; loss still stops growth.

@@ -1,10 +1,10 @@
-# MultiDNS 4.2.4-rc5
+# MultiDNS 4.2.4-rc6
 
-This field candidate updates the Android and Go clients. The existing 4.2.3
-server, profiles and credentials remain compatible. Use the Android artifact
-from this branch's Rev4 qualification run. The repository's historical
-`dist/` directory does not track candidate builds.
+This field candidate targets Android ARM64 and Linux amd64. It keeps the
+Rev4.2 wire format and existing Rev4 credentials. The app and packaged server
+accept Rev4 only. Existing 4.2.3 Rev4 servers can remain in place.
 
+[RC6 upload queues, measurement and integration](docs/REV4_RC_4.2.4_RC6.md) ·
 [RC5 upload ramp and field plan](docs/REV4_RC_4.2.4_RC5.md) ·
 [RC4 cellular uploads and field plan](docs/REV4_RC_4.2.4_RC4.md) ·
 [RC3 upload recovery and field plan](docs/REV4_RC_4.2.4_RC3.md) ·
@@ -15,7 +15,7 @@ from this branch's Rev4 qualification run. The repository's historical
 MultiDNS is a Go DNS tunnel and Android VPN with resolver groups, profiles,
 authenticated health checks and split routing. Rev4.2 authenticates messages
 and checks for replay. It provides no payload confidentiality. Use end-to-end
-encryption such as HTTPS for sensitive traffic. Keep legacy V1 credentials separate.
+encryption such as HTTPS for sensitive traffic.
 
 ## Build and qualify
 
@@ -25,31 +25,30 @@ The qualification workflow pins Go 1.27.1.
 go mod verify
 go test -race -p=1 ./...
 go vet ./...
-bash scripts/build-binaries.sh
+bash scripts/build-bundle.sh
 ```
 
-The Rev4 workflow also repeats integration tests, verifies Go formatting,
-builds Linux AMD64/ARM64 and Android, runs local authenticated forwarding and
-management smoke tests, and checks Android lint, unit tests, native alignment,
-APK signing and artifact checksums. Debug APKs are intended for field tests.
+Both workflows publish one ZIP named
+`multidns-<version>-amd64-arm64-v8a.zip`. Local builds put it in `build/`.
+Use a Linux host with Java 17+, Android SDK 35, build tools 35.0.0, NDK
+28.0.13004108, Python 3, Git, zip and unzip. Set `ANDROID_HOME` to the SDK.
+The historical files in `dist/` are excluded.
+
+- `multidns-server-linux-amd64` is the executable server.
+- `multidns-arm64-v8a-debug.apk` is the debug-signed field app.
+
+The build checks both architectures, matching versions, native exports,
+signature, alignment and the exact ZIP contents. Compare the ZIP SHA-256
+with the matching build log. A different debug signing key can prevent an
+in-place APK update. Keep a consistent key across local builds with
+`MULTIDNS_DEBUG_KEYSTORE`.
 
 ## Installation
 
-Use the trusted matching Linux artifact. Verify the archive and extracted
-SHA256SUMS before installing. The supplied installer archives the known
-previous installation, binds to an explicitly configured address, generates
-a random user credential, configures systemd, and restores the previous
-installation on startup failure.
-
-```sh
-sudo bash install-rev4 t.example.com 192.0.2.10:53 10000001
-```
-
-The installer prints the UID and new credential once. The server registry
-belongs in a protected environment file (see
-[server.env.example](deploy/server.env.example)). Never put real credentials
-in source or diagnostics. Use only DNS infrastructure you are authorized to
-use. Configure DNS delegation and UDP/TCP access separately.
+The historical `deploy/install-rev4` requires a different release layout
+and version. Do not use it with this ZIP. Keep server credentials in a
+protected registry outside the repository. Use DNS infrastructure you
+are authorized to use.
 
 For an existing Rev4 installation, use a trusted matching server binary and
 `sudo multidns update` (newest compatible root-owned regular file in
@@ -60,15 +59,11 @@ service is active and an authenticated client probe succeeds.
 
 ## Client
 
-Select Rev4 in the Android profile, with the assigned UID and 32 hexadecimal
-characters from the server. The CLI provides a local SOCKS5 endpoint.
+Use an eight-digit UID and the server-issued 32-character hexadecimal
+credential. Existing V1 profiles require new Rev4 credentials. The profile
+editor preserves routing and group choices. The mobile engine chooses
+transport settings automatically.
 
-```sh
-multidns-client -profile profile.json -listen 127.0.0.1:1080
-```
-
-Profiles use `protocol_version: 4`, `client_id` as the UID, and `key`
-as the credential. Existing historical V1 profiles remain explicit controls.
 Split routing applies ordered rules (domain suffix/exact, CIDR, port and
 protocol). The first match wins with `default_action` as fallback. Android
 app exclusion occurs before destination rules.

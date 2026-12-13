@@ -24,7 +24,10 @@ LOCAL_C_INCLUDES := \
 LOCAL_CFLAGS := -DFD_SET_DEFINED -DSOCKLEN_T_DEFINED -DENABLE_LIBRARY
 LOCAL_CFLAGS += -fno-stack-clash-protection $(VERSION_CFLAGS)
 LOCAL_STATIC_LIBRARIES := yaml lwip hev-task-system
-LOCAL_LDFLAGS := -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384
+# Only the HEV bridge to our in-process SOCKS proxy uses this binder.
+LOCAL_SRC_FILES += $(MULTIDNS_PATH)/local-buffer.c
+LOCAL_LDFLAGS += -Wl,--wrap=hev_socks5_session_bind
+LOCAL_LDFLAGS += -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384
 include $(BUILD_SHARED_LIBRARY)
 
 LOCAL_PATH := $(MULTIDNS_PATH)

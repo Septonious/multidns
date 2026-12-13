@@ -71,13 +71,15 @@ func (c *Client) SummaryJSON() string {
 	groups := len(c.groups)
 	c.adaptiveMu.Unlock()
 	b, _ := json.Marshal(struct {
-		Version    string            `json:"transport_version"`
-		Uploaded   uint64            `json:"uploaded"`
-		Downloaded uint64            `json:"downloaded"`
-		Streams    int64             `json:"streams"`
-		GroupCount int               `json:"group_count"`
-		Resolvers  []resolverSummary `json:"resolvers"`
-		Debug      bool              `json:"debug_enabled"`
-	}{c.transportVersion(), c.uploaded.Load(), c.downloaded.Load(), c.streams.Load(), groups, rows, c.DiagnosticsEnabled()})
+		SampleMS           int64             `json:"sample_ms"`
+		ProxyUploadPending int64             `json:"proxy_upload_pending_bytes"`
+		Version            string            `json:"transport_version"`
+		Uploaded           uint64            `json:"uploaded"`
+		Downloaded         uint64            `json:"downloaded"`
+		Streams            int64             `json:"streams"`
+		GroupCount         int               `json:"group_count"`
+		Resolvers          []resolverSummary `json:"resolvers"`
+		Debug              bool              `json:"debug_enabled"`
+	}{time.Since(c.started).Milliseconds(), c.proxyUploadPending.Load(), c.transportVersion(), c.uploaded.Load(), c.downloaded.Load(), c.streams.Load(), groups, rows, c.DiagnosticsEnabled()})
 	return string(b)
 }

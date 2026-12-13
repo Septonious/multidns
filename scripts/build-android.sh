@@ -19,7 +19,7 @@ git -C build-deps/hev submodule update --init --recursive --depth 1
 go install "golang.org/x/mobile/cmd/gomobile@$MOBILE_VERSION"
 go install "golang.org/x/mobile/cmd/gobind@$MOBILE_VERSION"
 export PATH="$(go env GOPATH)/bin:$PATH"
-gomobile bind -target=android/arm64,android/amd64 -androidapi=24 \
+gomobile bind -target=android/arm64 -androidapi=24 \
  -ldflags='-s -w -extldflags=-Wl,-z,max-page-size=16384' \
  -o android/app/libs/multidns.aar ./mobile
 mkdir -p android/app/src/main/assets/licenses

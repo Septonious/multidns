@@ -50,7 +50,7 @@ func (c *Client) observeReceiveDelayLocked(p *pathState, elapsed time.Duration, 
 	}
 	ms := float64(elapsed.Microseconds()) / 1000
 	excess := max(0, ms-base-80)
-	if c.readGuard.observe(now, now.Add(-elapsed), excess, float64(c.Profile.LatencyTargetMS), c.leasedReads, cap(c.readSlots)) {
+	if c.readGuard.observe(now, now.Add(-elapsed), excess, c.delayAllowanceMS(base, p.rx.variance), c.leasedReads, cap(c.readSlots)) {
 		c.wakeAdmissionsLocked()
 	}
 }

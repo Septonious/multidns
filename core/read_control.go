@@ -65,7 +65,7 @@ func (c *Client) updateReadCapacityLocked(addr string, p *pathState, size int, e
 			r.rtt = .875*r.rtt + .125*ms
 		}
 		r.checked = now
-		threshold := min(c.writeRTTLimit(), r.minimum+max(80, max(float64(c.Profile.LatencyTargetMS), 4*r.variance)))
+		threshold := min(c.writeRTTLimit(), r.minimum+max(80, c.delayAllowanceMS(r.minimum, r.variance)))
 		if r.rtt > threshold {
 			r.delaySamples++
 		} else {

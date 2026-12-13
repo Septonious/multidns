@@ -35,8 +35,6 @@ type Profile struct {
 	ProtocolVersion  int                         `json:"protocol_version,omitempty"`
 	LoadedRTTLimitMS int                         `json:"loaded_rtt_limit_ms,omitempty"`
 	ResolverSettings map[string]ResolverSettings `json:"resolver_settings,omitempty"`
-	LatencyTargetMS  int                         `json:"latency_target_ms,omitempty"`
-	Obfuscation      string                      `json:"obfuscation,omitempty"`
 
 	Pool       []string `json:"resolver_pool,omitempty"`
 	Automatic  bool     `json:"automatic_groups"`
@@ -59,12 +57,20 @@ type Profile struct {
 }
 
 func ParseProfile(s string) (Profile, error) {
-	var p Profile
-	e := json.Unmarshal([]byte(s), &p)
-	if e == nil {
-		e = p.Validate()
+	var input struct {
+		Profile
+		Obfuscation string `json:"obfuscation"`
 	}
-	return p, e
+	if err := json.Unmarshal([]byte(s), &input); err != nil {
+		return Profile{}, err
+	}
+	// Older exports often contain "none". Reject an active setting rather
+	// than silently sending bytes with a different wire format.
+	if input.Obfuscation != "" && input.Obfuscation != "none" {
+		return Profile{}, fmt.Errorf("unsupported legacy obfuscation setting")
+	}
+	err := input.Validate()
+	return input.Profile, err
 }
 func (p *Profile) Validate() error {
 	p.Domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(p.Domain)), ".")
@@ -91,27 +97,15 @@ func (p *Profile) Validate() error {
 		if _, e := identity.ParseCredential(p.Key); e != nil {
 			return fmt.Errorf("Rev4 requires a nonzero 32-character hexadecimal credential")
 		}
-		if p.Obfuscation == "xor" {
-			return fmt.Errorf("Rev4 uses authenticated encryption, not XOR")
-		}
 		if uploadCapacity(*p) < 32 || downloadCapacity(*p) < 32 {
 			return fmt.Errorf("domain does not leave enough Rev4 payload space")
 		}
-	}
-	if p.Obfuscation != "" && p.Obfuscation != "none" && p.Obfuscation != "xor" {
-		return fmt.Errorf("obfuscation must be none or xor")
 	}
 	if p.LoadedRTTLimitMS == 0 {
 		p.LoadedRTTLimitMS = 500
 	}
 	if p.LoadedRTTLimitMS < 100 || p.LoadedRTTLimitMS > 2000 {
 		return fmt.Errorf("loaded RTT limit must be 100..2000 ms")
-	}
-	if p.LatencyTargetMS == 0 {
-		p.LatencyTargetMS = 30
-	}
-	if p.LatencyTargetMS < 5 || p.LatencyTargetMS > 500 {
-		return fmt.Errorf("latency target must be 5..500 ms")
 	}
 	normalized := map[string]ResolverSettings{}
 	for addr, settings := range p.ResolverSettings {

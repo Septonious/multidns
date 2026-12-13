@@ -11,44 +11,9 @@ import (
 	"github.com/miekg/dns"
 )
 
-// 4.1.0-rc1 carried the MAC-only envelope (transport/v4/wire): HMAC-SHA256
-// authentication + replay + request binding, no GCM confidentiality, 24-byte
-// overhead. 4.1.0-rc2 raised the upload selective-ACK reorder window so a single
-// upload flow scales across a large resolver pool; the larger bound is symmetric,
-// so client and server must run the same revision (it does not interoperate with
-// rc1 upgraded-upload streams, nor with the 4.0.0-rc11 GCM wire). 4.1.0-rc3 makes
-// bulk dispatch loss-aware: rate-limited resolvers (low RTT, hard throughput cap)
-// are parked from the upload/download flood so their drops stop sawtoothing the
-// shared window. 4.1.0-rc4 hardens the mobile path: a bounded upload receive
-// buffer kills the post-test "phantom upload" backlog drain, the loss-aware
-// dispatch gains a quadratic penalty and a hysteretic park latch so a rate-limited
-// low-RTT path cannot leak back in, and a bearer signal lets cellular tolerate its
-// high baseline RTT (more delay slack for clean bulk paths, a tighter local buffer)
-// to lift the cellular upload ceiling.
-//
-// 4.2.0-rc5 cuts per-query wire overhead, which — unlike the dispatch work above —
-// lifts throughput by the same fraction on every bearer and pool size, because it
-// raises the application bytes each upload query carries. The envelope header drops
-// from 16 to 8 bytes (transport/v4/wire Rev4.2), the RPC stream id shrinks from 4
-// bytes to 2 (streams are bounded by maxStreams), and the 4-byte selective-ACK is
-// removed from upload (opWrite) frames entirely: it only ever acknowledged the
-// download direction and is carried redundantly on the continuous opRead flow, so
-// an upload frame never needed it. Total upload framing falls from 37 to 23 bytes,
-// so an upload query that packed ~109 application bytes now packs ~123. This is an
-// incompatible wire change; the transport version bump keeps client and server on
-// one revision.
-//
-// 4.2.1-rc6 keeps rc5's wire format (the overhead cut) but reverts two rc5
-// congestion changes that field-tested as a Wi-Fi upload regression. rc5 had
-// widened the soft delay cut on clean Wi-Fi bulk and pushed the bulk-upload hedge
-// out to the stall boundary; traces showed the Wi-Fi window then overshooting to
-// ~800 in-flight, the shallow uplink dropping a whole burst (~600 timeouts in one
-// sample), and the un-hedged losses head-of-line-stalling the ordered upload flow.
-// The Wi-Fi delay slack and the aggressive bulk-upload hedge are both restored to
-// their rc4 behavior; cellular (which has the deep buffers the slack was built for)
-// is unchanged. Wire-compatible with rc5 — a client and server differing only
-// between rc5 and rc6 interoperate.
-const TransportVersion = "4.2.4-rc5"
+// This identifies the build. The Rev4.2 wire version and authenticated
+// envelope are unchanged. See docs/REV4_RC_4.2.4_RC6.md for field testing.
+const TransportVersion = "4.2.4-rc6"
 
 // Upload (opWrite) frames omit the selective-ACK and carry rev4RPCBase bytes of
 // header. Frames that acknowledge the download direction (opRead and the control

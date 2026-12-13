@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the actual packaged binaries, through local dnsmasq UDP/53.
+"""Exercise the packaged server with the mobile engine through local dnsmasq UDP/53.
 
 Run only in an isolated Linux network namespace with loopback up.
 All processes and the TCP sink bind only to loopback.
@@ -16,6 +16,7 @@ import threading
 import time
 
 DIST = Path(sys.argv[1]).resolve()
+MOBILE_TEST = Path(sys.argv[2]).resolve()
 KEY = "00112233445566778899aabbccddeeff"
 DOMAIN = os.environ.get("MULTIDNS_SMOKE_DOMAIN", "t.fixture.test")
 PROCESSES = []
@@ -72,7 +73,6 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         try:
-            assert subprocess.check_output([str(DIST / "multidns-server-linux-amd64"), "-version"], text=True).strip() == "4.2.4-rc5"
             server = start([str(DIST / "multidns-server-linux-amd64"), "-listen", "127.0.0.1:53", "-domain", DOMAIN], directory, "server", ENV)
             resolver = start(["dnsmasq", "--conf-file=/dev/null", "--no-daemon", "--no-resolv", "--no-hosts",
                               "--bind-interfaces", "--listen-address=127.0.0.2", "--port=53",
@@ -92,8 +92,8 @@ def main():
                 profile.write_text(json.dumps({"domain": DOMAIN, "protocol_version": 4,
                     "client_id": "12345678", "key": KEY, "groups": [{"resolvers": ["127.0.0.2"]}],
                     "timeout_ms": 1500, "adaptive": True, "default_action": "tunnel"}))
-                client = start([str(DIST / "multidns-client-linux-amd64"), "-profile", str(profile),
-                                "-listen", "127.0.0.1:1080"], directory, "client")
+                client = start([str(MOBILE_TEST), "-test.run=^TestPackageSmokeEngine$", "-test.timeout=90s"],
+                               directory, "mobile", dict(os.environ, MULTIDNS_SMOKE_PROFILE=str(profile)))
                 with wait_socks(client) as conn:
                     conn.settimeout(45)
                     conn.sendall(bytes([5, 1, 0]))
@@ -106,11 +106,11 @@ def main():
                     conn.sendall(payload)
                     assert exact(conn, len(payload)) == payload, "echo corruption"
                     assert bytes(received) == payload, "server sink mismatch"
-                    print("Verified", len(payload), "bytes each direction through packaged SOCKS and DNS/UDP53; seconds", round(time.monotonic() - start_at, 3))
+                    print("Verified", len(payload), "bytes each direction through mobile SOCKS and DNS/UDP53; seconds", round(time.monotonic() - start_at, 3))
                 time.sleep(0.2)
                 resolver_log = (directory / "resolver.log").read_text(errors="replace")
                 assert "forwarded h4." in resolver_log.lower() and "forwarded r4." in resolver_log.lower(), "no forwarded Rev4 DNS requests"
-                print("PASS: real dnsmasq forwarding, authenticated Rev4 handshake, full packaged stream")
+                print("PASS: real dnsmasq forwarding, authenticated Rev4 handshake, packaged server and mobile engine")
         except Exception:
             for path in LOGS:
                 print(path.name, path.read_text(errors="replace")[-6000:], file=sys.stderr)

@@ -64,44 +64,28 @@ func (stubNoBuffer) SetDeadline(time.Time) error      { return nil }
 func (stubNoBuffer) SetReadDeadline(time.Time) error  { return nil }
 func (stubNoBuffer) SetWriteDeadline(time.Time) error { return nil }
 
-// A clean cellular bulk path tolerates more queueing before a delay cut, so its
-// window can grow over cellular's high baseline RTT; every other case — Wi-Fi
-// included — keeps the tight default, because Wi-Fi's shallow uplink buffer makes a
-// wider window overshoot into burst loss (rc5 field-disproved a Wi-Fi slack).
-func TestWriteDelayTargetWidensForCleanCellularBulk(t *testing.T) {
-	p, _ := testProfile(t)
-	p.Adaptive = true
-	p.Groups = []Group{{Name: "g", Resolvers: []string{"192.0.2.1:53"}}}
-	if err := p.Validate(); err != nil {
-		t.Fatal(err)
+func TestRev4DelayTargetTracksPathAndBoundsSpikes(t *testing.T) {
+	c := &Client{Profile: Profile{LoadedRTTLimitMS: 500}}
+	path := &pathState{minRTT: 20, probeFloor: 110}
+	fast := c.writeDelayTargetMS(path)
+	path.minRTT = 60
+	slow := c.writeDelayTargetMS(path)
+	path.txVariance = 5
+	jitter := c.writeDelayTargetMS(path)
+	if !(fast > 0 && fast < slow && slow < jitter) {
+		t.Fatal(fast, slow, jitter)
 	}
-	c, err := NewClient(p, nil)
-	if err != nil {
-		t.Fatal(err)
+	path.txVariance = 5000
+	if c.writeDelayTargetMS(path) > c.writeRTTLimit()/4 {
+		t.Fatal("outlier disabled the soft guard")
 	}
-	t.Cleanup(c.Close)
-	base := float64(c.Profile.LatencyTargetMS)
-
-	path := &pathState{bulk: 2, outcomeCount: 64} // clean (0 losses), carrying bulk
-
-	// Wi-Fi (and unknown) keep the tight target — the window must stay below the
-	// shallow uplink's loss cliff.
-	c.SetBearer("wifi")
-	if got := c.writeDelayTargetMS(path); got != base {
-		t.Fatalf("wifi target = %v, want default %v", got, base)
+	path.minRTT, path.txVariance, path.probeFloor = 0, 0, 20
+	if c.writeDelayTargetMS(path) != fast {
+		t.Fatal("probe-only startup lost its baseline")
 	}
 	c.SetBearer("cellular")
-	if got := c.writeDelayTargetMS(path); got <= base {
-		t.Fatalf("clean cellular bulk target = %v, want > %v", got, base)
-	}
-	// Lossy cellular bulk must not be widened — a wider window there just floods.
-	lossy := &pathState{bulk: 2, outcomeCount: 64, outcomeLosses: 20}
-	if got := c.writeDelayTargetMS(lossy); got != base {
-		t.Fatalf("lossy cellular target = %v, want default %v", got, base)
-	}
-	// Interactive (no bulk in flight) stays tight even on cellular.
-	idle := &pathState{bulk: 0, outcomeCount: 64}
-	if got := c.writeDelayTargetMS(idle); got != base {
-		t.Fatalf("non-bulk cellular target = %v, want default %v", got, base)
+	path.bulk, path.outcomeCount = 8, 64
+	if c.writeDelayTargetMS(path) != fast {
+		t.Fatal("bearer label alone widened delay target")
 	}
 }

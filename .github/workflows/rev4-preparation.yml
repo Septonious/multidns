@@ -1,8 +1,9 @@
 name: Rev4 qualification
 on:
   push:
-    branches: [transport-rev4, transport-rev4-rc8, transport-rev4-4.2.4-rc5]
+    branches: [transport-rev4, transport-rev4-rc8, 'transport-rev4-*-rc*']
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 concurrency:
@@ -30,18 +31,18 @@ jobs:
       - run: go test -mod=readonly -race -count=1 -timeout=300s -p=1 ./...
       - run: go vet -mod=readonly ./...
       - name: Qualify directional pacing and the download-to-upload handoff
-        if: github.ref_name == 'transport-rev4-4.2.4-rc5'
+        if: startsWith(github.ref_name, 'transport-rev4-4.')
         run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4DirectionalHandoff$' -benchtime=1x -count=1 -timeout=90s -v
       - name: Confirm independent 16 MB HTTPS speed tests over a local Rev4 tunnel
-        if: github.ref_name == 'transport-rev4-4.2.4-rc5'
+        if: startsWith(github.ref_name, 'transport-rev4-4.')
         run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4SpeedTest$' -benchtime=1x -count=1 -timeout=160s -v
       - name: Compare 38 single paths with 19 pairs on loopback
-        if: github.ref_name == 'transport-rev4-4.2.4-rc5'
+        if: startsWith(github.ref_name, 'transport-rev4-4.')
         env:
           MULTIDNS_FIELD_LONG: '1'
         run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4Field$' -benchtime=1x -count=1 -timeout=180s -v
       - name: Exercise foreground bursts and mixed cellular delay and loss on loopback
-        if: github.ref_name == 'transport-rev4-4.2.4-rc5'
+        if: startsWith(github.ref_name, 'transport-rev4-4.')
         env:
           MULTIDNS_FIELD_LONG: '2'
           MULTIDNS_FIELD_CELLULAR: '1'
@@ -49,45 +50,14 @@ jobs:
           GOMAXPROCS: '2'
         run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4Field$' -benchtime=1x -count=1 -timeout=210s -v
       - name: Measure upload startup after a network change on a shared loopback link
-        if: github.ref_name == 'transport-rev4-4.2.4-rc5'
+        if: startsWith(github.ref_name, 'transport-rev4-4.')
         env:
           MULTIDNS_FIELD_HANDOVER: '1'
           GOMAXPROCS: '2'
         run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4Field$/^38x1$' -benchtime=1x -count=1 -timeout=120s -v
       - run: |
-          for f in deploy/multidns deploy/install-rev4 scripts/test-management.sh; do bash -n "$f"; done
-  linux:
-    needs: test
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.1'
-      - run: |
-          rm -rf dist
-          bash scripts/build-binaries.sh
-          install -m 755 deploy/multidns deploy/install-rev4 dist/
-          install -m 644 deploy/multidns.service deploy/server.env.example dist/
-          git rev-parse HEAD > dist/SOURCE_COMMIT
-          go version > dist/GO_VERSION
-          version="$(dist/multidns-server-linux-amd64 -version)"
-          printf 'MultiDNS %s field candidate.\n' "$version" > dist/STATUS
-          cp docs/REV4_RC*.md dist/
-          (cd dist && sha256sum multidns* install-rev4 server.env.example SOURCE_COMMIT GO_VERSION STATUS REV4*.md > SHA256SUMS && sha256sum -c SHA256SUMS)
-      - name: Test management selection
-        run: sudo bash scripts/test-management.sh dist/multidns-server-linux-amd64 dist/multidns-client-linux-amd64 dist/multidns-server-linux-arm64
-      - name: Packaged authenticated local UDP/53 smoke
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends dnsmasq-base
-          sudo unshare --net bash -c 'ip link set lo up; exec python3 "$1" "$2"' _ "$PWD/scripts/rev4-package-smoke.py" "$PWD/dist"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: multidns-rev4-linux-${{ github.sha }}
-          path: dist/
-          if-no-files-found: error
-  android:
+          for f in deploy/multidns deploy/install-rev4 scripts/test-management.sh scripts/build-*.sh; do bash -n "$f"; done
+  bundle:
     needs: test
     runs-on: ubuntu-24.04
     steps:
@@ -108,25 +78,31 @@ jobs:
           sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
           test -x "$sdkmanager"
           "$sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.0.13004108'
-      - run: ANDROID_PACKAGE_ONLY=1 bash scripts/build-android.sh
-      # Package and upload the APK right after it is built, before the unit-test
-      # gate. The debug APK is complete at this point (assembleDebug + native
-      # checks ran in build-android.sh), so a transient test-infra failure (e.g.
-      # Robolectric's runtime jar failing to download) never blocks delivery of
-      # the field-test artifact.
-      - run: |
-          mkdir -p rev4-android
-          cp android/app/build/outputs/apk/debug/app-debug.apk rev4-android/multidns-debug.apk
-          git rev-parse HEAD > rev4-android/SOURCE_COMMIT
-          go version > rev4-android/GO_VERSION
-          printf 'Rev4 field candidate. Physical qualification pending.\n' > rev4-android/STATUS
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs rev4-android/multidns-debug.apk > rev4-android/SIGNATURE.txt
-          (cd rev4-android && sha256sum multidns-debug.apk SOURCE_COMMIT GO_VERSION STATUS SIGNATURE.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - name: Build and verify Linux amd64 server and Android arm64-v8a APK
+        id: bundle
+        run: bash scripts/build-bundle.sh
+      - name: Check packaged server and management selection
+        env:
+          ARCHIVE: ${{ steps.bundle.outputs.archive }}
+        run: |
+          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/verified"
+          server="$RUNNER_TEMP/verified/multidns-server-linux-amd64"
+          test -x "$server"
+          sudo bash scripts/test-management.sh "$server"
+      - name: Smoke test packaged server with mobile engine on isolated loopback
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends dnsmasq-base
+          go test -mod=readonly -c -o "$RUNNER_TEMP/mobile.test" ./mobile
+          sudo unshare --net bash -c 'ip link set lo up; exec python3 "$1" "$2" "$3"' \
+            _ "$PWD/scripts/rev4-package-smoke.py" "$RUNNER_TEMP/verified" "$RUNNER_TEMP/mobile.test"
+      # Publish the already verified ZIP as-is, before optional Android dependency downloads.
+      - uses: actions/upload-artifact@v7
         with:
-          name: multidns-rev4-android-${{ github.sha }}
-          path: rev4-android/
+          path: ${{ steps.bundle.outputs.archive }}
+          archive: false
           if-no-files-found: error
+          retention-days: 30
       - name: Android lint and unit tests
         shell: bash
         run: |
@@ -150,11 +126,3 @@ jobs:
               sleep $((attempt * 15))
             done
           done
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: rev4-android-test-evidence-${{ github.sha }}
-          path: |
-            android/app/build/reports/lint-results-debug.html
-            android/app/build/reports/tests/testDebugUnitTest/
-            android/app/build/test-results/testDebugUnitTest/
