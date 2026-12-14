@@ -1,9 +1,0 @@
-?   	github.com/Septonious/multidns/cmd/client	[no test files]
-?   	github.com/Septonious/multidns/cmd/scanner	[no test files]
-?   	github.com/Septonious/multidns/cmd/server	[no test files]
-ok  	github.com/Septonious/multidns/core	33.297s
---- FAIL: TestStopCancelsLatencyTest (0.50s)
-    mobile_test.go:105: latency test ignored cancellation
-FAIL
-FAIL	github.com/Septonious/multidns/mobile	1.310s
-FAIL

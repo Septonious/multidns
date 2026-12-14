@@ -37,13 +37,19 @@ func (c *Client) boundLocalUploadBuffer(conn net.Conn) {
 
 // ServeSOCKS serves a loopback SOCKS5 proxy, including RFC1928 UDP associations.
 func (c *Client) ServeSOCKS(l net.Listener) error {
-	go func() { <-c.ctx.Done(); l.Close() }()
+	stop := context.AfterFunc(c.ctx, func() { _ = l.Close() })
+	defer stop()
 	for {
 		conn, e := l.Accept()
 		if e != nil {
 			return e
 		}
 		c.proxies.Store(conn, true)
+		if c.ctx.Err() != nil {
+			c.proxies.Delete(conn)
+			_ = conn.Close()
+			return net.ErrClosed
+		}
 		go c.handleSOCKS(conn)
 	}
 }
@@ -158,7 +164,10 @@ func (c *Client) handleSOCKS(conn net.Conn) {
 		conn.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	defer remote.Close()
+	closeRemote := sync.OnceFunc(func() { _ = remote.Close() })
+	stop := context.AfterFunc(c.ctx, closeRemote)
+	defer stop()
+	defer closeRemote()
 	// Apply backpressure before replying to CONNECT. Avoid changing direct routes.
 	if _, ok := remote.(*Conn); ok {
 		c.boundLocalUploadBuffer(conn)
@@ -170,22 +179,30 @@ func (c *Client) handleSOCKS(conn net.Conn) {
 	remote.SetDeadline(time.Time{})
 	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		var err error
 		if tunnel, ok := remote.(*Conn); ok && tunnel.queuedACK {
 			// Each accepted byte is already in the bounded server reorder queue.
 			// A flush after every local TCP read adds a DNS RTT per ~32KiB and
 			// stalls the next batch. Half-close below is the final commit barrier.
-			tunnel.copyUpload(conn)
+			_, err = tunnel.copyUpload(conn)
 		} else {
-			io.Copy(remote, conn)
+			_, err = io.Copy(remote, conn)
 		}
-		if cw, ok := remote.(interface{ CloseWrite() error }); ok {
-			cw.CloseWrite()
+		// Half-close only after the complete prefix has arrived. A failed
+		// transfer can leave a gap that no subsequent barrier can commit.
+		if err == nil {
+			if cw, ok := remote.(interface{ CloseWrite() error }); ok {
+				err = cw.CloseWrite()
+			}
 		}
-		close(done)
+		if err != nil {
+			closeRemote()
+		}
 	}()
 	io.Copy(conn, remote)
 	conn.Close()
-	remote.Close()
+	closeRemote()
 	<-done
 }
 
@@ -298,7 +315,10 @@ func (r *byteReader) Read(p []byte) (int, error) {
 
 type datagramConn struct {
 	net.Conn
-	readMu, writeMu sync.Mutex
+	readMu, writeMu   sync.Mutex
+	header            [4]byte
+	headerN, payloadN int
+	payload           []byte
 }
 
 func (d *datagramConn) Write(b []byte) (int, error) {
@@ -318,17 +338,28 @@ func (d *datagramConn) Write(b []byte) (int, error) {
 func (d *datagramConn) Read(b []byte) (int, error) {
 	d.readMu.Lock()
 	defer d.readMu.Unlock()
-	var h [4]byte
-	if _, e := io.ReadFull(d.Conn, h[:]); e != nil {
-		return 0, e
+	// A deadline may interrupt either part of a frame. Keep that prefix so
+	// a caller that clears the deadline resumes on the same packet.
+	if d.headerN < len(d.header) {
+		n, err := io.ReadFull(d.Conn, d.header[d.headerN:])
+		d.headerN += n
+		if err != nil {
+			return 0, err
+		}
 	}
-	n := int(binary.BigEndian.Uint32(h[:]))
-	if n > 65507 {
+	size := binary.BigEndian.Uint32(d.header[:])
+	if size > 65507 {
 		return 0, fmt.Errorf("invalid datagram length")
 	}
-	data := make([]byte, n)
-	if _, e := io.ReadFull(d.Conn, data); e != nil {
-		return 0, e
+	if d.payload == nil {
+		d.payload = make([]byte, size)
 	}
-	return copy(b, data), nil
+	n, err := io.ReadFull(d.Conn, d.payload[d.payloadN:])
+	d.payloadN += n
+	if err != nil {
+		return 0, err
+	}
+	copied := copy(b, d.payload)
+	d.payload, d.headerN, d.payloadN = nil, 0, 0
+	return copied, nil
 }

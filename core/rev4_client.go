@@ -17,7 +17,8 @@ import (
 	"github.com/miekg/dns"
 )
 
-var errRev4Expired = errors.New("Rev4 session expired; reconnect the client")
+// ErrSessionExpired tells the host to replace the client for new dials.
+var ErrSessionExpired = errors.New("Rev4 session expired; reconnect the client")
 
 type rev4ClientHello struct {
 	hello   auth.HelloV4
@@ -56,7 +57,7 @@ func (c *Client) ensureRev4(ctx context.Context) (*rev4ClientSession, error) {
 		if s := c.rev4; s != nil {
 			c.rev4Mu.Unlock()
 			if time.Since(s.created) >= rev4SessionLifetime {
-				return nil, errRev4Expired
+				return nil, ErrSessionExpired
 			}
 			return s, nil
 		}
@@ -215,6 +216,9 @@ func (c *Client) makeRPC(ctx context.Context, f *frame) (*dns.Msg, *rev4Request,
 		q, e := query(*f, c.Profile)
 		return q, nil, e
 	}
+	if f.Stream > 1<<16-1 {
+		return nil, nil, ErrSessionExpired
+	}
 	s, e := c.ensureRev4(ctx)
 	if e != nil {
 		return nil, nil, e
@@ -222,7 +226,7 @@ func (c *Client) makeRPC(ctx context.Context, f *frame) (*dns.Msg, *rev4Request,
 	packet, e := s.send.Seal(encodeRev4RPC(*f))
 	if e != nil {
 		if errors.Is(e, wire.ErrExhausted) {
-			return nil, nil, errRev4Expired
+			return nil, nil, ErrSessionExpired
 		}
 		return nil, nil, e
 	}

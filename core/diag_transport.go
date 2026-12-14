@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 )
@@ -115,4 +116,36 @@ func (r *DiagnosticsRecorder) ExportSamples(c *Client) []DiagSample {
 		samples = append(samples, DiagSample{TMS: time.Since(r.start).Milliseconds(), Snapshot: json.RawMessage(c.StatsJSON()), Transport: pending})
 	}
 	return samples
+}
+
+// DiagnosticsHistory retains about 30 minutes at the normal sampling interval.
+const DiagnosticsHistory = 900
+
+// Run samples a single session until the host or client stops. Enable detailed
+// diagnostics before starting Run and cancel the sampler when disabling them.
+func (rec *DiagnosticsRecorder) Run(ctx context.Context, c *Client) {
+	const interval = 2 * time.Second
+	t := time.NewTicker(interval / 8)
+	defer t.Stop()
+	next := time.Now().Add(interval)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.ctx.Done():
+			return
+		case <-t.C:
+			if ctx.Err() != nil || c.ctx.Err() != nil || !c.DiagnosticsEnabled() {
+				return
+			}
+			rec.RecordTransport(c)
+			if now := time.Now(); !now.Before(next) {
+				rec.Record(c.StatsJSON())
+				next = next.Add(interval)
+				if !next.After(now) {
+					next = now.Add(interval)
+				}
+			}
+		}
+	}
 }

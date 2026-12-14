@@ -17,8 +17,14 @@ const uploadReadBlock = 32 << 10
 func (s *Conn) copyUpload(src net.Conn) (int64, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	ctx, cancel := s.opContext(false)
-	defer cancel()
+	if s.writeErr != nil {
+		return 0, s.writeErr
+	}
+	ctx, cancel := s.writeDeadline.begin(s.ctx)
+	if ctx.Err() != nil {
+		defer cancel()
+		return 0, operationError(ctx, ctx.Err())
+	}
 	// sourceBytes belongs to the reader until readerDone closes. The gauge
 	// covers only bytes read by this proxy, including the read-ahead block.
 	// External apps and the local TCP stack have their own queues.

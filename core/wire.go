@@ -190,7 +190,7 @@ func parseResponse(m *dns.Msg, key string) (frame, error) {
 func (c *Client) readCapacity() int {
 	mtu := 1232
 	for _, addr := range c.Profile.ResolverPool() {
-		if n := c.resolverSettings(addr).MTU; n > 0 {
+		if n := c.Profile.ResolverSettings[addr].MTU; n > 0 {
 			mtu = min(mtu, n)
 		}
 	}

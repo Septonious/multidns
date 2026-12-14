@@ -1,14 +1,7 @@
 package core
 
-// poolConcurrencyBudget sums each resolver's learned per-path ceiling to size
-// the aggregate upload and read budgets. A resolver qualified by the capability
-// probe (workstream 4) contributes exactly the in-flight it was measured to
-// sustain -- TXWorkers upstream, RXWorkers downstream -- so the global budget
-// tracks earned capacity and a weak resolver is not over-admitted. An unprobed
-// resolver falls back to the pool heuristic (64 upload / 48 read), which makes
-// the sum reproduce the plain 64*n / 48*n sizing until the cache is populated.
-// This is the coupling between the scaling budget (workstream 1) and the per-
-// resolver profiles: the learned limits are what the budget sums over.
+// poolConcurrencyBudget sizes the aggregate from configured per-resolver
+// worker counts. Runtime admission can reduce concurrency as paths change.
 func poolConcurrencyBudget(p Profile) (dataSum, readSum int) {
 	for _, addr := range p.ResolverPool() {
 		s := p.ResolverSettings[addr]

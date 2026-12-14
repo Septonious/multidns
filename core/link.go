@@ -4,19 +4,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 )
 
 // ImportLinkScheme prefixes a compact, shareable MultiDNS connection link.
 const ImportLinkScheme = "multidns://"
 
-// importLink is the wire form of a MultiDNS import link: the tunnel server
-// domain, the user's ITOM-compatible identity (an eight-digit UID and a 128-bit
-// hex credential, reused from transport/v3/identity, never minted here) and a
-// bootstrap resolver list. The authoritative resolver list and the qualification
-// caches are server-owned and refreshed after connect; the bootstrap resolvers
-// only have to be enough to reach the server the first time. Field names are
-// one letter to keep the link short.
+// importLink carries credentials and the client-owned candidate pool.
+// Treat the entire string as a secret.
 type importLink struct {
 	Version   int      `json:"v"`
 	Domain    string   `json:"d"`
@@ -31,9 +27,7 @@ type importLink struct {
 // credential.
 var ErrImportLink = errors.New("invalid MultiDNS import link")
 
-// ParseImportLink decodes a multidns:// link into a ready, validated Profile for
-// a standalone Rev4 connection. The resolvers in the link seed the first
-// connection only; the server owns the live list.
+// ParseImportLink decodes exactly one Rev4 profile with automatic pairing.
 func ParseImportLink(link string) (Profile, error) {
 	s := strings.TrimSpace(link)
 	if !strings.HasPrefix(s, ImportLinkScheme) {
@@ -46,7 +40,7 @@ func ParseImportLink(link string) (Profile, error) {
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	var l importLink
-	if err := dec.Decode(&l); err != nil || l.Version != 1 || len(l.Resolvers) == 0 {
+	if err := dec.Decode(&l); err != nil || dec.Decode(new(any)) != io.EOF || l.Version != 1 || len(l.Resolvers) == 0 {
 		return Profile{}, ErrImportLink
 	}
 	p := Profile{
@@ -61,7 +55,7 @@ func ParseImportLink(link string) (Profile, error) {
 		Pool:            l.Resolvers,
 	}
 	if err := p.validateInput(); err != nil {
-		return Profile{}, err
+		return Profile{}, ErrImportLink
 	}
 	return p, nil
 }
@@ -70,24 +64,11 @@ func ParseImportLink(link string) (Profile, error) {
 // shareable multidns:// link. Resolvers from every group and the candidate pool
 // are included once each. Used to mint links for users and in tests.
 func BuildImportLink(p Profile) (string, error) {
-	seen := map[string]bool{}
-	resolvers := []string{}
-	add := func(list []string) {
-		for _, r := range list {
-			if r = strings.TrimSpace(r); r != "" && !seen[r] {
-				seen[r] = true
-				resolvers = append(resolvers, r)
-			}
-		}
-	}
-	for _, g := range p.Groups {
-		add(g.Resolvers)
-	}
-	add(p.Pool)
-	if p.Domain == "" || p.ClientID == "" || p.Key == "" || len(resolvers) == 0 {
+	p = p.clone()
+	if p.ProtocolVersion != 4 || p.validateInput() != nil {
 		return "", ErrImportLink
 	}
-	raw, err := json.Marshal(importLink{Version: 1, Domain: p.Domain, User: p.ClientID, Key: p.Key, Resolvers: resolvers, Name: p.Name})
+	raw, err := json.Marshal(importLink{Version: 1, Domain: p.Domain, User: p.ClientID, Key: p.Key, Resolvers: p.Pool, Name: p.Name})
 	if err != nil {
 		return "", err
 	}

@@ -4,13 +4,15 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"github.com/Septonious/multidns/core"
 	"log"
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/Septonious/multidns/core"
 )
 
 func main() {
@@ -19,7 +21,7 @@ func main() {
 	makeLink := flag.Bool("make-link", false, "print a shareable multidns:// link for -profile and exit")
 	addr := flag.String("listen", "127.0.0.1:1080", "SOCKS5 listen address")
 	diag := flag.Bool("diag", false, "record diagnostics; write an archive on SIGUSR1 and on exit")
-	diagOut := flag.String("diag-out", "", "diagnostics archive path (default multidns-diag-<unix>.zip)")
+	diagOut := flag.String("diag-out", "", "diagnostics archive path (default multidns-diag-<unix-ns>.zip)")
 	flag.Parse()
 	var p core.Profile
 	var e error
@@ -42,13 +44,15 @@ func main() {
 		fmt.Println(s)
 		return
 	}
-	c, e := core.NewClient(p, nil)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	c, e := core.NewRev4Client(ctx, p, nil)
 	if e != nil {
 		log.Fatal(e)
 	}
 	defer c.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	e = c.Probe(ctx)
+	probe, cancel := context.WithTimeout(ctx, 15*time.Second)
+	e = c.Probe(probe)
 	cancel()
 	if e != nil {
 		log.Fatal(e)
@@ -57,29 +61,21 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go func() { <-ctx.Done(); c.Close() }()
 	var rec *core.DiagnosticsRecorder
 	if *diag {
 		c.SetDiagnostics(true)
-		rec = core.NewDiagnosticsRecorder(900)
+		rec = core.NewDiagnosticsRecorder(core.DiagnosticsHistory)
+		go rec.Run(ctx, c)
+		usr1 := make(chan os.Signal, 1)
+		signal.Notify(usr1, syscall.SIGUSR1)
+		defer signal.Stop(usr1)
 		go func() {
-			t := time.NewTicker(2 * time.Second)
-			defer t.Stop()
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case <-t.C:
-					rec.Record(c.StatsJSON())
+				case <-usr1:
 				}
-			}
-		}()
-		usr1 := make(chan os.Signal, 1)
-		signal.Notify(usr1, syscall.SIGUSR1)
-		go func() {
-			for range usr1 {
 				if out, err := writeClientArchive(c, rec, *diagOut); err != nil {
 					log.Printf("diagnostics export failed: %v", err)
 				} else {
@@ -91,7 +87,9 @@ func main() {
 	log.Printf("SOCKS5 ready at %s", *addr)
 	e = c.ServeSOCKS(l)
 	if rec != nil {
-		if out, err := writeClientArchive(c, rec, *diagOut); err == nil {
+		if out, err := writeClientArchive(c, rec, *diagOut); err != nil {
+			log.Printf("diagnostics export failed: %v", err)
+		} else {
 			log.Printf("diagnostics archive written: %s", out)
 		}
 	}
@@ -102,17 +100,22 @@ func main() {
 
 func writeClientArchive(c *core.Client, rec *core.DiagnosticsRecorder, out string) (string, error) {
 	if out == "" {
-		out = fmt.Sprintf("multidns-diag-%d.zip", time.Now().Unix())
+		out = fmt.Sprintf("multidns-diag-%d.zip", time.Now().UnixNano())
 	}
-	f, err := os.Create(out)
+	// A failed export must leave the previous complete snapshot intact.
+	f, err := os.CreateTemp(filepath.Dir(out), ".multidns-diag-*")
 	if err != nil {
 		return "", err
 	}
-	if err := c.WriteDiagnosticsArchive(f, "linux", "", "cmd/client", rec.Samples()); err != nil {
+	defer os.Remove(f.Name())
+	if err := c.WriteDiagnosticsArchive(f, "linux", "", "cmd/client", rec.ExportSamples(c)); err != nil {
 		f.Close()
 		return "", err
 	}
 	if err := f.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(f.Name(), out); err != nil {
 		return "", err
 	}
 	return out, nil

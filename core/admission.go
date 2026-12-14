@@ -294,7 +294,7 @@ func (c *Client) pathAvailableAtLocked(addr string, op byte, bulk bool, now time
 			return false
 		}
 	}
-	settings := c.resolverSettings(addr)
+	settings := c.Profile.ResolverSettings[addr]
 	// Small windows retain all their credits; larger windows keep a small reserve
 	// available for a short foreground request.
 	limit := c.sharedPathLimitLocked(p)

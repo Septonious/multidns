@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -54,6 +55,18 @@ type Profile struct {
 	Window        int      `json:"window"`
 	AppMode       string   `json:"app_mode"`
 	Apps          []string `json:"apps"`
+}
+
+// Validate normalizes slices in place and rebuilds the settings map.
+func (p Profile) clone() Profile {
+	p.Pool = slices.Clone(p.Pool)
+	p.Groups = slices.Clone(p.Groups)
+	for i := range p.Groups {
+		p.Groups[i].Resolvers = slices.Clone(p.Groups[i].Resolvers)
+	}
+	p.Rules = slices.Clone(p.Rules)
+	p.Apps = slices.Clone(p.Apps)
+	return p
 }
 
 func ParseProfile(s string) (Profile, error) {

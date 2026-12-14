@@ -6,19 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/Septonious/multidns/core"
 	"net"
 	"os"
 	"sync"
 	"time"
-)
 
-// diagSampleIntervalSeconds and diagSampleCapacity bound the in-memory
-// diagnostics timeline: a sample every few seconds, retaining roughly the last
-// half hour so an export shows how capacity evolved without unbounded growth.
-const (
-	diagSampleIntervalSeconds = 2
-	diagSampleCapacity        = 900
+	"github.com/Septonious/multidns/core"
 )
 
 type Protector interface{ Protect(fd int) bool }
@@ -46,11 +39,11 @@ func (e *Engine) startRecordingLocked() {
 	if e.client == nil || e.recorderCancel != nil {
 		return
 	}
-	rec := core.NewDiagnosticsRecorder(diagSampleCapacity)
+	rec := core.NewDiagnosticsRecorder(core.DiagnosticsHistory)
 	ctx, cancel := context.WithCancel(context.Background())
 	e.recorder = rec
 	e.recorderCancel = cancel
-	go e.recordLoop(ctx, rec, e.client)
+	go rec.Run(ctx, e.client)
 }
 
 // stopRecordingLocked halts the sampler but keeps the collected timeline so a
@@ -59,31 +52,6 @@ func (e *Engine) stopRecordingLocked() {
 	if e.recorderCancel != nil {
 		e.recorderCancel()
 		e.recorderCancel = nil
-	}
-}
-
-func (e *Engine) recordLoop(ctx context.Context, rec *core.DiagnosticsRecorder, c *core.Client) {
-	const interval = diagSampleIntervalSeconds * time.Second
-	t := time.NewTicker(interval / 8)
-	defer t.Stop()
-	next := time.Now().Add(interval)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			if ctx.Err() != nil {
-				return
-			}
-			rec.RecordTransport(c)
-			if now := time.Now(); !now.Before(next) {
-				rec.Record(c.StatsJSON())
-				next = next.Add(interval)
-				if !next.After(now) {
-					next = now.Add(interval)
-				}
-			}
-		}
 	}
 }
 
@@ -175,7 +143,7 @@ func (e *Engine) Start(profile string, port int, protector Protector) error {
 	clientCtx, clientCancel := context.WithCancel(context.Background())
 	stop := context.AfterFunc(ctx, clientCancel)
 	defer stop()
-	c, err := core.NewClientContext(clientCtx, p, protector)
+	c, err := core.NewRev4Client(clientCtx, p, protector)
 	if err != nil {
 		clientCancel()
 		return err
@@ -184,7 +152,6 @@ func (e *Engine) Start(profile string, port int, protector Protector) error {
 	kind := e.networkType
 	e.mu.Unlock()
 	c.SetBearer(kind)
-	c.SetDiagnostics(false)
 	if err = c.Probe(ctx); err != nil {
 		clientCancel()
 		c.Close()
@@ -203,6 +170,11 @@ func (e *Engine) Start(profile string, port int, protector Protector) error {
 		c.Close()
 		l.Close()
 		return context.Canceled
+	}
+	// A network change can arrive while the startup probe is running.
+	if kind != e.networkType {
+		c.SetBearer(e.networkType)
+		c.ResetSockets()
 	}
 	e.client, e.listener = c, l
 	if e.diagWanted {
@@ -369,12 +341,8 @@ func (e *Engine) TestLatency(profile string, events Events) error {
 
 func NormalizeResolver(endpoint string) (string, error) { return core.Endpoint(endpoint) }
 
-// ProfileFromLink decodes a multidns:// import link into a profile JSON string
-// the app can store and hand to Start/Validate. The link carries the tunnel
-// server, the user's identity and a bootstrap resolver list; the authoritative
-// resolver list and qualification caches are server-owned and refreshed after
-// connect. On a malformed link the error carries no detail, since the link holds
-// a secret credential.
+// ProfileFromLink returns a profile with the link's candidate resolver pool.
+// Treat both the link and returned JSON as credentials.
 func ProfileFromLink(link string) (string, error) {
 	p, err := core.ParseImportLink(link)
 	if err != nil {

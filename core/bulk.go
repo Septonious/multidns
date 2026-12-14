@@ -118,7 +118,7 @@ func (c *Client) dataCapacityLocked(op byte, now time.Time) int {
 				path = &initial
 			}
 			limit := c.sharedPathLimitLocked(path)
-			settings := c.resolverSettings(addr)
+			settings := c.Profile.ResolverSettings[addr]
 			if op == opRead {
 				if now.Before(path.readRetryAt) || now.Before(path.rx.retryAt) {
 					continue

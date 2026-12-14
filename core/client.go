@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -84,12 +85,6 @@ type Client struct {
 	sockets      map[string]*resolverSocket
 	socketsEpoch uint64
 
-	// qualified is a copy-on-write overlay of learned per-resolver settings that
-	// background qualification publishes atomically. Readers consult it before the
-	// static Profile. The pointed-to map is never mutated after it is stored, so
-	// hot-path reads are lock-free; writers build a new map and swap it in.
-	qualified atomic.Pointer[map[string]ResolverSettings]
-
 	adaptiveMu    sync.Mutex
 	groups        []Group
 	health        map[string]*ResolverHealth
@@ -101,9 +96,10 @@ type Client struct {
 	admissions    []*admission
 	socketOpened  map[string]bool
 
-	namesMu sync.RWMutex
-	names   map[string]nameEntry
-	proxies sync.Map
+	namesMu   sync.RWMutex
+	names     map[string]nameEntry
+	proxies   sync.Map
+	closeOnce sync.Once
 
 	Profile                                                                      Profile
 	session                                                                      uint64
@@ -130,24 +126,42 @@ func NewClient(p Profile, protector Protector) (*Client, error) {
 	return NewClientContext(context.Background(), p, protector)
 }
 
-// NewClientContext permits cancellation even during automatic resolver discovery.
-func NewClientContext(parent context.Context, p Profile, protector Protector) (*Client, error) {
-	if e := p.Validate(); e != nil {
-		return nil, e
+// NewRev4Client creates an automatically paired Rev4 transport. The host owns
+// parent for the lifetime of the client. Detailed diagnostics start disabled.
+// The protector must remain valid until the client is closed.
+func NewRev4Client(parent context.Context, p Profile, protector Protector) (*Client, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
 	}
+	if p.ProtocolVersion != 4 {
+		return nil, fmt.Errorf("a Rev4 profile and credentials are required")
+	}
+	p = p.clone()
+	if err := p.validateInput(); err != nil {
+		return nil, err
+	}
+	return startClient(parent, p, protector, false)
+}
+
+// NewClientContext preserves the supplied profile's scheduling mode and
+// enables diagnostics for compatibility. Hosts should use NewRev4Client.
+func NewClientContext(parent context.Context, p Profile, protector Protector) (*Client, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	p = p.clone()
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	return startClient(parent, p, protector, true)
+}
+
+func startClient(parent context.Context, p Profile, protector Protector, diagnostics bool) (*Client, error) {
 	ctx, cancel := context.WithCancel(parent)
 	globalBudget, readBudget, dataBudget := 128, 96, 120
 	if p.Adaptive {
-		// Aggregate concurrency tracks pool size, not a flat ceiling. A larger
-		// healthy pool is allowed proportionally more in-flight exchanges, bounded
-		// for goroutine/memory safety. The per-path congestion controllers plus the
-		// directional aggregate guards (receiveGuard/writeGuard) keep this from
-		// flooding a recursor or a shared upstream: growth is earned per path, and
-		// sustained aggregate ACK-RTT excess cuts the directional budget.
-		// Sum each resolver's learned per-path ceiling (or the 64/48 heuristic
-		// when unprobed) so the aggregate tracks earned capacity rather than a
-		// flat multiple of pool size. Floors keep a small pool workable; caps
-		// stop a very large pool from over-committing memory.
+		// Reserve control capacity even when all data slots are in use.
+		// Dynamic guards can lower the active budgets below these safety bounds.
 		dataSum, readSum := poolConcurrencyBudget(p)
 		dataBudget = min(2048, max(240, dataSum))
 		readBudget = min(1024, max(160, readSum))
@@ -158,7 +172,7 @@ func NewClientContext(parent context.Context, p Profile, protector Protector) (*
 	c.readSlots = make(chan struct{}, readBudget)
 	c.dataSlots = make(chan struct{}, dataBudget)
 	c.socketOpened = map[string]bool{}
-	c.diagnostics.Store(true)
+	c.diagnostics.Store(diagnostics)
 	c.uploadSize = uploadCapacity(p)
 	for _, settings := range p.ResolverSettings {
 		if settings.UploadMTU > 0 {
@@ -187,6 +201,7 @@ func NewClientContext(parent context.Context, p Profile, protector Protector) (*
 	}
 	c.groups = append([]Group(nil), p.Groups...)
 	c.health = map[string]*ResolverHealth{}
+	context.AfterFunc(ctx, c.releaseResources)
 	switch {
 	case p.Automatic && p.ProtocolVersion == 4:
 		if err := c.startDiscovery(); err != nil {
@@ -214,14 +229,27 @@ func NewClientContext(parent context.Context, p Profile, protector Protector) (*
 	}
 	return c, nil
 }
+
+// Close stops the client and releases its sockets. Repeated calls are safe.
 func (c *Client) Close() {
 	c.cancel()
-	c.socketsMu.Lock()
-	for _, socket := range c.sockets {
-		socket.close()
-	}
-	c.socketsMu.Unlock()
-	c.proxies.Range(func(key, value any) bool { key.(net.Conn).Close(); return true })
+	c.releaseResources()
+}
+
+func (c *Client) releaseResources() {
+	c.closeOnce.Do(func() {
+		c.socketsMu.Lock()
+		sockets := c.sockets
+		c.sockets = nil
+		c.socketsMu.Unlock()
+		for _, socket := range sockets {
+			socket.close()
+		}
+		c.proxies.Range(func(key, _ any) bool {
+			key.(net.Conn).Close()
+			return true
+		})
+	})
 }
 func (c *Client) Stats() Stats {
 	return Stats{SessionSeconds: time.Since(c.started).Seconds(), DataBudget: cap(c.dataSlots), DataInFlight: len(c.dataSlots), ReadInFlight: len(c.readSlots), ActiveUploads: c.activeUploads.Load(), ProxyUploadPending: c.proxyUploadPending.Load(), UploadPayloadBytes: c.uploadSize, LoadedRTTLimitMS: c.Profile.LoadedRTTLimitMS, TransportVersion: c.transportVersion(), PeerUploadWindow: c.peerUploadWindow.Load(), Hedges: c.hedges.Load(), DataHedges: c.dataHedges.Load(), ControlHedges: c.controlHedges.Load(), Exchanges: c.exchanges.Load(), Timeouts: c.timeouts.Load(), DNSErrors: c.dnsErrors.Load(), InvalidReplies: c.invalidReplies.Load(), SocketErrors: c.socketErrors.Load(), NetworkChanges: c.networkChanges.Load(), Queries: c.queries.Load(), Replies: c.replies.Load(), Retries: c.retries.Load(), Waits: c.waits.Load(), Uploaded: c.uploaded.Load(), Downloaded: c.downloaded.Load(), Streams: c.streams.Load()}
@@ -583,7 +611,7 @@ func (c *Client) rpcACK(ctx context.Context, f frame, base int, ack func() uint3
 				}
 				return nil, net.ErrClosed
 			}
-			if errors.Is(e, errRev4Expired) {
+			if errors.Is(e, ErrSessionExpired) {
 				return nil, e
 			}
 			c.retries.Add(1)
@@ -624,38 +652,74 @@ func (c *Client) Probe(ctx context.Context) error {
 	}
 	return e
 }
+
+// Do not recycle a stream number while the server may still have the old
+// stream. Rev4.2 encodes stream numbers in two bytes and reserves zero.
+func (c *Client) nextStreamID() (uint32, error) {
+	limit := ^uint32(0)
+	if c.Profile.ProtocolVersion == 4 {
+		limit = 1<<16 - 1
+	}
+	for {
+		last := c.next.Load()
+		if last >= limit {
+			return 0, ErrSessionExpired
+		}
+		if c.next.CompareAndSwap(last, last+1) {
+			return last + 1, nil
+		}
+	}
+}
+
+// DialContext opens a TCP stream or connected UDP socket. The dial context
+// covers opening the connection. Established tunnel streams follow the client.
 func (c *Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.ctx.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	if network != "tcp" && network != "udp" {
+		return nil, net.UnknownNetworkError(network)
+	}
 	host, portText, e := net.SplitHostPort(address)
 	if e != nil {
 		return nil, e
 	}
-	var port int
-	fmt.Sscanf(portText, "%d", &port)
+	port, err := strconv.Atoi(portText)
+	if host == "" || err != nil || port < 1 || port > 65535 || portText[0] == '+' {
+		return nil, &net.AddrError{Err: "expected a host and numeric port (1..65535)", Addr: address}
+	}
 	switch c.route(host, port, network) {
 	case "block":
 		return nil, fmt.Errorf("blocked by routing rule")
 	case "direct":
-		return c.dialer.DialContext(ctx, network, address)
+		dialCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(c.ctx, cancel)
+		defer stop()
+		return c.dialer.DialContext(dialCtx, network, address)
 	}
-	if network != "tcp" && network != "udp" {
-		return nil, fmt.Errorf("unsupported network")
-	}
-	id := c.next.Add(1)
-	if id == 0 {
-		return nil, fmt.Errorf("stream identifiers exhausted")
-	}
-	base := int(c.cursor.Add(1) % uint64(len(c.groupsSnapshot())))
 	data := []byte(address)
 	if network == "udp" {
 		data = []byte("udp:" + address)
 	}
+	if c.Profile.ProtocolVersion == 4 && len(data) > c.uploadSize && len(data) > uploadCapacity(c.Profile) {
+		return nil, &net.AddrError{Err: "destination exceeds Rev4 opening frame", Addr: address}
+	}
+	id, err := c.nextStreamID()
+	if err != nil {
+		return nil, err
+	}
+	base := int(c.cursor.Add(1) % uint64(len(c.groupsSnapshot())))
 	readSize := c.readCapacity()
 	opened, e := c.rpc(ctx, frame{Op: opOpen, Stream: id, Seq: queuedWriteACK | extendedUploadWindow | uint32(readSize)<<8, Data: data}, base)
 	if e != nil {
 		return nil, e
 	}
 	streamCtx, cancel := context.WithCancel(c.ctx)
-	s := &Conn{client: c, id: id, base: base, readSize: readSize, ctx: streamCtx, cancel: cancel, queuedACK: len(opened) == 1 && opened[0]&byte(queuedWriteACK) != 0}
+	s := &Conn{client: c, id: id, base: base, remote: tunnelAddr{network, address}, readSize: readSize, ctx: streamCtx, cancel: cancel, queuedACK: len(opened) == 1 && opened[0]&byte(queuedWriteACK) != 0}
 	s.writeLimit = 64
 	if s.queuedACK && opened[0]&byte(extendedUploadWindow) != 0 {
 		s.writeLimit = largeUploadWindow
@@ -667,10 +731,6 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 	}
 	s.readWake = make(chan struct{}, 1)
 	s.reads = make(chan readResult, c.Profile.Window)
-	s.deadlineMu.Lock()
-	s.readDeadline = time.Now().Add(5 * time.Minute)
-	s.writeDeadline = s.readDeadline
-	s.deadlineMu.Unlock()
 	c.streams.Add(1)
 	go s.prefetch()
 	if network == "udp" {
@@ -699,8 +759,10 @@ type Conn struct {
 	base                        int
 	ctx                         context.Context
 	cancel                      context.CancelFunc
-	readMu, writeMu, deadlineMu sync.Mutex
-	readDeadline, writeDeadline time.Time
+	readMu, writeMu             sync.Mutex
+	readDeadline, writeDeadline operationDeadline
+	writeErr                    error
+	remote                      tunnelAddr
 	readSeq                     atomic.Uint32
 	writeHead                   atomic.Uint32
 	headSeq                     atomic.Uint32 // next chunk required by ordered delivery
@@ -792,19 +854,6 @@ func (s *Conn) transferWindow(op byte, demand bool) int {
 	return max(1, min(ceiling, desired, share))
 }
 
-func (s *Conn) opContext(read bool) (context.Context, context.CancelFunc) {
-	s.deadlineMu.Lock()
-	d := s.writeDeadline
-	if read {
-		d = s.readDeadline
-	}
-	s.deadlineMu.Unlock()
-	if d.IsZero() {
-		return context.WithCancel(s.ctx)
-	}
-	return context.WithDeadline(s.ctx, d)
-}
-
 // progressWindow is local to prefetch. An upload stream may receive a
 // long series of short progress messages. Lifetime byte totals alone would
 // eventually solicit 64 future chunks after every such message.
@@ -846,8 +895,9 @@ func (s *Conn) prefetch() {
 	launch := func(seq, epoch uint32) {
 		active[seq] = true
 		go func() {
-			ctx, cancel := s.opContext(true)
-			defer cancel()
+			// Polling belongs to the stream. A local Read timeout must not
+			// turn an in-flight reply into a permanent EOF.
+			ctx := s.ctx
 			// Only the head of an idle stream keeps polling. Speculative future
 			// chunks wait for progress before trying again, avoiding N*window
 			// background polls on HTTP keepalive and upload-only connections.
@@ -942,11 +992,17 @@ func (s *Conn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
+	ctx, finish := s.readDeadline.begin(s.ctx)
+	defer finish()
+	if ctx.Err() != nil {
+		return 0, operationError(ctx, ctx.Err())
+	}
 	if len(s.buffer) == 0 {
-		ctx, cancel := s.opContext(true)
-		defer cancel()
 		select {
 		case r, ok := <-s.reads:
+			if s.ctx.Err() != nil {
+				return 0, net.ErrClosed
+			}
 			if !ok {
 				return 0, io.EOF
 			}
@@ -955,7 +1011,7 @@ func (s *Conn) Read(b []byte) (int, error) {
 			}
 			s.buffer = r.b
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return 0, operationError(ctx, ctx.Err())
 		}
 	}
 	n := copy(b, s.buffer)
@@ -972,11 +1028,19 @@ func (s *Conn) Read(b []byte) (int, error) {
 	s.traffic.Add(uint64(n))
 	return n, nil
 }
-func (s *Conn) Write(b []byte) (int, error) {
+func (s *Conn) Write(b []byte) (written int, err error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if len(b) == 0 {
 		return 0, nil
+	}
+	if s.writeErr != nil {
+		return 0, s.writeErr
+	}
+	ctx, finish := s.writeDeadline.begin(s.ctx)
+	defer finish()
+	if ctx.Err() != nil {
+		return 0, operationError(ctx, ctx.Err())
 	}
 	if len(b) > 1024 {
 		s.client.activeUploads.Add(1)
@@ -988,8 +1052,6 @@ func (s *Conn) Write(b []byte) (int, error) {
 	if capacity < 8 {
 		return 0, fmt.Errorf("domain leaves insufficient upload capacity")
 	}
-	ctx, cancel := s.opContext(false)
-	defer cancel()
 	type completion struct {
 		index, size int
 		err         error
@@ -999,6 +1061,16 @@ func (s *Conn) Write(b []byte) (int, error) {
 	results := make(chan completion, largeUploadWindow)
 	pending := make(map[int]completion, window)
 	startSeq := s.writeSeq
+	defer func() {
+		if err != nil {
+			err = operationError(ctx, err)
+			// A dispatched chunk may already have reached the peer. Never
+			// append new data after a gap or re-use its sequence number.
+			if s.writeSeq != startSeq {
+				s.writeErr = err
+			}
+		}
+	}()
 	next, acknowledged, completed, offset, total := 0, 0, 0, 0, 0
 	for offset < len(b) || acknowledged < next {
 		window = s.transferWindow(opWrite, demand)
@@ -1058,10 +1130,19 @@ func (s *Conn) Write(b []byte) (int, error) {
 func (s *Conn) CloseWrite() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	if s.writeErr != nil {
+		return s.writeErr
+	}
+	op, finish := s.writeDeadline.begin(s.ctx)
+	defer finish()
+	ctx, cancel := context.WithTimeout(op, 10*time.Second)
 	defer cancel()
 	_, e := s.client.rpc(ctx, frame{Op: opHalfClose, Stream: s.id, Seq: s.writeSeq, Ack: s.readSeq.Load()}, s.base)
-	return e
+	if e != nil {
+		return operationError(op, e)
+	}
+	s.writeErr = io.ErrClosedPipe
+	return nil
 }
 func (s *Conn) Close() error {
 	s.closeOnce.Do(func() {
@@ -1076,25 +1157,35 @@ func (s *Conn) Close() error {
 	})
 	return nil
 }
-func (s *Conn) LocalAddr() net.Addr  { return &net.TCPAddr{IP: net.IPv4zero} }
-func (s *Conn) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4zero} }
+
+type tunnelAddr struct{ network, address string }
+
+func (a tunnelAddr) Network() string { return a.network }
+func (a tunnelAddr) String() string  { return a.address }
+
+func (s *Conn) LocalAddr() net.Addr  { return tunnelAddr{s.remote.network, "0.0.0.0:0"} }
+func (s *Conn) RemoteAddr() net.Addr { return s.remote }
+
 func (s *Conn) SetDeadline(t time.Time) error {
-	s.deadlineMu.Lock()
-	s.readDeadline = t
-	s.writeDeadline = t
-	s.deadlineMu.Unlock()
-	return nil
+	if err := s.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return s.SetWriteDeadline(t)
 }
+
 func (s *Conn) SetReadDeadline(t time.Time) error {
-	s.deadlineMu.Lock()
-	s.readDeadline = t
-	s.deadlineMu.Unlock()
+	if s.ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	s.readDeadline.set(t)
 	return nil
 }
+
 func (s *Conn) SetWriteDeadline(t time.Time) error {
-	s.deadlineMu.Lock()
-	s.writeDeadline = t
-	s.deadlineMu.Unlock()
+	if s.ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	s.writeDeadline.set(t)
 	return nil
 }
 

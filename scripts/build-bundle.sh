@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the two field targets in isolation from historical dist/ binaries.
+# Stage only the Linux amd64 server and Android ARM64 test APK.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK}"

@@ -307,7 +307,7 @@ func (c *Client) sharedPathLimitLocked(p *pathState) int {
 }
 
 func (c *Client) pathCeiling(addr string) int {
-	settings := c.resolverSettings(addr)
+	settings := c.Profile.ResolverSettings[addr]
 	if settings.TXWorkers > 0 && settings.RXWorkers > 0 {
 		return max(2, max(settings.TXWorkers, settings.RXWorkers))
 	}

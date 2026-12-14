@@ -1,44 +1,26 @@
-// Package core implements the MultiDNS Rev4 authenticated DNS transport: an
-// ordered, reliable byte stream carried over DNS TXT exchanges that are raced
-// across a pool of recursive resolvers.
+// Package core implements the MultiDNS Rev4.2 authenticated transport.
+// It authenticates messages and checks for replay. Applications must provide
+// end-to-end encryption for sensitive traffic.
 //
-// # Integration surface
+// # Embedding
 //
-// A host application drives the transport through a single [Client]. Construct
-// one from a [Profile] (domain, credentials and resolver pool, usually parsed
-// with [ParseProfile] or [ParseImportLink]) and a [Protector] that shields the
-// transport's own UDP sockets from any enclosing VPN:
+// Create one [NewRev4Client] per long-lived session. Supply a [Profile]
+// parsed with [ParseProfile] or [ParseImportLink] and a [Protector] when
+// the host needs to exempt transport sockets from a VPN. The client owns a
+// snapshot of its inputs. Treat Client.Profile as read-only.
 //
-//	client, err := core.NewClientContext(ctx, profile, protector)
+// Use [Client.DialContext] for TCP or connected UDP. The dial context limits
+// connection setup. The client context controls established tunnel streams.
+// Use [Client.ServeSOCKS] on a trusted loopback listener for proxy handoff.
+// [Client.Probe] checks readiness. Report the network kind with
+// [Client.SetBearer] and call [Client.ResetSockets] after a route change.
+// Replace the client on [ErrSessionExpired]. Close individual connections
+// and call [Client.Close] when the host stops.
 //
-// There are two ways to move traffic, and a host such as itom picks whichever
-// matches how it already routes connections:
+// # Diagnostics
 //
-//   - [Client.DialContext] has the standard dialer signature
-//     func(ctx, network, address) (net.Conn, error). Anything that accepts a
-//     DialContext — an http.Transport, a SOCKS/HTTP proxy library, a custom
-//     router — can send a connection through MultiDNS by calling it. The
-//     returned value is a [Conn], a full net.Conn (deadlines and CloseWrite
-//     included), so callers never touch transport internals.
-//   - [Client.ServeSOCKS] runs a SOCKS5 front end on a listener for hosts that
-//     prefer to hand off at the proxy boundary rather than per dial.
-//
-// [Client.Probe] optionally warms resolver health before first use;
-// [Client.Close] tears the client down and releases its sockets. Bearer changes
-// (Wi-Fi/cellular handoff) are reported with [Client.SetBearer] so the
-// congestion controllers can adapt.
-//
-// # Observability
-//
-// [Client.Stats] (and its [Client.StatsJSON]/[Client.SummaryJSON] renderings)
-// expose live counters; enabling [Client.SetDiagnostics] records a rolling
-// [DiagSample] timeline that [Client.WriteDiagnosticsArchive] serializes into a
-// portable bundle for field analysis.
-//
-// # Scope
-//
-// This package owns transport scheduling only: admission, per-path AIMD
-// capacity, hedging and reassembly. The host handles application routing,
-// DNS filtering and policy. [TransportVersion] identifies the build.
-// RC9 keeps the Rev4.2 wire format.
+// [Client.Stats] and [Client.SummaryJSON] expose current state.
+// [Client.SetDiagnostics] enables additional counters. To retain a timeline,
+// sample with a bounded [DiagnosticsRecorder] and pass its ExportSamples
+// result to [Client.WriteDiagnosticsArchive].
 package core

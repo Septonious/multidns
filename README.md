@@ -1,30 +1,14 @@
-# MultiDNS 4.2.4-rc10
+# MultiDNS 4.2.4
 
-This field candidate targets Android ARM64 and Linux amd64. It keeps the
-Rev4.2 wire format and existing Rev4 credentials. The app and packaged server
-accept Rev4 only. Existing 4.2.3 Rev4 servers can remain in place.
+MultiDNS provides a Go transport, Android VPN client and Linux server.
+The Rev4.2 wire format authenticates messages and checks for replay.
+Sensitive traffic requires end-to-end encryption such as TLS.
 
-RC10 adjusts how many new writes the client schedules during repeated
-cellular stalls. Wi-Fi keeps the RC9 policy. The dashboard displays live
-traffic and pending uploads. Use an external test for field comparisons
-and enable debug capture before connecting.
-
-[RC10 cellular upload recovery and trace guide](docs/REV4_RC_4.2.4_RC10.md) ·
-[RC9 cellular upload recovery and field results](docs/REV4_RC_4.2.4_RC9.md) ·
-[RC8 throughput settings and 15-pair field results](docs/REV4_RC_4.2.4_RC8.md) ·
-[RC7 automatic pairing and cellular test results](docs/REV4_RC_4.2.4_RC7.md) ·
-[RC6 upload queues, measurement and integration](docs/REV4_RC_4.2.4_RC6.md) ·
-[RC5 upload ramp and field plan](docs/REV4_RC_4.2.4_RC5.md) ·
-[RC4 cellular uploads and field plan](docs/REV4_RC_4.2.4_RC4.md) ·
-[RC3 upload recovery and field plan](docs/REV4_RC_4.2.4_RC3.md) ·
-[RC2 speed tests and field plan](docs/REV4_RC_4.2.4_RC2.md) ·
-[RC1 analysis](docs/REV4_RC_4.2.4.md) ·
-[4.2.3 release notes](docs/REV4_COMPLETE.md)
-
-MultiDNS is a Go DNS tunnel and Android VPN with resolver groups, profiles,
-authenticated health checks and split routing. Rev4.2 authenticates messages
-and checks for replay. It provides no payload confidentiality. Use end-to-end
-encryption such as HTTPS for sensitive traffic.
+Start with the [ITOM integration guide](docs/ITOM.md) and
+[release notes and field evidence](docs/RELEASE_4.2.4.md).
+The final RC10 field set measured 27.9/11.7 Mbps on Wi-Fi. Cellular
+uploads ranged from 5.57 to 7.82 Mbps at the same site, with a median of
+7.20 Mbps. Sustained 10 Mbps cellular upload remains unverified.
 
 ## Build and qualify
 
@@ -41,7 +25,6 @@ Both workflows publish one ZIP named
 `multidns-<version>-amd64-arm64-v8a.zip`. Local builds put it in `build/`.
 Use a Linux host with Java 17+, Android SDK 35, build tools 35.0.0, NDK
 28.0.13004108, Python 3, Git, zip and unzip. Set `ANDROID_HOME` to the SDK.
-The historical files in `dist/` are excluded.
 
 - `multidns-server-linux-amd64` is the executable server.
 - `multidns-arm64-v8a-debug.apk` is the debug-signed field app.
@@ -54,17 +37,24 @@ in-place APK update. Keep a consistent key across local builds with
 
 ## Installation
 
-The historical `deploy/install-rev4` requires a different release layout
-and version. Do not use it with this ZIP. Keep server credentials in a
-protected registry outside the repository. Use DNS infrastructure you
-are authorized to use.
+The 4.2.4 client retains the Rev4.2 wire format and credentials.
+Existing compatible Rev4 servers may stay in place. The packaged mobile
+engine passed local bidirectional checks with 4.2.4, RC10 and RC9 servers.
 
-For an existing Rev4 installation, use a trusted matching server binary and
-`sudo multidns update` (newest compatible root-owned regular file in
-`/tmp`) or pass an explicit binary path and verified SHA-256. An ordinary
-update retains the existing user registry and supports binary rollback.
-A full reinstall generates a new credential. Before measuring, check that the
-service is active and an authenticated client probe succeeds.
+Use only infrastructure you are authorized to use. For a new Linux
+installation, verify the release archive and install the server executable
+at `/usr/local/bin/multidns-server`. Install [the service](deploy/multidns.service)
+in `/etc/systemd/system/` and [the management script](deploy/multidns)
+at `/usr/local/bin/multidns`. Create `/etc/multidns/server.env` from
+[the template](deploy/server.env.example) as root with mode 0600. Set the
+delegated domain, local listen address and unique per-user credentials
+outside the repository. Reload systemd, enable and start `multidns.service`,
+then check status and an authenticated client probe.
+
+For an existing installation, `sudo multidns update FILE SHA256` accepts
+a trusted server binary and its verified binary checksum. The update
+retains the user registry. Use `sudo multidns rollback` to restore the
+previous binary. Preserve a protected backup of the registry separately.
 
 ## Client
 
