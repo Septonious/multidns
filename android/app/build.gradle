@@ -30,7 +30,7 @@ dependencies {
  testImplementation 'org.robolectric:robolectric:4.14.1'
 }
 tasks.withType(Test).configureEach {
- systemProperty 'robolectric.dependency.repo.url','https://repo.maven.apache.org/maven2'
+ systemProperty 'robolectric.dependency.repo.url', System.getenv('MULTIDNS_MAVEN_MIRROR') ?: 'https://repo.maven.apache.org/maven2'
  systemProperty 'robolectric.graphicsMode','NATIVE'
  maxHeapSize='2g'
  System.getenv('MULTIDNS_UI_JVM_PROPS')?.split('\n')?.each { jvmArgs it }

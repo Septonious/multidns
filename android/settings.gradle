@@ -1,4 +1,20 @@
-pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+pluginManagement {
+    repositories {
+        google()
+        def mirror = System.getenv('MULTIDNS_MAVEN_MIRROR')
+        if (mirror) maven { url = uri(mirror) }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        def mirror = System.getenv('MULTIDNS_MAVEN_MIRROR')
+        if (mirror) maven { url = uri(mirror) }
+        mavenCentral()
+    }
+}
 rootProject.name = 'MultiDNS'
 include ':app'

@@ -64,6 +64,9 @@ jobs:
           for f in deploy/multidns deploy/install-rev4 scripts/test-management.sh scripts/build-*.sh; do bash -n "$f"; done
   bundle:
     needs: test
+    env:
+      # Hosted runners can hit Maven Central's shared IP quota on cold builds.
+      MULTIDNS_MAVEN_MIRROR: https://maven-central.storage-download.googleapis.com/maven2
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
