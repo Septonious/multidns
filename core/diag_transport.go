@@ -17,6 +17,18 @@ type TransportSample struct {
 	Writes         int     `json:"leased_writes"`
 	Reads          int     `json:"leased_reads"`
 	Capacity       int     `json:"healthy_tx_capacity"`
+	Window         int     `json:"tx_window"`
+	RecoveryWindow int     `json:"tx_recovery_window"`
+	RecoveryEvents uint64  `json:"tx_recovery_events"`
+	DelayedPaths   int     `json:"tx_cooling_paths"`
+	TXLossCuts     int     `json:"tx_loss_cuts"`
+	TXDelayCuts    int     `json:"tx_delay_cuts"`
+	TXBudgetCuts   int     `json:"tx_budget_cuts"`
+	TXHedges       uint64  `json:"tx_hedges"`
+	TXRetries      uint64  `json:"tx_retries"`
+	TXWaits        uint64  `json:"tx_waits"`
+	TXPaced        uint64  `json:"tx_paced"`
+	TXPacingMS     float64 `json:"tx_pacing_ms"`
 	BulkWrites     int     `json:"bulk_in_flight"`
 	TXLate         uint64  `json:"tx_late_primaries"`
 	ReorderWaits   uint64  `json:"tx_reorder_waits"`
@@ -38,10 +50,25 @@ func (c *Client) transportSample() TransportSample {
 		SessionMS: now.Sub(c.started).Milliseconds(), Uploaded: c.uploaded.Load(), Downloaded: c.downloaded.Load(),
 		Pending: c.proxyUploadPending.Load(), Uploads: c.activeUploads.Load(), WriteQueue: c.waitingWrites,
 		Writes: c.leasedWrites, Reads: c.leasedReads, BulkWrites: c.bulkWrites, Guard: c.transmitLimitLocked(),
+		Window: c.dataCapacityLocked(opWrite, now), TXWaits: c.txWaits.Load(),
+		TXHedges: c.txHedges, TXRetries: c.txRetries, TXPacingMS: float64(c.txPacingUS) / 1000,
 		ReorderWaits: c.reorderWaits.Load(), ReorderMS: float64(c.reorderWaitUS.Load()) / 1000,
 		RXWaits: c.rxWaits.Load(), LimitedReplies: c.limitedReplies.Load(),
 	}
+	s.RecoveryEvents = c.uploadRecovery.events
+	if c.wideCellularPool() {
+		s.RecoveryWindow = c.uploadRecovery.activeWindow(now)
+	}
+	for _, p := range c.paths {
+		s.TXLossCuts += p.lossCuts
+		s.TXDelayCuts += p.delayCuts
+		s.TXBudgetCuts += p.budgetCuts
+		if now.Before(p.retryAt) {
+			s.DelayedPaths++
+		}
+	}
 	for addr, h := range c.health {
+		s.TXPaced += h.PacedQueries
 		s.TXQueries += h.TXQueries
 		s.TXTimeouts += h.TXTimeouts
 		s.TXLate += h.TXLatePrimaries

@@ -11,6 +11,7 @@ import (
 // prevent ten busy streams from flooding the same recursive resolver.
 // Admission happens before global slots and before starting an exchange timer.
 type pathState struct {
+	lateEpoch                               uint64
 	txDeficit, rxDeficit                    float64
 	txLate, rxLate                          deliveryRisk
 	probeFloor                              float64 // authenticated RTT reference in ms
@@ -51,14 +52,22 @@ type pathState struct {
 func (c *Client) initialWriteLimit(addr string) int {
 	return min(c.pathCeiling(addr), max(2, min(8, c.Profile.Window)))
 }
+func (c *Client) initialPath(addr string) pathState {
+	return pathState{
+		limit: c.initialWriteLimit(addr),
+		rx:    readControl{limit: min(8, max(2, c.Profile.Window))},
+	}
+}
+
 func (c *Client) pathLocked(addr string) *pathState {
 	if c.paths == nil {
 		c.paths = make(map[string]*pathState)
 	}
 	p := c.paths[addr]
 	if p == nil {
-		p = &pathState{limit: c.initialWriteLimit(addr), wake: make(chan struct{})}
-		p.rx.limit = min(8, max(2, c.Profile.Window))
+		initial := c.initialPath(addr)
+		p = &initial
+		p.wake = make(chan struct{})
 		c.paths[addr] = p
 	}
 	return p

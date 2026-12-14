@@ -1,13 +1,15 @@
-# MultiDNS 4.2.4-rc9
+# MultiDNS 4.2.4-rc10
 
 This field candidate targets Android ARM64 and Linux amd64. It keeps the
 Rev4.2 wire format and existing Rev4 credentials. The app and packaged server
 accept Rev4 only. Existing 4.2.3 Rev4 servers can remain in place.
 
-RC9 removes fixed throughput settings and the in-app speed test. The dashboard
-still displays live traffic and pending uploads. Use an external test for
-field comparisons and enable debug capture before connecting.
+RC10 adjusts how many new writes the client schedules during repeated
+cellular stalls. Wi-Fi keeps the RC9 policy. The dashboard displays live
+traffic and pending uploads. Use an external test for field comparisons
+and enable debug capture before connecting.
 
+[RC10 cellular upload recovery and trace guide](docs/REV4_RC_4.2.4_RC10.md) ·
 [RC9 cellular upload recovery and field results](docs/REV4_RC_4.2.4_RC9.md) ·
 [RC8 throughput settings and 15-pair field results](docs/REV4_RC_4.2.4_RC8.md) ·
 [RC7 automatic pairing and cellular test results](docs/REV4_RC_4.2.4_RC7.md) ·
@@ -92,7 +94,8 @@ requires reconnection. Live streams stay on one server.
 The client sizes transfers using available path capacity and observed delays.
 Congestion control, per-path pacing and the peer's reorder window still apply.
 With debug capture enabled, the app records 250 ms samples of writes in flight,
-late primary requests, stalls waiting for earlier writes and pending bytes.
+late primary requests, pending bytes, retries and the effective upload window.
+See the [upload timeline fields](docs/DIAGNOSTICS.md#upload-timeline).
 Use counter differences over the transfer interval. The offline archive checker
 accepts diagnostic schemas 2 and 3. Historical release notes describe the
 versions they tested.

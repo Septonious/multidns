@@ -47,9 +47,11 @@ func TestTransportTimeline(t *testing.T) {
 	}
 	c.SetDiagnostics(true)
 	c.bulkWrites = 3
+	c.txHedges, c.txRetries, c.txPacingUS = 8, 3, 12500
+	c.txWaits.Store(9)
 	c.reorderWaits.Store(2)
 	c.reorderWaitUS.Store(14500)
-	c.health[c.groups[0].Resolvers[0]] = &ResolverHealth{TXLatePrimaries: 5}
+	c.health[c.groups[0].Resolvers[0]] = &ResolverHealth{TXLatePrimaries: 5, PacedQueries: 14}
 	for i := range 12 {
 		c.uploaded.Add(1)
 		r.RecordTransport(c)
@@ -69,6 +71,9 @@ func TestTransportTimeline(t *testing.T) {
 	first, last := v[0].Transport[0], v[1].Transport[0]
 	if first.BulkWrites != 3 || first.TXLate != 5 || first.ReorderWaits != 2 || first.ReorderMS != 14.5 {
 		t.Fatal("lost upload timing", first)
+	}
+	if first.TXHedges != 8 || first.TXRetries != 3 || first.TXPacingMS != 12.5 || first.TXPaced != 14 || first.TXWaits != 9 {
+		t.Fatal("lost upload counters", first)
 	}
 	if first.Uploaded != 1 || last.Uploaded != 12 || first.SessionMS > last.SessionMS {
 		t.Fatal(first, last)

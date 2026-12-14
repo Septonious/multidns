@@ -83,9 +83,11 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 	go server.Cleanup(ctx)
 	handover := os.Getenv("MULTIDNS_FIELD_HANDOVER") == "1"
 	burst := os.Getenv("MULTIDNS_FIELD_BURST") == "1"
-	stress := handover || os.Getenv("MULTIDNS_FIELD_CELLULAR") == "1" || burst
+	recurring := os.Getenv("MULTIDNS_FIELD_RECURRING") == "1"
+	stress := recurring || handover || os.Getenv("MULTIDNS_FIELD_CELLULAR") == "1" || burst
 	var shared atomic.Int64
 	var congested atomic.Uint64
+	clock := time.Now()
 	var started atomic.Int64
 	for i := range pathCount {
 		var count atomic.Uint64
@@ -105,11 +107,14 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 					time.Sleep(25 * time.Millisecond)
 				}
 			}
-			if burst && len(m.Question[0].Name) > 170 {
-				at := time.Now().UnixMilli()
+			var elapsed int64
+			if (burst || recurring) && len(m.Question[0].Name) > 170 {
+				at := time.Since(clock).Milliseconds() + 1
 				started.CompareAndSwap(0, at)
+				elapsed = at - started.Load()
+			}
+			if burst && len(m.Question[0].Name) > 170 {
 				// Apply two short common stalls to every synthetic path.
-				elapsed := at - started.Load()
 				if elapsed < 140 || (elapsed >= 4700 && elapsed < 4980) {
 					if (n+uint64(i))%8 == 0 {
 						return
@@ -118,7 +123,21 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 				}
 			}
 			if stress {
-				fieldCellularReply(server, i, n, w, m)
+				cfg := cellularPaths[i%len(cellularPaths)]
+				if recurring {
+					// Most paths stay near 60 ms while sharing short delay
+					// and loss events. Start the clock on the first full
+					// write, so an earlier download cannot shift the pattern.
+					cfg = [5]int{40 + i%10*4, 6, 40}
+					if i%10 == 9 {
+						cfg = [5]int{110, 14, 80}
+					}
+					if elapsed%2000 >= 1800 {
+						cfg[0] += 40
+						cfg[2] += 600
+					}
+				}
+				fieldCellularReply(server, i, n, w, m, cfg)
 				return
 			}
 			// Include faster paths with intermittent drops, and two that return errors.
@@ -407,6 +426,7 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 		slices.Sort(times)
 		if withFeedback {
 			b.ReportMetric(float64(after.Waits-before.Waits), "up-waits")
+			b.ReportMetric(float64(c.transportSample().RecoveryEvents), "up-recovery-events")
 		}
 		b.ReportMetric(mbps, phase+"-Mbps")
 		b.ReportMetric(times[(len(times)-1)*95/100], phase+"-p95-ms")
@@ -461,8 +481,7 @@ var cellularPaths = [38][5]int{
 	{47, 8, 2, 282, 0},
 }
 
-func fieldCellularReply(server *Server, i int, n uint64, w dns.ResponseWriter, m *dns.Msg) {
-	cfg := cellularPaths[i%len(cellularPaths)]
+func fieldCellularReply(server *Server, i int, n uint64, w dns.ResponseWriter, m *dns.Msg, cfg [5]int) {
 	k := n*0x9E3779B97F4A7C15 + uint64(i+1)*0xBF58476D1CE4E5B9
 	k = (k ^ (k >> 30)) * 0xBF58476D1CE4E5B9
 	k = (k ^ (k >> 27)) * 0x94D049BB133111EB

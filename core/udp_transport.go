@@ -44,6 +44,7 @@ func (c *Client) ResetSockets() {
 		c.adaptiveMu.Lock()
 		c.readGuard = receiveGuard{}
 		c.writeGuard = transmitGuard{}
+		c.uploadRecovery = uploadRecovery{events: c.uploadRecovery.events}
 		c.promptWriteAt = time.Time{}
 		for addr, p := range c.paths {
 			// Path limits are learned on one access network. Leave pending
@@ -53,6 +54,7 @@ func (c *Client) ResetSockets() {
 			p.successes, p.delaySamples, p.lossBurst = 0, 0, 0
 			p.lastCut, p.lastLoss, p.lastIdleGrowth = time.Time{}, time.Time{}, time.Time{}
 			p.lastCutMild = false
+			p.lateEpoch = 0
 			p.rx = readControl{limit: min(8, max(2, c.Profile.Window)), lossCuts: p.rx.lossCuts, delayCuts: p.rx.delayCuts}
 			p.retryAt, p.readRetryAt = time.Time{}, time.Time{}
 			p.probeFailures, p.readFailures = 0, 0

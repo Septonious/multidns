@@ -49,7 +49,9 @@ type Stats struct {
 	Streams    int64  `json:"streams"`
 }
 type Client struct {
-	// Last prompt cellular upload ACK, protected by adaptiveMu.
+	// Cellular upload recovery and write diagnostics, protected by adaptiveMu.
+	uploadRecovery                              uploadRecovery
+	txHedges, txRetries, txPacingUS             uint64
 	promptWriteAt                               time.Time
 	orderedHedges                               int
 	admissionTimer                              *time.Timer
@@ -433,6 +435,12 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 				h.MaxSlotWaitMS = max(h.MaxSlotWaitMS, waitMS)
 				if f.Op == opWrite {
 					h.TXQueries++
+					if index > 0 && hedgeDelay > 0 {
+						c.txHedges++
+					}
+					if f.Retry {
+						c.txRetries++
+					}
 				} else if f.Op == opRead {
 					h.RXQueries++
 				}

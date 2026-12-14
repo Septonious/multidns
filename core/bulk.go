@@ -4,6 +4,7 @@ import "time"
 
 // A prompt ACK provides evidence for cellular scheduling decisions.
 const cellularServiceMS = 75
+const cellularHedgeLimit = 100 * time.Millisecond
 
 func (c *Client) wideCellularPool() bool {
 	return c.Profile.ProtocolVersion == 4 && c.onCellular() && cap(c.dataSlots) >= largeUploadWindow
@@ -97,8 +98,12 @@ func (c *Client) bulkTargets(targets []string, op byte, bulk ...bool) ([]string,
 func (c *Client) dataCapacity(op byte) int {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
+	return c.dataCapacityLocked(op, time.Now())
+}
+
+// Callers hold adaptiveMu. Diagnostics and flow sizing use the same estimate.
+func (c *Client) dataCapacityLocked(op byte, now time.Time) int {
 	// Validation and automatic grouping both guarantee unique endpoints.
-	now := time.Now()
 	timely := op == opWrite && c.wideCellularPool() && now.Sub(c.promptWriteAt) < time.Second
 	capacity := 0
 	for _, g := range c.groups {
@@ -106,7 +111,12 @@ func (c *Client) dataCapacity(op byte) int {
 			if h := c.health[addr]; h != nil && !h.Healthy {
 				continue
 			}
-			path := c.pathLocked(addr)
+			path := c.paths[addr]
+			if path == nil {
+				// Sampling a window must not create path state before discovery.
+				initial := c.initialPath(addr)
+				path = &initial
+			}
 			limit := c.sharedPathLimitLocked(path)
 			settings := c.resolverSettings(addr)
 			if op == opRead {
@@ -141,6 +151,11 @@ func (c *Client) dataCapacity(op byte) int {
 			capacity = min(capacity, c.receiveLimitLocked())
 		} else {
 			capacity = min(capacity, c.transmitLimitLocked())
+			if c.wideCellularPool() {
+				if window := c.uploadRecovery.activeWindow(now); window > 0 {
+					capacity = min(capacity, window)
+				}
+			}
 		}
 	}
 	return min(cap(c.dataSlots), capacity)
@@ -169,7 +184,7 @@ func (c *Client) hedgeDelay(addr string, op byte, bulk bool) time.Duration {
 	// An available low-delay alternative can rescue a late write before
 	// the peer reorder window fills. Keep measured deadlines on slow pools.
 	if op == opWrite && bulk && c.wideCellularPool() && time.Since(c.promptWriteAt) < time.Second {
-		delay = min(100*time.Millisecond, delay)
+		delay = min(cellularHedgeLimit, delay)
 	}
 	return min(time.Second, max(20*time.Millisecond, delay))
 }

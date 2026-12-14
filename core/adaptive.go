@@ -240,7 +240,12 @@ func (c *Client) recordEnd(addr string, elapsed time.Duration, size int, op byte
 	}
 	c.updateCapacityLocked(addr, size, op, err, elapsed)
 	if op == opWrite && err == nil && size > 0 && len(feedback) > 0 && feedback[0].bulkPrimary && c.Profile.ProtocolVersion == 4 && c.Profile.Adaptive {
-		c.observeTransmitDelayLocked(c.pathLocked(addr), h.Checked, h.Checked.Add(-elapsed))
+		p := c.pathLocked(addr)
+		sent := h.Checked.Add(-elapsed)
+		c.observeTransmitDelayLocked(p, h.Checked, sent)
+		if c.wideCellularPool() {
+			c.uploadRecovery.acknowledged(h.Checked, sent, c.bulkWrites)
+		}
 	}
 	if err != nil {
 		h.Failures++
@@ -702,8 +707,8 @@ func (c *Client) maintain() {
 	}
 }
 
-// The timer starts at admission. This is a local service deadline, including
-// pacing time, and can elapse even if the primary ultimately succeeds.
+// The deadline starts at dispatch, after pacing. A late primary may
+// still succeed, so a missed deadline is separate from a timeout.
 func (c *Client) recordLatePrimary(ctx context.Context, addr string, op byte, generation uint64) {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
@@ -711,7 +716,11 @@ func (c *Client) recordLatePrimary(ctx context.Context, addr string, op byte, ge
 		return
 	}
 	p := c.pathLocked(addr)
-	p.risk(op).observe(time.Now(), true)
+	now := time.Now()
+	p.risk(op).observe(now, true)
+	if op == opWrite && c.wideCellularPool() {
+		c.uploadRecovery.missed(now, p, c.bulkWrites)
+	}
 	if h := c.health[addr]; h != nil && c.diagnostics.Load() {
 		if op == opRead {
 			h.RXLatePrimaries++

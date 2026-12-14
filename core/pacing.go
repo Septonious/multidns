@@ -69,7 +69,9 @@ func (c *Client) paceData(ctx context.Context, addr string, op byte) error {
 	c.adaptiveMu.Lock()
 	if h := c.health[addr]; h != nil {
 		h.PacedQueries++
-		h.PacingWaitMS = .875*h.PacingWaitMS + .125*float64(time.Since(now).Microseconds())/1000
+		us := time.Since(now).Microseconds()
+		c.txPacingUS += uint64(us)
+		h.PacingWaitMS = .875*h.PacingWaitMS + .125*float64(us)/1000
 	}
 	c.adaptiveMu.Unlock()
 	return nil

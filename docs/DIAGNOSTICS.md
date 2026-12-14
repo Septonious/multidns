@@ -1,4 +1,4 @@
-# Resolvers and diagnostics (0.3.5)
+# Resolvers and diagnostics
 
 ## Automatic transport
 
@@ -22,9 +22,9 @@ Bulk download requests are paced as well as uploads. Empty WAITs are not a
 congestion sample; an old collapsed startup floor can recover cautiously when
 real queued work is starved.
 
-Global data credits remain bounded at 512, with at most 160 reads. Eight global
-credits and one position on larger UDP windows remain available to interactive
-work. Real wire leases survive cancellation until completion or timeout. A
+Adaptive data budgets scale with pool capacity from 240 to 2048 slots.
+The read budget ranges from 160 to 1024. The client also reserves 16 global
+slots outside the data budget. Real wire leases survive cancellation until completion or timeout. A
 waiting unique chunk has no resolver owner, so removing a failed path spreads
 waiting work over the remaining pool. A single opportunistic delayed backup can
 use a different live resolver regardless of group size, without overtaking
@@ -128,15 +128,31 @@ service estimates, not aggregate measured link throughput. Recent upload loss co
 128 observed TX outcomes and excludes canceled races. Timeouts count attempts,
 not entire VPN disconnects. Socket reconnections are distinct from health recovery.
 
+## Upload timeline
+
+In schema 3, each row in `timeline.jsonl` can contain a `transport` array
+with up to eight 250 ms samples. Use the actual difference in `session_ms`
+for rates. RC10 adds the following fields. Earlier archives can omit them.
+
+| Field | How to read it |
+| --- | --- |
+| `healthy_tx_capacity` | Existing sum of healthy path write limits, before scheduler weighting. |
+| `tx_window` | Current pool estimate used to size writes before stream sharing, startup and peer bounds. |
+| `tx_recovery_window` | Temporary cellular bound on the estimate. Zero means inactive. A tighter limit can still win. |
+| `tx_recovery_events` | Cumulative applications of the cellular bound, including renewals. |
+| `tx_cooling_paths` | Number of paths waiting for their write cooldown to end. |
+| `tx_loss_cuts`, `tx_delay_cuts`, `tx_budget_cuts` | Cumulative per-path capacity reductions summed across the session. |
+| `tx_hedges`, `tx_retries` | Cumulative backup write attempts and retry attempts. A backup for a retry counts in both. |
+| `tx_waits` | Cumulative WAIT responses on writes. |
+| `tx_paced`, `tx_pacing_ms` | Cumulative paced writes and elapsed pacing time with diagnostics active. Concurrent waits overlap. |
+
+Compare changes in counters between samples. A late primary may still
+succeed. A timeout describes a single attempt. A sample with more writes
+in flight than the current window can reflect work admitted earlier.
+Recovery state clears on a network change. The event count survives.
+
 ## Wire overhead and TLS
 
-Application HTTPS/TLS encrypts its content before it enters the tunnel. MultiDNS
-does not add another TLS layer. Plain HTTP and tunnel metadata have no additional
-confidentiality. Optional XOR is obfuscation only and requires the updated server.
-It adds **zero bytes**: an authenticated operation flag selects the payload mask.
-The existing frame header is 30 bytes and the existing authentication tag is
-8 bytes. DNS name uploads use Base32; TXT downloads use unpadded Base64, plus DNS
-framing. XOR does not change those sizes or remove existing application TLS bytes.
-Authentication remains enabled, including over the obfuscation flag/ciphertext.
-A separate nonce-derived mask avoids exposing the authentication key through
-known plaintext; repeating the mask still does not make XOR a secure cipher.
+HTTPS encrypts application content before it enters the tunnel. Rev4.2
+authenticates messages and checks for replay. It provides no payload
+confidentiality. Use end-to-end encryption for sensitive traffic.
