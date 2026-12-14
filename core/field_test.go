@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -60,7 +59,7 @@ func TestRev4ForegroundAndBackupRisk(t *testing.T) {
 	if primary != good {
 		t.Fatalf("ordered head chose %s", primary)
 	}
-	backup, releaseBackup, err := c.tryAlternative(primary, opWrite, 1, 123, true)
+	backup, releaseBackup, err := c.tryAlternative(primary, opWrite, 1, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +141,7 @@ func TestRev4CellularLossAndBurst(t *testing.T) {
 	}
 }
 
-func TestRev4RepairReserveIsBoundedAndCharged(t *testing.T) {
+func TestRev4RepairReserveIsBounded(t *testing.T) {
 	c := fieldClient(t, "127.0.0.1:5301", "127.0.0.1:5302")
 	conn := &Conn{client: c, writeLimit: largeUploadWindow}
 	f := frame{Seq: 200, Bulk: true}
@@ -160,75 +159,14 @@ func TestRev4RepairReserveIsBoundedAndCharged(t *testing.T) {
 	}
 	addr := c.groups[0].Resolvers[0]
 	for i := range 8 {
-		_, release, err := c.tryAlternative(addr, opWrite, uint32(i), 123, true)
+		_, release, err := c.tryAlternative(addr, opWrite, uint32(i), true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer release()
 	}
-	if _, _, err := c.tryAlternative(addr, opWrite, 10, 123, true); err != errPathBusy {
+	if _, _, err := c.tryAlternative(addr, opWrite, 10, true); err != errPathBusy {
 		t.Fatal("repair reserve exceeded")
-	}
-	c.adaptiveMu.Lock()
-	defer c.adaptiveMu.Unlock()
-	if c.txPacer.at.IsZero() || c.txPacer.bytes > directionBurst-123 || !c.rxPacer.at.IsZero() {
-		t.Error("repair missed directional pacing")
-	}
-}
-
-func TestRev4IndependentPayloadCeilings(t *testing.T) {
-	c := fieldClient(t, "127.0.0.1:5301")
-	const rate = 15_000_000 / 8
-	c.adaptiveMu.Lock()
-	var up, down int
-	for i := range 1000 {
-		now := time.Unix(1000, int64(i)*1_000_000)
-		for _, op := range []byte{opWrite, opRead} {
-			p := c.directionPacer(op)
-			size, total := 123, &up
-			if op == opRead {
-				size, total = chunkSize, &down
-			}
-			for p.wait(now, size, true) == 0 {
-				p.bytes -= float64(size)
-				*total += size
-			}
-		}
-	}
-	c.adaptiveMu.Unlock()
-	for _, total := range []int{up, down} {
-		if total < rate*99/100 || total > rate+directionBurst {
-			t.Fatalf("one-second directional budget %d", total)
-		}
-	}
-	var s struct {
-		Limit int `json:"direction_limit_mbps"`
-	}
-	if err := json.Unmarshal([]byte(c.StatsJSON()), &s); err != nil || s.Limit != 15 {
-		t.Fatal("incorrect diagnostic ceiling", err, s.Limit)
-	}
-}
-
-func TestRev4DeliveryBackpressurePreservesBytes(t *testing.T) {
-	c := fieldClient(t, "127.0.0.1:5301")
-	// Freeze refill for this read and expire its deadline.
-	c.delivery.at = time.Now().Add(time.Second)
-	conn := &Conn{client: c, ctx: c.ctx, buffer: []byte("hello"), readDeadline: time.Now().Add(-time.Second)}
-	var out [5]byte
-	if n, err := conn.Read(out[:]); n != 0 || err != context.DeadlineExceeded || conn.readSeq.Load() != 0 {
-		t.Fatalf("read returned %d, %v", n, err)
-	}
-	c.delivery = directionPacer{}
-	conn.SetReadDeadline(time.Time{})
-	if n, err := conn.Read(out[:]); n != 5 || err != nil || string(out[:]) != "hello" || conn.readSeq.Load() != 1 {
-		t.Fatalf("retry returned %d, %v, %q", n, err, out)
-	}
-	other := &Conn{client: c, ctx: c.ctx, buffer: []byte("world")}
-	if _, err := other.Read(out[:]); err != nil || string(out[:]) != "world" {
-		t.Fatalf("second stream returned %q, %v", out, err)
-	}
-	if c.delivery.bytes > directionBurst-5 || !c.txPacer.at.IsZero() || !c.rxPacer.at.IsZero() {
-		t.Fatal("delivery reused a request budget")
 	}
 }
 
@@ -249,8 +187,8 @@ func TestRev4WidePoolRequiresFreshACKs(t *testing.T) {
 	}
 	c.recordStart(paths[1])
 	c.recordEnd(paths[1], 50*time.Millisecond, c.uploadSize, opWrite, nil, false)
-	if c.dataCapacity(opWrite) != c.cellularWriteFlight() || c.hedgeDelay(paths[0], opWrite, true) != 100*time.Millisecond {
-		t.Fatal("timely write ACK did not enable bounded upload scheduling")
+	if c.dataCapacity(opWrite) != 1280 || c.hedgeDelay(paths[0], opWrite, true) != 100*time.Millisecond {
+		t.Fatal("prompt write ACK must shorten repair delay without capping capacity")
 	}
 	if c.repairLimitLocked(opWrite) != 48 || c.repairLimitLocked(opRead) != 8 {
 		t.Fatal("read and write repair bounds changed together")
@@ -262,7 +200,7 @@ func TestRev4WidePoolRequiresFreshACKs(t *testing.T) {
 	c.leasedWrites = 0
 	c.SetBearer("wifi")
 	if c.dataCapacity(opWrite) != 1280 || c.foregroundReserve(64, opWrite) != 1 {
-		t.Fatal("cellular offer limit changed wifi scheduling")
+		t.Fatal("cellular scheduling leaked into Wi-Fi")
 	}
 	c.SetBearer("cellular")
 	c.promptWriteAt = time.Now().Add(-2 * time.Second)

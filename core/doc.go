@@ -38,10 +38,7 @@
 // # Scope
 //
 // This package owns transport scheduling only: admission, per-path AIMD
-// capacity, direction pacing, hedging and reassembly. It performs no
-// application-layer routing, DNS filtering or policy decisions — those remain
-// the host's responsibility, which keeps the boundary with an embedding system
-// narrow and stable. The wire format is versioned by [TransportVersion]; a
-// change to the on-wire framing bumps the Rev4.x line and requires both client
-// and server to be rebuilt together.
+// capacity, hedging and reassembly. The host handles application routing,
+// DNS filtering and policy. [TransportVersion] identifies the build.
+// RC9 keeps the Rev4.2 wire format.
 package core

@@ -301,3 +301,76 @@ func TestRev4TCPFallbackAndLegacyRejection(t *testing.T) {
 		t.Fatal("legacy downgrade", e)
 	}
 }
+
+func TestRev4DelayedStatusDuplicate(t *testing.T) {
+	s := rev4TestServer(t)
+	now := time.Now()
+	key, err := identity.ParseCredential(rev4TestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := auth.NewHelloV4(key, 10000001, s.Domain, auth.MaxReceive, now, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	welcome, err := s.helloRev4(h.Packet[:], now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := auth.AcceptWelcomeV4(key, s.Domain, h, welcome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := wire.NewSender(keys.Send)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Empty probes return a single status byte, just like upload ACKs.
+	send := func() ([]byte, []byte) {
+		packet, err := tx.Seal(encodeRev4RPC(frame{Op: opProbe}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := s.exchangeRev4(packet, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return packet, reply
+	}
+	first, original := send()
+	for range rev4StatusCache - 1 {
+		send()
+	}
+	if reply, err := s.exchangeRev4(first, now); err != nil || !bytes.Equal(reply, original) {
+		t.Fatal("delayed duplicate did not reuse the original reply", err)
+	}
+	altered := bytes.Clone(first)
+	altered[len(altered)-1] ^= 1
+	if _, err := s.exchangeRev4(altered, now); err == nil {
+		t.Fatal("altered duplicate accepted")
+	}
+	send()
+	if _, err := s.exchangeRev4(first, now); err == nil {
+		t.Fatal("expired status was served again")
+	}
+}
+
+func TestRev4ReplyHistoryBounds(t *testing.T) {
+	v := new(rev4ServerSession)
+	var digest [32]byte
+	data := make([]byte, wire.Overhead+2)
+	status := make([]byte, wire.Overhead+1)
+	v.cacheReply(0, digest, data)
+	if v.status != nil || v.cachedReply(0) == nil {
+		t.Fatal("data allocated the status history or lost sequence zero")
+	}
+	v.cacheReply(rev4ReplyCache, digest, status)
+	if v.cachedReply(0) != nil {
+		t.Fatal("old data outlived its window")
+	}
+	v.cacheReply(rev4StatusCache+1, digest, status)
+	v.cacheReply(1, digest, status)
+	if v.cachedReply(rev4StatusCache+1) == nil || v.cachedReply(1) != nil {
+		t.Fatal("late completion replaced a newer status")
+	}
+}

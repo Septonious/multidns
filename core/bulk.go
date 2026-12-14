@@ -1,23 +1,24 @@
 package core
 
-import (
-	"time"
-)
+import "time"
 
-// Limit the amount of unique upload work offered by all streams to about
-// one 80 ms flight at 10 Mbps on large cellular pools. A smaller DNS payload
-// needs more requests for the same flight. Actual admission still requires
-// earned path credits, aggregate capacity, and payload pacing.
+// A prompt ACK provides evidence for cellular scheduling decisions.
 const cellularServiceMS = 75
 
 func (c *Client) wideCellularPool() bool {
 	return c.Profile.ProtocolVersion == 4 && c.onCellular() && cap(c.dataSlots) >= largeUploadWindow
 }
 
-func (c *Client) cellularWriteFlight() int {
-	const bytes = 10_000_000 / 8 * 80 / 1000
-	n := max(1, c.uploadSize)
-	return min(cap(c.dataSlots), (bytes+n-1)/n)
+// Use the same estimate for sizing the upload window and choosing a path.
+// Counting every slow path at full capacity forces ordered streams to wait
+// on paths that the dispatcher would otherwise use only as a last resort.
+func cellularWriteWeight(rtt, variation float64) float64 {
+	service := rtt + 2*variation
+	if service <= cellularServiceMS {
+		return 1
+	}
+	ratio := cellularServiceMS / service
+	return ratio * ratio * ratio
 }
 
 // Payload/time from one exchange is a service rate, not aggregate goodput.
@@ -98,6 +99,7 @@ func (c *Client) dataCapacity(op byte) int {
 	defer c.adaptiveMu.Unlock()
 	// Validation and automatic grouping both guarantee unique endpoints.
 	now := time.Now()
+	timely := op == opWrite && c.wideCellularPool() && now.Sub(c.promptWriteAt) < time.Second
 	capacity := 0
 	for _, g := range c.groups {
 		for _, addr := range g.Resolvers {
@@ -120,6 +122,10 @@ func (c *Client) dataCapacity(op byte) int {
 				}
 			} else {
 				limit = min(path.limit, max(1, limit-path.reads))
+				if timely && now.Sub(path.txChecked) < 10*time.Second {
+					// Preserve a probe slot and let fresh ACKs restore the share.
+					limit = max(1, int(float64(limit)*cellularWriteWeight(path.txRTT, path.txVariance)))
+				}
 				if path.preferTCP {
 					limit = min(limit, 4)
 				}
@@ -135,14 +141,6 @@ func (c *Client) dataCapacity(op byte) int {
 			capacity = min(capacity, c.receiveLimitLocked())
 		} else {
 			capacity = min(capacity, c.transmitLimitLocked())
-			if c.wideCellularPool() {
-				if now.Sub(c.promptWriteAt) < time.Second {
-					capacity = min(capacity, c.cellularWriteFlight())
-				}
-				if offer := c.writeOffer.current(now); offer > 0 {
-					capacity = min(capacity, offer)
-				}
-			}
 		}
 	}
 	return min(cap(c.dataSlots), capacity)

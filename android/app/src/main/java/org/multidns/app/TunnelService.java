@@ -1,7 +1,6 @@
 package org.multidns.app;
 
 import android.app.*;
-import android.content.Context;
 import android.content.Intent;
 import android.net.*;
 import android.os.*;
@@ -15,28 +14,6 @@ public final class TunnelService extends VpnService {
   static volatile String stats = "{}";
   static volatile String debugStats = "{}";
   static volatile boolean debugEnabled, uiVisible;
-
-  static final int DEFAULT_LIMIT = 15, MAX_LIMIT = 100;
-
-  static int downloadLimit(Context context) {
-    return context.getSharedPreferences("ui", 0).getInt("downloadMbps", DEFAULT_LIMIT);
-  }
-
-  static int uploadLimit(Context context) {
-    return context.getSharedPreferences("ui", 0).getInt("uploadMbps", DEFAULT_LIMIT);
-  }
-
-  static void setThroughputLimits(Context context, int download, int upload) throws Exception {
-    if (download < 1 || download > MAX_LIMIT || upload < 1 || upload > MAX_LIMIT)
-      throw new IllegalArgumentException("Invalid throughput limits");
-    TunnelService live = instance;
-    Engine current = live == null ? null : live.engine;
-    if (current != null) current.setThroughputLimits(download, upload);
-    context.getSharedPreferences("ui", 0).edit()
-        .putInt("downloadMbps", download)
-        .putInt("uploadMbps", upload)
-        .apply();
-  }
 
   static void diagnostics(android.content.Context context, boolean enabled) {
     debugEnabled = enabled;
@@ -59,27 +36,6 @@ public final class TunnelService extends VpnService {
   static volatile TunnelService instance;
   private volatile boolean stopping;
   private volatile Engine engine;
-
-  private static Engine speedEngine() {
-    TunnelService live = instance;
-    return live != null && !live.stopping && "Connected".equals(state) ? live.engine : null;
-  }
-
-  static void startSpeedTest(String direction) throws Exception {
-    Engine active = speedEngine();
-    if (active == null) throw new Exception("Connect before testing");
-    active.startSpeedTest(direction);
-  }
-
-  static void cancelSpeedTest() {
-    Engine active = speedEngine();
-    if (active != null) active.cancelSpeedTest();
-  }
-
-  static String speedTestStatus() {
-    Engine active = speedEngine();
-    return active == null ? null : active.speedTestStatus();
-  }
 
   private ParcelFileDescriptor tun;
   private Thread nativeThread;
@@ -155,7 +111,6 @@ public final class TunnelService extends VpnService {
     try {
       startForeground(1, notification(this, "MultiDNS · Connecting", 1));
       engine = Mobile.newEngine();
-      engine.setThroughputLimits(downloadLimit(this), uploadLimit(this));
       connectivity = getSystemService(ConnectivityManager.class);
       network = preferredPhysicalNetwork();
       // Record the starting bearer before Start so the transport applies any
@@ -347,7 +302,6 @@ public final class TunnelService extends VpnService {
     network = next;
     setUnderlyingNetworks(next == null ? new Network[0] : new Network[] {next});
     if (next == null) {
-      if (engine != null) engine.cancelSpeedTest();
       if (tun != null) state = "Waiting for network";
       return;
     }

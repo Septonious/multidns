@@ -28,7 +28,6 @@ type admission struct {
 	op           byte
 	started      time.Time
 	foreground   func() bool
-	bytes        int
 	credit       *flowCredit
 	preferred    []string
 	grantAddr    string
@@ -110,17 +109,9 @@ func (c *Client) removeAdmissionLocked(a *admission) {
 	c.admissionChoiceValid = false
 }
 
-// selectAndLeaseLocked chooses a path for an admission the pump has already
-// selected and leases it, returning ok=false if the direction pacer is not yet
-// satisfied or no path has spare capacity (e.g. every clean path is parked). It
-// carries the same per-flow fairness, loss-aware deficit weighting, lossy-path
-// parking and pacer accounting the waiter used to run inline.
 func (c *Client) selectAndLeaseLocked(a *admission) (string, func(), bool) {
 	op, bulk := a.op, a.isBulk()
 	now := time.Now()
-	if p := c.directionPacer(op); p != nil && a.bytes > 0 && p.wait(now, a.bytes, bulk) > 0 {
-		return "", nil, false
-	}
 	var inline [100]string
 	candidates := append(inline[:0], a.preferred...)
 	for _, group := range c.groups {
@@ -190,11 +181,8 @@ func (c *Client) selectAndLeaseLocked(a *admission) (string, func(), bool) {
 			// Favor paths likely to complete within one upload flight. Retain
 			// positive weight for every eligible path when the fast ones fill.
 			if op == opWrite && c.wideCellularPool() && now.Sub(c.promptWriteAt) < time.Second {
-				if service := rtt + 2*p.txVariance; service > cellularServiceMS {
-					ratio := cellularServiceMS / service
-					cube := ratio * ratio * ratio
-					deliver *= cube * cube
-				}
+				weight := cellularWriteWeight(rtt, p.txVariance)
+				deliver *= weight * weight
 			}
 			weight := float64(free) * deliver * deliver / rtt
 			sum += weight
@@ -213,9 +201,6 @@ func (c *Client) selectAndLeaseLocked(a *admission) (string, func(), bool) {
 	if selected != nil {
 		*selected -= sum
 	}
-	if pacer := c.directionPacer(op); pacer != nil {
-		pacer.bytes -= float64(a.bytes)
-	}
 	return chosen, c.leaseFlowLocked(chosen, op, bulk, a.stream, false), true
 }
 
@@ -227,28 +212,12 @@ func (c *Client) armAdmissionTimerLocked() {
 		}
 		return
 	}
-	now := time.Now()
-	delay := 20 * time.Millisecond
-	for _, p := range []*directionPacer{&c.txPacer, &c.rxPacer} {
-		if !p.wakeAt.IsZero() {
-			delay = min(delay, max(time.Millisecond, p.wakeAt.Sub(now)))
-		}
-	}
-	at := now.Add(delay)
+	// One fallback wake handles paths whose cooldown expires without
+	// another completion. Regular completions drive admission directly.
 	if c.admissionTimer != nil {
-		if !at.Before(c.admissionWakeAt) {
-			return
-		}
-		c.admissionTimer.Stop()
+		return
 	}
-	c.admissionWakeAt = at
-	if delay < 20*time.Millisecond && c.diagnostics.Load() {
-		for _, p := range []*directionPacer{&c.txPacer, &c.rxPacer} {
-			if !p.wakeAt.IsZero() && !p.wakeAt.After(at) {
-				p.delayed++
-			}
-		}
-	}
+	const delay = 20 * time.Millisecond
 	var timer *time.Timer
 	timer = time.AfterFunc(delay, func() {
 		c.adaptiveMu.Lock()
@@ -265,7 +234,7 @@ func (c *Client) armAdmissionTimerLocked() {
 }
 
 // Permit one repair per 16 active writes above the eight-slot baseline.
-// Keep the existing per-path, global and byte limits.
+// Keep the existing per-path and global concurrency bounds.
 func (c *Client) repairLimitLocked(op byte) int {
 	if op == opWrite && c.wideCellularPool() && time.Since(c.promptWriteAt) < time.Second {
 		return max(8, min(48, c.leasedWrites/16))
@@ -434,14 +403,10 @@ func (c *Client) tryPath(addr string, op byte, streams ...uint32) (func(), error
 
 // Bulk redundancy yields to queued unique work. A few ordered heads can
 // use the foreground reserve to prevent a single drop from stalling a flow.
-func (c *Client) tryAlternative(primary string, op byte, stream uint32, bytes int, foreground bool) (string, func(), error) {
+func (c *Client) tryAlternative(primary string, op byte, stream uint32, foreground bool) (string, func(), error) {
 	c.adaptiveMu.Lock()
 	defer c.adaptiveMu.Unlock()
 	if foreground && c.orderedHedges >= c.repairLimitLocked(op) || !foreground && len(c.admissions) > 0 {
-		return "", nil, errPathBusy
-	}
-	pacer := c.directionPacer(op)
-	if pacer != nil && bytes > 0 && pacer.wait(time.Now(), bytes, !foreground) > 0 {
 		return "", nil, errPathBusy
 	}
 	now := time.Now()
@@ -474,9 +439,6 @@ func (c *Client) tryAlternative(primary string, op byte, stream uint32, bytes in
 	if best == "" {
 		return "", nil, errPathBusy
 	}
-	if pacer != nil {
-		pacer.bytes -= float64(bytes)
-	}
 	if foreground {
 		c.orderedHedges++
 	}
@@ -494,11 +456,8 @@ func (c *Client) acquireAnyPath(ctx context.Context, preferred []string, op byte
 	return c.acquirePriorityPath(ctx, preferred, op, bulk, stream, nil)
 }
 
-func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op byte, bulk bool, stream uint32, foreground func() bool, charge ...int) (string, func(), error) {
+func (c *Client) acquirePriorityPath(ctx context.Context, preferred []string, op byte, bulk bool, stream uint32, foreground func() bool) (string, func(), error) {
 	a := &admission{wake: make(chan struct{}, 1), stream: stream, bulk: bulk, op: op, started: time.Now(), foreground: foreground, preferred: preferred}
-	if len(charge) > 0 {
-		a.bytes = charge[0]
-	}
 	c.adaptiveMu.Lock()
 	a.credit = c.flowCreditLocked(flowKey{stream, op})
 	a.credit.waiters++
@@ -567,7 +526,6 @@ func (c *Client) nextAdmissionLocked() *admission {
 		return c.admissionChoice
 	}
 	var available, checked [16]bool
-	c.txPacer.wakeAt, c.rxPacer.wakeAt = time.Time{}, time.Time{}
 	ready := func(a *admission) bool {
 		class := int(a.op) * 2
 		bulk := a.isBulk()
@@ -590,15 +548,6 @@ func (c *Client) nextAdmissionLocked() *admission {
 	var chosen *admission
 	best := int(^uint(0) >> 1)
 	for _, a := range c.admissions {
-		if p := c.directionPacer(a.op); p != nil && a.bytes > 0 {
-			if delay := p.wait(now, a.bytes, a.isBulk()); delay > 0 {
-				at := now.Add(delay)
-				if p.wakeAt.IsZero() || at.Before(p.wakeAt) {
-					p.wakeAt = at
-				}
-				continue
-			}
-		}
 		credit := a.credit
 		if credit == nil {
 			credit = c.flowCredits[flowKey{a.stream, a.op}]

@@ -8,27 +8,26 @@ import (
 // TransportSample provides sub-second timing without copying the resolver list.
 // Byte, query, timeout and wait counters are cumulative within a session.
 type TransportSample struct {
-	SessionMS      int64  `json:"session_ms"`
-	Uploaded       uint64 `json:"uploaded"`
-	Downloaded     uint64 `json:"downloaded"`
-	Pending        int64  `json:"proxy_upload_pending_bytes"`
-	Uploads        int64  `json:"active_uploads"`
-	WriteQueue     int    `json:"queued_writes"`
-	Writes         int    `json:"leased_writes"`
-	Reads          int    `json:"leased_reads"`
-	Capacity       int    `json:"healthy_tx_capacity"`
-	Offer          int    `json:"offer_limit"`
-	Guard          int    `json:"transmit_limit"`
-	TXQueries      uint64 `json:"tx_queries"`
-	TXTimeouts     uint64 `json:"tx_timeouts"`
-	RXQueries      uint64 `json:"rx_queries"`
-	RXTimeouts     uint64 `json:"rx_timeouts"`
-	RXWaits        uint64 `json:"rx_waits"`
-	LimitedReplies uint64 `json:"progress_replies_limited"`
-	TXDelayed      uint64 `json:"tx_pacing_waits"`
-	RXDelayed      uint64 `json:"rx_pacing_waits"`
-	DownloadLimit  int    `json:"download_limit_mbps,omitempty"`
-	UploadLimit    int    `json:"upload_limit_mbps,omitempty"`
+	SessionMS      int64   `json:"session_ms"`
+	Uploaded       uint64  `json:"uploaded"`
+	Downloaded     uint64  `json:"downloaded"`
+	Pending        int64   `json:"proxy_upload_pending_bytes"`
+	Uploads        int64   `json:"active_uploads"`
+	WriteQueue     int     `json:"queued_writes"`
+	Writes         int     `json:"leased_writes"`
+	Reads          int     `json:"leased_reads"`
+	Capacity       int     `json:"healthy_tx_capacity"`
+	BulkWrites     int     `json:"bulk_in_flight"`
+	TXLate         uint64  `json:"tx_late_primaries"`
+	ReorderWaits   uint64  `json:"tx_reorder_waits"`
+	ReorderMS      float64 `json:"tx_reorder_wait_ms"`
+	Guard          int     `json:"transmit_limit"`
+	TXQueries      uint64  `json:"tx_queries"`
+	TXTimeouts     uint64  `json:"tx_timeouts"`
+	RXQueries      uint64  `json:"rx_queries"`
+	RXTimeouts     uint64  `json:"rx_timeouts"`
+	RXWaits        uint64  `json:"rx_waits"`
+	LimitedReplies uint64  `json:"progress_replies_limited"`
 }
 
 func (c *Client) transportSample() TransportSample {
@@ -38,15 +37,14 @@ func (c *Client) transportSample() TransportSample {
 	s := TransportSample{
 		SessionMS: now.Sub(c.started).Milliseconds(), Uploaded: c.uploaded.Load(), Downloaded: c.downloaded.Load(),
 		Pending: c.proxyUploadPending.Load(), Uploads: c.activeUploads.Load(), WriteQueue: c.waitingWrites,
-		Writes: c.leasedWrites, Reads: c.leasedReads, Offer: c.writeOffer.current(now), Guard: c.transmitLimitLocked(),
-		RXWaits: c.rxWaits.Load(), LimitedReplies: c.limitedReplies.Load(), TXDelayed: c.txPacer.delayed, RXDelayed: c.rxPacer.delayed,
-	}
-	if c.Profile.ProtocolVersion == 4 {
-		s.DownloadLimit, s.UploadLimit = c.rxPacer.limit(), c.txPacer.limit()
+		Writes: c.leasedWrites, Reads: c.leasedReads, BulkWrites: c.bulkWrites, Guard: c.transmitLimitLocked(),
+		ReorderWaits: c.reorderWaits.Load(), ReorderMS: float64(c.reorderWaitUS.Load()) / 1000,
+		RXWaits: c.rxWaits.Load(), LimitedReplies: c.limitedReplies.Load(),
 	}
 	for addr, h := range c.health {
 		s.TXQueries += h.TXQueries
 		s.TXTimeouts += h.TXTimeouts
+		s.TXLate += h.TXLatePrimaries
 		s.RXQueries += h.RXQueries
 		s.RXTimeouts += h.RXTimeouts
 		if p := c.paths[addr]; h.Healthy && p != nil {

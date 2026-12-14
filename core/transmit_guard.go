@@ -19,9 +19,6 @@ type transmitGuard struct {
 
 type transmitGuardStats struct {
 	receiveGuardStats
-	OfferLimit      int `json:"offer_limit,omitempty"`
-	OfferCuts       int `json:"offer_cuts,omitempty"`
-	OfferRecoveries int `json:"offer_recoveries,omitempty"`
 	DrainingWindows int `json:"draining_windows,omitempty"`
 	BulkInFlight    int `json:"bulk_in_flight"`
 	LastCutFrom     int `json:"last_cut_from,omitempty"`
@@ -62,9 +59,6 @@ func (c *Client) observeTransmitDelayLocked(p *pathState, now, sent time.Time) {
 	// here, with the majority vote below absorbing individual outliers.
 	excess := max(0, float64(now.Sub(sent).Microseconds())/1000-base)
 	if c.writeGuard.observeFlight(now, sent, excess, target, c.bulkWrites, cap(c.dataSlots), wide) {
-		if wide && c.writeGuard.lastCut.Equal(now) {
-			c.writeOffer.onDelayCut(now)
-		}
 		c.wakeAdmissionsLocked()
 	}
 }

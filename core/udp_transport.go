@@ -45,7 +45,6 @@ func (c *Client) ResetSockets() {
 		c.readGuard = receiveGuard{}
 		c.writeGuard = transmitGuard{}
 		c.promptWriteAt = time.Time{}
-		c.writeOffer = cellularOffer{}
 		for addr, p := range c.paths {
 			// Path limits are learned on one access network. Leave pending
 			// leases and session counters intact while they drain, but do

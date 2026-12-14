@@ -30,12 +30,9 @@ jobs:
       - run: go test -mod=readonly -race -v -count=3 -timeout=180s ./core -run '^TestRev4'
       - run: go test -mod=readonly -race -count=1 -timeout=300s -p=1 ./...
       - run: go vet -mod=readonly ./...
-      - name: Qualify directional pacing and the download-to-upload handoff
+      - name: Verify payload integrity across the download-to-upload handoff
         if: startsWith(github.ref_name, 'transport-rev4-4.')
-        run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4(DirectionalHandoff|AsymmetricLimits)$' -benchtime=1x -count=1 -timeout=90s -v
-      - name: Confirm independent 16 MB HTTPS speed tests over a local Rev4 tunnel
-        if: startsWith(github.ref_name, 'transport-rev4-4.')
-        run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4SpeedTest$' -benchtime=1x -count=1 -timeout=160s -v
+        run: go test -mod=readonly ./core -run '^$' -bench '^BenchmarkRev4DirectionalHandoff$' -benchtime=1x -count=1 -timeout=90s -v
       - name: Compare 38 single paths with 19 pairs on loopback
         if: startsWith(github.ref_name, 'transport-rev4-4.')
         env:

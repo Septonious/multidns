@@ -20,10 +20,9 @@ public final class MainActivity extends Activity {
   private int selected = -1;
   private LinearLayout page, root;
   private ScrollView scroll;
-  private SpeedTestCard speedCard;
   private TextView downValue, upValue, healthValue, trafficValue;
   private Button connectButton, scanControl;
-  private ImageButton resumeScan, settingsButton;
+  private ImageButton resumeScan;
   private final ArrayList<TextView> navLabels = new ArrayList<>();
   private LinearLayout rateSection;
   private final ArrayList<LinearLayout> navItems = new ArrayList<>();
@@ -156,7 +155,6 @@ public final class MainActivity extends Activity {
     TextView version = Ui.label(this, BuildConfig.VERSION_NAME, 12, Ui.MUTED, false);
     version.setContentDescription("Version " + BuildConfig.VERSION_NAME);
     brand.addView(version);
-    settingsButton = iconButton(brand, R.drawable.ic_settings, "Settings", this::settings);
     root.addView(brand);
     scroll = new ScrollView(this);
     scroll.setFillViewport(true);
@@ -303,7 +301,6 @@ public final class MainActivity extends Activity {
   }
 
   private void clear() {
-    settingsButton.setVisibility(View.GONE);
     root.requestFocus();
     ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
         .hideSoftInputFromWindow(root.getWindowToken(), 0);
@@ -324,7 +321,6 @@ public final class MainActivity extends Activity {
     upValue = null;
     healthValue = null;
     trafficValue = null;
-    speedCard = null;
     scanStatus = null;
     scanResults = null;
     rateSection = null;
@@ -359,7 +355,6 @@ public final class MainActivity extends Activity {
           busy ? Ui.RED : Ui.ON_ACCENT); // Keep one unambiguous connection control.
     }
     connectionSummary();
-    if (speedCard != null) speedCard.refresh();
     if (state.startsWith("Connection failed") && trafficValue != null) trafficValue.setText(state);
   }
 
@@ -518,60 +513,8 @@ public final class MainActivity extends Activity {
         42);
   }
 
-  private EditText limitField(LinearLayout box, String label, int value) {
-    EditText input = field(box, label, Integer.toString(value), false);
-    input.setInputType(InputType.TYPE_CLASS_NUMBER);
-    input.setSelectAllOnFocus(true);
-    return input;
-  }
-
-  private int readLimit(EditText input) {
-    try {
-      int n = Integer.parseInt(input.getText().toString());
-      if (n >= 1 && n <= TunnelService.MAX_LIMIT) return n;
-    } catch (NumberFormatException ignored) {
-      // Empty and overflowing values use the same inline guidance.
-    }
-    input.requestFocus();
-    input.setError("Enter a whole number from 1 to " + TunnelService.MAX_LIMIT);
-    return 0;
-  }
-
-  private void settings() {
-    clear();
-    selectTab(0);
-    editing = true;
-    heading("Settings", "");
-    LinearLayout box =
-        section(page, "Throughput limits",
-            "Set 1–" + TunnelService.MAX_LIMIT + " Mbps per direction across all resolvers. "
-                + "Saving applies immediately and affects all profiles on this device.");
-    EditText down = limitField(box, "Download (Mbps)", TunnelService.downloadLimit(this));
-    EditText up = limitField(box, "Upload (Mbps)", TunnelService.uploadLimit(this));
-    button(box, "Save limits", () -> {
-      int download = readLimit(down);
-      if (download == 0) return;
-      int upload = readLimit(up);
-      if (upload == 0) return;
-      try {
-        TunnelService.setThroughputLimits(this, download, upload);
-        servers();
-        toast("Throughput limits saved");
-      } catch (Exception e) {
-        error(e.getMessage());
-      }
-    });
-    button(box, "Reset fields to " + TunnelService.DEFAULT_LIMIT + " Mbps", () -> {
-      down.setText(Integer.toString(TunnelService.DEFAULT_LIMIT));
-      up.setText(Integer.toString(TunnelService.DEFAULT_LIMIT));
-      down.setError(null);
-      up.setError(null);
-    });
-  }
-
   private void servers() {
     clear();
-    settingsButton.setVisibility(View.VISIBLE);
     selectTab(0);
     LinearLayout hero = card(page);
     dashboard = Ui.label(this, TunnelService.state, 18, Ui.INK, true);
@@ -633,7 +576,6 @@ public final class MainActivity extends Activity {
     trafficValue = text(hero, "");
     trafficValue.setTextColor(Ui.MUTED);
     trafficValue.setTextSize(12);
-    speedCard = new SpeedTestCard(card(page));
     LinearLayout tools = new LinearLayout(this);
     tools.setGravity(Gravity.CENTER_VERTICAL);
     tools.setPadding(0, dp(8), 0, dp(12));
@@ -983,7 +925,7 @@ public final class MainActivity extends Activity {
     toggle.setChecked(getSharedPreferences("ui", 0).getBoolean("debug", false));
     toggleRow.addView(toggle);
     debug.addView(toggleRow);
-    text(debug, "Include transport data and speed tests in the ZIP.").setTextColor(Ui.MUTED);
+    text(debug, "Include detailed transport measurements in the ZIP.").setTextColor(Ui.MUTED);
     debugCopy = button(debug, "Copy debug report", () -> copyDebug(TunnelService.debugStats));
     debugCopy.setEnabled(toggle.isChecked() && !TunnelService.debugStats.equals("{}"));
     debugExport =

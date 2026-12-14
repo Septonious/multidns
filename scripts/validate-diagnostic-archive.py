@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline schema-2 diagnostic archive integrity checks; never opens sockets."""
+"""Offline schema 2 and 3 diagnostic archive integrity checks; never opens sockets."""
 import argparse
 import json
 import math
@@ -27,7 +27,7 @@ def validate(path):
         samples = [json.loads(line) for line in
                    archive.read("timeline.jsonl").splitlines() if line.strip()]
         archive.read("summary.txt").decode("utf-8")
-    require(manifest["schema_version"] == 2, "unsupported schema")
+    require(manifest["schema_version"] in (2, 3), "unsupported schema")
     require(len(samples) == manifest["timeline_samples"], "sample count mismatch")
     version = manifest["transport_version"]
     previous_time = -1

@@ -37,9 +37,7 @@ type Engine struct {
 	recorder       *core.DiagnosticsRecorder
 	recorderCancel context.CancelFunc
 
-	downloadMbps, uploadMbps int
-	networkType              string
-	speed                    speedState
+	networkType string
 }
 
 // startRecordingLocked begins (or restarts) diagnostics sampling for the live
@@ -51,7 +49,6 @@ func (e *Engine) startRecordingLocked() {
 	rec := core.NewDiagnosticsRecorder(diagSampleCapacity)
 	ctx, cancel := context.WithCancel(context.Background())
 	e.recorder = rec
-	e.speed.history = nil
 	e.recorderCancel = cancel
 	go e.recordLoop(ctx, rec, e.client)
 }
@@ -92,26 +89,8 @@ func (e *Engine) recordLoop(ctx context.Context, rec *core.DiagnosticsRecorder, 
 
 func NewEngine() *Engine { return &Engine{} }
 
-// SetThroughputLimits also handles updates during startup. The connection
-// reads the last saved pair under the same lock before it is published.
-func (e *Engine) SetThroughputLimits(download, upload int) error {
-	if err := core.ValidateThroughputLimits(download, upload); err != nil {
-		return err
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.client != nil {
-		if err := e.client.SetThroughputLimits(download, upload); err != nil {
-			return err
-		}
-	}
-	e.downloadMbps, e.uploadMbps = download, upload
-	return nil
-}
-
 func (e *Engine) NetworkChanged() {
 	e.mu.Lock()
-	e.stopSpeedLocked("Test stopped after network change")
 	c := e.client
 	e.mu.Unlock()
 	if c != nil {
@@ -126,7 +105,6 @@ func (e *Engine) NetworkChanged() {
 // bearer change means the previous sockets are bound to a gone interface.
 func (e *Engine) SetNetworkType(kind string) {
 	e.mu.Lock()
-	e.stopSpeedLocked("Test stopped after network change")
 	e.networkType = kind
 	c := e.client
 	e.mu.Unlock()
@@ -226,15 +204,6 @@ func (e *Engine) Start(profile string, port int, protector Protector) error {
 		l.Close()
 		return context.Canceled
 	}
-	if e.downloadMbps != 0 {
-		if err := c.SetThroughputLimits(e.downloadMbps, e.uploadMbps); err != nil {
-			e.mu.Unlock()
-			clientCancel()
-			c.Close()
-			l.Close()
-			return err
-		}
-	}
 	e.client, e.listener = c, l
 	if e.diagWanted {
 		c.SetDiagnostics(true)
@@ -246,7 +215,6 @@ func (e *Engine) Start(profile string, port int, protector Protector) error {
 }
 func (e *Engine) Stop() {
 	e.mu.Lock()
-	e.stopSpeedLocked("Test stopped after network change")
 	e.stopped = true
 	cancel, c, l := e.startCancel, e.client, e.listener
 	latencyCancel := e.latencyCancel
@@ -307,7 +275,6 @@ func (e *Engine) ExportDiagnostics(destPath, appVersion, note string) (string, e
 	e.mu.Lock()
 	c := e.client
 	rec := e.recorder
-	tests := e.speedHistoryLocked()
 	e.mu.Unlock()
 	if c == nil {
 		return "", fmt.Errorf("not connected")
@@ -317,7 +284,7 @@ func (e *Engine) ExportDiagnostics(destPath, appVersion, note string) (string, e
 	if err != nil {
 		return "", err
 	}
-	if err := c.WriteDiagnosticsArchive(f, "android", appVersion, note, samples, tests...); err != nil {
+	if err := c.WriteDiagnosticsArchive(f, "android", appVersion, note, samples); err != nil {
 		f.Close()
 		return "", err
 	}
@@ -334,14 +301,13 @@ func (e *Engine) ExportDiagnosticsBytes(appVersion, note string) ([]byte, error)
 	e.mu.Lock()
 	c := e.client
 	rec := e.recorder
-	tests := e.speedHistoryLocked()
 	e.mu.Unlock()
 	if c == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 	samples := rec.ExportSamples(c)
 	var buf bytes.Buffer
-	if err := c.WriteDiagnosticsArchive(&buf, "android", appVersion, note, samples, tests...); err != nil {
+	if err := c.WriteDiagnosticsArchive(&buf, "android", appVersion, note, samples); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

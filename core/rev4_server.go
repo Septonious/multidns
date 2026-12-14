@@ -20,6 +20,10 @@ const rev4MaxSessions = 128
 const rev4MaxUserSessions = 16
 const rev4ReplyCache = 1024
 
+// A delayed copy can trail an entire flight of up to 2048 requests. Keep
+// two flights of single-status replies without retaining more data blocks.
+const rev4StatusCache = 4096
+
 type rev4ServerState struct {
 	mu           sync.Mutex
 	users        *auth.Registry
@@ -39,6 +43,8 @@ type rev4ServerSession struct {
 	closed        bool
 	pending       map[uint32]*rev4Pending
 	cache         [rev4ReplyCache]rev4Cached
+	status        *[rev4StatusCache]rev4Cached
+	newestReply   uint32
 }
 type rev4Cached struct {
 	valid  bool
@@ -188,8 +194,7 @@ func (s *Server) exchangeRev4(raw []byte, now time.Time) ([]byte, error) {
 		v.mu.Unlock()
 		return nil, errRev4Packet
 	}
-	cached := &v.cache[seq%rev4ReplyCache]
-	if cached.valid && cached.seq == seq {
+	if cached := v.cachedReply(seq); cached != nil {
 		if cached.digest != digest {
 			v.mu.Unlock()
 			return nil, errRev4Packet
@@ -251,8 +256,33 @@ func (s *Server) exchangeRev4(raw []byte, now time.Time) ([]byte, error) {
 	return reply, e
 }
 
+// Caller holds v.mu. Sequence numbers never wrap within a session.
+// Keep both histories bounded even when the response sizes alternate.
+func (v *rev4ServerSession) cachedReply(seq uint32) *rev4Cached {
+	if seq > v.newestReply || v.newestReply-seq >= rev4StatusCache {
+		return nil
+	}
+	if c := &v.cache[seq%rev4ReplyCache]; c.valid && c.seq == seq && v.newestReply-seq < rev4ReplyCache {
+		return c
+	}
+	if v.status != nil {
+		if c := &v.status[seq%rev4StatusCache]; c.valid && c.seq == seq {
+			return c
+		}
+	}
+	return nil
+}
+
 func (v *rev4ServerSession) cacheReply(seq uint32, digest [32]byte, reply []byte) {
+	v.newestReply = max(v.newestReply, seq)
 	c := &v.cache[seq%rev4ReplyCache]
+	if len(reply) == wire.Overhead+1 {
+		if v.status == nil {
+			v.status = new([rev4StatusCache]rev4Cached)
+		}
+		c = &v.status[seq%rev4StatusCache]
+	}
+	// A long-running request can finish after a more recent collision.
 	if !c.valid || c.seq < seq {
 		*c = rev4Cached{valid: true, seq: seq, digest: digest, reply: reply}
 	}

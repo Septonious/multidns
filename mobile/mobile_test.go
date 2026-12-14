@@ -134,29 +134,3 @@ func TestRev4GroupMigrationAndLink(t *testing.T) {
 		t.Fatal("link lost resolver addresses")
 	}
 }
-
-func TestThroughputLimitsBeforeAndAfterConnect(t *testing.T) {
-	e := NewEngine()
-	if err := e.SetThroughputLimits(9, 11); err != nil {
-		t.Fatal(err)
-	}
-	if e.SetThroughputLimits(2, 101) == nil || e.downloadMbps != 9 || e.uploadMbps != 11 {
-		t.Fatal("settings changed after invalid input")
-	}
-	c, err := core.NewClient(core.Profile{Domain: "t.test", ProtocolVersion: 4, ClientID: "12345678", Key: "00112233445566778899aabbccddeeff", Groups: []core.Group{{Resolvers: []string{"127.0.0.1:53"}}}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	e.client = c
-	if err = e.SetThroughputLimits(3, 17); err != nil {
-		t.Fatal(err)
-	}
-	var limits struct {
-		Down int `json:"download_limit_mbps"`
-		Up   int `json:"upload_limit_mbps"`
-	}
-	if json.Unmarshal([]byte(c.StatsJSON()), &limits) != nil || limits.Down != 3 || limits.Up != 17 {
-		t.Fatal("live limits not applied", limits)
-	}
-}

@@ -14,7 +14,7 @@ import (
 // DiagArchiveSchema is the manifest schema version for exported diagnostics
 // archives. Bump it when the file layout or manifest fields change so an
 // offline analyzer can branch on the format.
-const DiagArchiveSchema = 2
+const DiagArchiveSchema = 3
 
 // DiagSample is one timestamped diagnostics snapshot. Snapshot holds the raw
 // StatsJSON captured at TMS milliseconds into the recording.
@@ -92,17 +92,16 @@ type diagProfile struct {
 }
 
 type diagManifest struct {
-	SpeedTests       []SpeedTestResult `json:"speed_tests,omitempty"`
-	Schema           int               `json:"schema_version"`
-	Tool             string            `json:"tool"`
-	ExportedAt       string            `json:"exported_at"`
-	Platform         string            `json:"platform,omitempty"`
-	AppVersion       string            `json:"app_version,omitempty"`
-	TransportVersion string            `json:"transport_version"`
-	Note             string            `json:"note,omitempty"`
-	SessionSeconds   float64           `json:"session_seconds"`
-	TimelineSamples  int               `json:"timeline_samples"`
-	Profile          diagProfile       `json:"profile"`
+	Schema           int         `json:"schema_version"`
+	Tool             string      `json:"tool"`
+	ExportedAt       string      `json:"exported_at"`
+	Platform         string      `json:"platform,omitempty"`
+	AppVersion       string      `json:"app_version,omitempty"`
+	TransportVersion string      `json:"transport_version"`
+	Note             string      `json:"note,omitempty"`
+	SessionSeconds   float64     `json:"session_seconds"`
+	TimelineSamples  int         `json:"timeline_samples"`
+	Profile          diagProfile `json:"profile"`
 }
 
 // WriteDiagnosticsArchive writes a self-contained diagnostics archive (a ZIP)
@@ -110,14 +109,13 @@ type diagManifest struct {
 // human-readable summary. The user credential is never included — neither the
 // manifest nor any snapshot serializes Profile.Key. samples may be nil, in
 // which case only the final frame is written.
-func (c *Client) WriteDiagnosticsArchive(w io.Writer, platform, appVersion, note string, samples []DiagSample, tests ...SpeedTestResult) error {
+func (c *Client) WriteDiagnosticsArchive(w io.Writer, platform, appVersion, note string, samples []DiagSample) error {
 	final := c.StatsJSON()
 	var f diagFinal
 	_ = json.Unmarshal([]byte(final), &f)
 
 	resolvers := c.Profile.ResolverPool()
 	man := diagManifest{
-		SpeedTests:       tests,
 		Schema:           DiagArchiveSchema,
 		Tool:             "multidns",
 		ExportedAt:       time.Now().UTC().Format(time.RFC3339),
@@ -202,8 +200,6 @@ type diagResolverRow struct {
 }
 
 type diagFinal struct {
-	DownloadLimitMbps  int               `json:"download_limit_mbps"`
-	UploadLimitMbps    int               `json:"upload_limit_mbps"`
 	SessionSeconds     float64           `json:"session_seconds"`
 	DataBudget         int               `json:"data_budget"`
 	DataInFlight       int               `json:"data_in_flight"`
@@ -243,9 +239,6 @@ func buildDiagSummary(man diagManifest, f diagFinal) string {
 	fmt.Fprintf(&b, "resolvers        %d configured, %d reporting\n", man.Profile.ResolverCount, len(f.Resolvers))
 	fmt.Fprintf(&b, "timeline samples %d\n\n", man.TimelineSamples)
 
-	if f.DownloadLimitMbps > 0 && f.UploadLimitMbps > 0 {
-		fmt.Fprintf(&b, "Limits at export (Mbps)    %d down · %d up\n", f.DownloadLimitMbps, f.UploadLimitMbps)
-	}
 	fmt.Fprintf(&b, "Throughput (session average)\n")
 	fmt.Fprintf(&b, "  download       %.2f Mbps (%s)\n", mbps(f.Downloaded, f.SessionSeconds), humanBytes(f.Downloaded))
 	fmt.Fprintf(&b, "  upload         %.2f Mbps (%s)\n", mbps(f.Uploaded, f.SessionSeconds), humanBytes(f.Uploaded))

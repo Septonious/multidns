@@ -248,18 +248,18 @@ func (c *Client) updateCapacityLocked(addr string, size int, op byte, err error,
 		return
 	}
 	p.successes++
-	// A busy, clean path can earn its first few credits before a full
-	// history is available. The normal loss and delay cuts above still win.
+	// Grow only on busy paths. After a burst, require several round trips
+	// of timely bulk delivery before accelerating again. A late primary
+	// can lose a race without recording a timeout.
 	round := p.limit
 	if p.flight-p.reads >= p.limit/2 {
-		if c.stableCellularUpload(p) {
+		if c.wideCellularPool() && p.bulk > 0 && p.txRTT <= cellularServiceMS &&
+			p.outcomeCount >= 8 && p.outcomeLosses*100 <= 4*p.outcomeCount &&
+			now.Sub(p.lastLoss) > max(200*time.Millisecond, time.Duration(4*p.txRTT*float64(time.Millisecond))) &&
+			p.txLate.score(now) < .02 && c.promptUpload(p) {
+			round = max(4, (p.limit+7)/8)
+		} else if c.stableCellularUpload(p) {
 			round = max(4, (round+1)/2)
-			if c.wideCellularPool() && p.limit < 40 && p.outcomeLosses == 0 {
-				round = max(4, (p.limit+3)/4)
-			}
-		} else if c.wideCellularPool() && p.bulk > 0 && p.limit < 20 && p.outcomeCount >= 8 && p.outcomeCount < 64 &&
-			p.outcomeLosses == 0 && p.lastCut.IsZero() && p.txRTT <= cellularServiceMS && p.txLate.score(now) < .02 && c.promptUpload(p) {
-			round = max(4, (p.limit+3)/4)
 		}
 	}
 	if p.successes >= round && p.limit < c.pathCeiling(addr) {

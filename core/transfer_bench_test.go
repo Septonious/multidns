@@ -14,29 +14,6 @@ import (
 	"github.com/miekg/dns"
 )
 
-func TestRev4DirectionPacerBoundsBurstAndKeepsForegroundRoom(t *testing.T) {
-	var p directionPacer
-	now := time.Unix(1000, 0)
-	total := 0
-	for i := 0; i < 1_000; i++ {
-		at := now.Add(time.Duration(i) * time.Millisecond)
-		for p.wait(at, chunkSize, true) == 0 {
-			p.bytes -= chunkSize
-			total += chunkSize
-		}
-		if p.wait(at, chunkSize, false) != 0 {
-			t.Fatal("bulk exhausted foreground reserve")
-		}
-	}
-	if total < directionBytesPerSecond*99/100 || total > directionBytesPerSecond+directionBurst {
-		t.Fatalf("unexpected one-second byte budget: %d", total)
-	}
-	p.refill(now.Add(time.Hour))
-	if p.bytes != directionBurst {
-		t.Fatal("idle pacing credit exceeded the burst limit")
-	}
-}
-
 func TestRev4ReadsDoNotGrowUploadWindow(t *testing.T) {
 	c, err := NewClient(rev4TestProfile("127.0.0.1:53"), nil)
 	if err != nil {
@@ -70,23 +47,16 @@ func TestRev4ReadsDoNotGrowUploadWindow(t *testing.T) {
 
 // Use one client and 30 local DNS listeners for the entire download-to-upload
 // handoff. Each phase has eight streams, and received payload is checked before
-// counting it. Shared receive and upload limits apply across all streams.
+// counting it. A transition must preserve payload in both directions.
 func BenchmarkRev4DirectionalHandoff(b *testing.B) {
 	for range b.N {
-		benchmarkRev4DirectionalHandoff(b, DefaultLimitMbps, DefaultLimitMbps, 1<<20)
+		benchmarkRev4DirectionalHandoff(b)
 	}
 }
 
-// Exercise asymmetric limits across all eight active streams. A short
-// transfer keeps this slowest-rate case practical for the packaging gate.
-func BenchmarkRev4AsymmetricLimits(b *testing.B) {
-	for range b.N {
-		benchmarkRev4DirectionalHandoff(b, 2, 1, 1<<16)
-	}
-}
-
-func benchmarkRev4DirectionalHandoff(b *testing.B, downMbps, upMbps, streamBytes int) {
+func benchmarkRev4DirectionalHandoff(b *testing.B) {
 	const streams = 8
+	streamBytes := 1 << 20
 	server := rev4TestServer(b)
 	p := rev4TestProfile()
 	p.Groups = nil
@@ -104,9 +74,6 @@ func benchmarkRev4DirectionalHandoff(b *testing.B, downMbps, upMbps, streamBytes
 	}
 	defer c.Close()
 	c.SetDiagnostics(false)
-	if err := c.SetThroughputLimits(downMbps, upMbps); err != nil {
-		b.Fatal(err)
-	}
 	if os.Getenv("MULTIDNS_HANDOFF_LONG") == "1" {
 		streamBytes *= 2
 	}
@@ -117,10 +84,6 @@ func benchmarkRev4DirectionalHandoff(b *testing.B, downMbps, upMbps, streamBytes
 	}{
 		{"download", true}, {"upload", false},
 	} {
-		limit := upMbps
-		if phase.down {
-			limit = downMbps
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
@@ -199,8 +162,8 @@ func benchmarkRev4DirectionalHandoff(b *testing.B, downMbps, upMbps, streamBytes
 		b.Logf("%s %.2f Mbps, %d queries, %d waits, %d errors, final TX credits %d", phase.name, rate,
 			after.Queries-before.Queries, after.Waits-before.Waits,
 			after.InvalidReplies-before.InvalidReplies+after.DNSErrors-before.DNSErrors, c.dataCapacity(opWrite))
-		if (rate > float64(limit)*1.01 && os.Getenv("MULTIDNS_HANDOFF_CONTROL") != "1") || delivered.Load() != uint64(streams*streamBytes) {
-			b.Errorf("%s exceeded pacing ceiling or lost payload: %.2f Mbps, %d bytes", phase.name, rate, delivered.Load())
+		if delivered.Load() != uint64(streams*streamBytes) {
+			b.Errorf("%s lost payload: %.2f Mbps, %d bytes", phase.name, rate, delivered.Load())
 		}
 	}
 }

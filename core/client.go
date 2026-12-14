@@ -49,15 +49,10 @@ type Stats struct {
 	Streams    int64  `json:"streams"`
 }
 type Client struct {
-	// Shared cellular feedback and last prompt upload ACK, protected by adaptiveMu.
-	writeOffer                                  cellularOffer
+	// Last prompt cellular upload ACK, protected by adaptiveMu.
 	promptWriteAt                               time.Time
-	deliveryMu                                  sync.Mutex
-	delivery                                    directionPacer
 	orderedHedges                               int
-	txPacer, rxPacer                            directionPacer
 	admissionTimer                              *time.Timer
-	admissionWakeAt                             time.Time
 	readGuard                                   receiveGuard
 	replayReplies, invalidEnvelopes, invalidDNS atomic.Uint64
 	rev4Mu                                      sync.Mutex
@@ -235,54 +230,34 @@ func (c *Client) StatsJSON() string {
 	queued := len(c.admissions)
 	guard := c.readGuard.snapshot(c.receiveLimitLocked())
 	writeGuard := c.writeGuard.snapshot(c.transmitLimitLocked(), c.bulkWrites)
-	writeGuard.OfferLimit = c.writeOffer.current(time.Now())
-	writeGuard.OfferCuts, writeGuard.OfferRecoveries = c.writeOffer.cuts, c.writeOffer.recoveries
-	downLimit, upLimit, limit := 0, 0, 0
-	if c.Profile.ProtocolVersion == 4 {
-		downLimit, upLimit = c.rxPacer.limit(), c.txPacer.limit()
-		if downLimit == upLimit {
-			limit = upLimit
-		}
-	}
-	rateDelayed := [2]uint64{c.rxPacer.delayed, c.txPacer.delayed}
 	oldestMS := 0.0
 	for _, a := range c.admissions {
 		oldestMS = max(oldestMS, float64(time.Since(a.started).Microseconds())/1000)
 	}
 	c.adaptiveMu.Unlock()
-	c.deliveryMu.Lock()
-	deliveryWaits := c.delivery.delayed
-	c.deliveryMu.Unlock()
 	b, _ := json.Marshal(struct {
 		Stats
-		FirstPathMS         float64            `json:"first_resolver_ms,omitempty"`
-		SweepMS             float64            `json:"initial_sweep_ms,omitempty"`
-		ConnectedMS         float64            `json:"first_probe_ms,omitempty"`
-		Bearer              string             `json:"bearer,omitempty"`
-		Groups              []Group            `json:"groups"`
-		Resolvers           []ResolverHealth   `json:"resolvers"`
-		Spares              []string           `json:"spares"`
-		Queued              int                `json:"admission_queued"`
-		OldestMS            float64            `json:"oldest_admission_ms"`
-		ReceiveGuard        receiveGuardStats  `json:"receive_guard"`
-		TransmitGuard       transmitGuardStats `json:"transmit_guard"`
-		ReceivePacingWaits  uint64             `json:"receive_pacing_waits,omitempty"`
-		TransmitPacingWaits uint64             `json:"transmit_pacing_waits,omitempty"`
-		DeliveryPacingWaits uint64             `json:"delivery_pacing_waits,omitempty"`
-		DownloadLimitMbps   int                `json:"download_limit_mbps,omitempty"`
-		UploadLimitMbps     int                `json:"upload_limit_mbps,omitempty"`
-		DirectionLimitMbps  int                `json:"direction_limit_mbps,omitempty"`
-		TXWaits             uint64             `json:"tx_waits,omitempty"`
-		RXWaits             uint64             `json:"rx_waits,omitempty"`
-		ReorderWaits        uint64             `json:"tx_reorder_waits,omitempty"`
-		ReorderMS           float64            `json:"tx_reorder_wait_ms,omitempty"`
-		InvalidDetail       invalidReplyStats  `json:"invalid_reply_detail"`
+		FirstPathMS   float64            `json:"first_resolver_ms,omitempty"`
+		SweepMS       float64            `json:"initial_sweep_ms,omitempty"`
+		ConnectedMS   float64            `json:"first_probe_ms,omitempty"`
+		Bearer        string             `json:"bearer,omitempty"`
+		Groups        []Group            `json:"groups"`
+		Resolvers     []ResolverHealth   `json:"resolvers"`
+		Spares        []string           `json:"spares"`
+		Queued        int                `json:"admission_queued"`
+		OldestMS      float64            `json:"oldest_admission_ms"`
+		ReceiveGuard  receiveGuardStats  `json:"receive_guard"`
+		TransmitGuard transmitGuardStats `json:"transmit_guard"`
+		TXWaits       uint64             `json:"tx_waits,omitempty"`
+		RXWaits       uint64             `json:"rx_waits,omitempty"`
+		ReorderWaits  uint64             `json:"tx_reorder_waits,omitempty"`
+		ReorderMS     float64            `json:"tx_reorder_wait_ms,omitempty"`
+		InvalidDetail invalidReplyStats  `json:"invalid_reply_detail"`
 	}{
 		FirstPathMS: float64(c.firstPathUS.Load()) / 1000, SweepMS: float64(c.sweepUS.Load()) / 1000,
 		ConnectedMS: float64(c.connectedUS.Load()) / 1000,
 		Stats:       c.Stats(), Bearer: c.BearerName(), Groups: c.groupsSnapshot(), Resolvers: c.healthSnapshot(), Spares: spares,
 		Queued: queued, OldestMS: oldestMS, ReceiveGuard: guard, TransmitGuard: writeGuard,
-		ReceivePacingWaits: rateDelayed[0], TransmitPacingWaits: rateDelayed[1], DirectionLimitMbps: limit, DownloadLimitMbps: downLimit, UploadLimitMbps: upLimit, DeliveryPacingWaits: deliveryWaits,
 		TXWaits: c.txWaits.Load(), RXWaits: c.rxWaits.Load(), ReorderWaits: c.reorderWaits.Load(),
 		ReorderMS: float64(c.reorderWaitUS.Load()) / 1000, InvalidDetail: c.invalidReplyStats(),
 	})
@@ -313,18 +288,6 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 		groups := c.groupsSnapshot()
 		targets = c.raceTargets(groups[group%len(groups)], f.isBulk())
 	}
-	bytes := 0
-	if c.Profile.ProtocolVersion == 4 {
-		switch f.Op {
-		case opWrite:
-			bytes = len(f.Data)
-		case opRead:
-			bytes = f.readSize
-			if bytes == 0 {
-				bytes = chunkSize
-			}
-		}
-	}
 	hedgeDelay := time.Duration(0)
 	if c.Profile.Adaptive && f.Op != opRead && f.Op != opWrite {
 		targets, hedgeDelay = c.controlTargets(targets)
@@ -334,7 +297,7 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 	generation := c.networkChanges.Load()
 	if adaptiveData {
 		var primary string
-		primary, primaryRelease, e = c.acquirePriorityPath(ctx, targets, f.Op, f.Bulk, f.Stream, f.foreground, bytes)
+		primary, primaryRelease, e = c.acquirePriorityPath(ctx, targets, f.Op, f.Bulk, f.Stream, f.foreground)
 		if e != nil {
 			return frame{}, e
 		}
@@ -392,8 +355,8 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 				release = primaryRelease
 			} else if index > 0 && primaryRelease != nil {
 				urgentRepair = c.Profile.ProtocolVersion == 4 && (!f.isBulk() || f.repair != nil && (f.repair() || c.wideCellularPool()))
-				addr, release, err = c.tryAlternative(targets[0], f.Op, f.Stream, bytes, urgentRepair)
-			} else if err = c.waitDirection(raceCtx, f.Op, bytes, f.isBulk()); err == nil {
+				addr, release, err = c.tryAlternative(targets[0], f.Op, f.Stream, urgentRepair)
+			} else {
 				release, err = c.acquirePath(raceCtx, addr, f.Op)
 			}
 			if err != nil {
@@ -519,13 +482,6 @@ func (c *Client) race(ctx context.Context, f frame, group int) (frame, error) {
 				} else if f.Op == opWrite {
 					size = len(f.Data)
 				}
-			}
-			if err == nil && f.Op == opRead && bytes > size {
-				c.adaptiveMu.Lock()
-				c.rxPacer.refill(time.Now())
-				c.rxPacer.bytes = min(c.rxPacer.burst(), c.rxPacer.bytes+float64(bytes-size))
-				c.wakeAdmissionsLocked()
-				c.adaptiveMu.Unlock()
 			}
 			// A tiny WAIT is not evidence that this path can carry large replies.
 			if attempt.fallback && f.Op == opRead && (err != nil || size > 0) {
@@ -895,7 +851,7 @@ func (s *Conn) prefetch() {
 				defer stop()
 				requestCtx = limited
 			}
-			f := frame{Op: opRead, Stream: s.id, Seq: seq, readSize: s.readSize,
+			f := frame{Op: opRead, Stream: s.id, Seq: seq,
 				Bulk: s.traffic.Load() >= 4096 && seq != epoch, wake: s.activityChannel}
 			if s.client.Profile.ProtocolVersion == 4 && f.Bulk {
 				// A queued speculative request may become the required head
@@ -992,11 +948,6 @@ func (s *Conn) Read(b []byte) (int, error) {
 			s.buffer = r.b
 		case <-ctx.Done():
 			return 0, ctx.Err()
-		}
-	}
-	if s.client.Profile.ProtocolVersion == 4 {
-		if err := s.waitDelivery(min(len(b), len(s.buffer))); err != nil {
-			return 0, err // preserve the buffered bytes for the next Read
 		}
 	}
 	n := copy(b, s.buffer)

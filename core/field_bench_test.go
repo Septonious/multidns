@@ -176,6 +176,7 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 		c.SetBearer("cellular")
 	}
 	if feedback {
+		c.SetDiagnostics(true)
 		if err := c.Probe(ctx); err != nil {
 			b.Fatal(err)
 		}
@@ -355,10 +356,8 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 		}
 		elapsed := time.Since(at)
 		if phase == "up" {
-			c.adaptiveMu.Lock()
-			b.ReportMetric(float64(c.writeOffer.cuts), "up-cuts")
-			b.ReportMetric(float64(c.writeOffer.recoveries), "up-recovers")
-			c.adaptiveMu.Unlock()
+			b.ReportMetric(float64(c.reorderWaits.Load()), "up-reorder-stalls")
+			b.ReportMetric(float64(c.reorderWaitUS.Load())/1e3, "up-reorder-ms")
 			b.ReportMetric(float64(tailBytes.Load())/1024, "up-tail-KiB")
 			b.ReportMetric(float64(elapsed.Nanoseconds()-tailStart.Load())/1e6, "up-tail-ms")
 		}
@@ -374,7 +373,7 @@ func benchmarkField(b *testing.B, group, pathCount int) {
 			conn.Close()
 		}
 		mbps := float64(received.Load()) * 8e-6 / elapsed.Seconds()
-		if received.Load() != int64(n) || mbps > 15.15 || len(times) < 2 {
+		if received.Load() != int64(n) || len(times) < 2 {
 			b.Fatalf("%s bytes %d rate %.2f samples %d", phase, received.Load(), mbps, len(times))
 		}
 		var rates []float64

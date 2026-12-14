@@ -239,15 +239,8 @@ func (c *Client) recordEnd(addr string, elapsed time.Duration, size int, op byte
 		c.pathLocked(addr).risk(op).observe(h.Checked, err != nil)
 	}
 	c.updateCapacityLocked(addr, size, op, err, elapsed)
-	if op == opWrite && len(feedback) > 0 && feedback[0].bulkPrimary && c.Profile.ProtocolVersion == 4 && c.Profile.Adaptive {
-		path, sent := c.pathLocked(addr), h.Checked.Add(-elapsed)
-		ack := err == nil && size > 0
-		if ack {
-			c.observeTransmitDelayLocked(path, h.Checked, sent)
-		}
-		if c.wideCellularPool() && (ack || err != nil && failureKind(err) == "timeout") {
-			c.writeOffer.observe(h.Checked, sent, path, !ack, c.bulkWrites, c.cellularWriteFlight())
-		}
+	if op == opWrite && err == nil && size > 0 && len(feedback) > 0 && feedback[0].bulkPrimary && c.Profile.ProtocolVersion == 4 && c.Profile.Adaptive {
+		c.observeTransmitDelayLocked(c.pathLocked(addr), h.Checked, h.Checked.Add(-elapsed))
 	}
 	if err != nil {
 		h.Failures++

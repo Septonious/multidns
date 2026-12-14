@@ -67,7 +67,6 @@ func downloadCapacity(p Profile) int {
 
 type frame struct {
 	repair     func() bool            // local ordered repair hint, never serialized
-	readSize   int                    // local reply budget; never serialized
 	wake       func() <-chan struct{} // local activity notification; never serialized
 	foreground func() bool            // local head-of-line promotion; never serialized
 	Bulk       bool                   // local scheduler hint; never serialized
